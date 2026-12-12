@@ -1,7 +1,7 @@
 app-id: io.github.basdoas.Krimply
-runtime: org.kde.Platform
-runtime-version: "6.10"
-sdk: org.kde.Sdk
+runtime: org.gnome.Platform
+runtime-version: "51"
+sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.llvm22
 command: krimply
@@ -199,7 +199,7 @@ modules:
         set -eu
         worker=/app/share/shrimply/editor/crates/media/visual/manim/manim-bridge/python
         uv=build-tools/uv/uv
-        SOURCE_DATE_EPOCH=315532800 "$uv" build --wheel --python /usr/bin/python3 --no-python-downloads --no-create-gitignore \
+        SOURCE_DATE_EPOCH=315532800 "$uv" build --wheel --python /usr/bin/python3.14 --no-python-downloads --no-create-gitignore \
           --out-dir "$worker/wheels" build-tools/manimpango/manimpango-0.7.1.tar.gz
         set -- "$worker"/wheels/manimpango-*.whl
         test "$#" -eq 1
@@ -209,7 +209,7 @@ modules:
           -e "s|^manimgl = .*|manimgl = { url = \"https://github.com/3b1b/manim/archive/$SHRIMPLY_MANIM_REVISION.tar.gz\" }|" \
           -e "/^manimgl = /a manimpango = { path = \"wheels/${1##*/}\" }" \
           "$worker/pyproject.toml"
-        "$uv" lock --python /usr/bin/python3 --no-python-downloads --project "$worker"
+        "$uv" lock --python /usr/bin/python3.14 --no-python-downloads --project "$worker"
         install -Dm755 "$uv" /app/bin/uv
         rm -rf /app/share/shrimply/external/manim
       - test -x /app/bin/krimply

@@ -48,8 +48,8 @@ env:
   FLATPAK_STATE_DIR: target/flatpak-nori/state
   FLATPAK_PAGES_DIR: target/flatpak-pages
   FLATPAK_PAGES_URL: https://basdoas.github.io/krimply
-  KDE_RUNTIME_VERSION: "6.10"
-  LLVM_EXTENSION_VERSION: "25.08"
+  GNOME_RUNTIME_VERSION: "51"
+  LLVM_EXTENSION_VERSION: "26.08"
   RUSTUP_HOME: /usr/local/rustup
 
 jobs:
@@ -143,12 +143,12 @@ jobs:
             /usr/local/rustup
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
-      - name: Install KDE SDK
+      - name: Install GNOME SDK
         run: |
           flatpak remote-add --user --if-not-exists flathub \
             https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user --assumeyes --noninteractive flathub \
-            "org.kde.Sdk//${KDE_RUNTIME_VERSION}" \
+            "org.gnome.Sdk//${GNOME_RUNTIME_VERSION}" \
             "org.freedesktop.Sdk.Extension.llvm22//${LLVM_EXTENSION_VERSION}"
 
       - name: Create Flatpak source archive
@@ -211,7 +211,7 @@ jobs:
       - name: Resolve application cache key
         id: application-cache-key
         run: |
-          sdk_commit="$(flatpak info --user --show-commit "org.kde.Sdk//${KDE_RUNTIME_VERSION}")"
+          sdk_commit="$(flatpak info --user --show-commit "org.gnome.Sdk//${GNOME_RUNTIME_VERSION}")"
           native_versions="$(dpkg-query -W)"
           native_hash="$(printf '%s\n' "${ImageOS}" "${ImageVersion}" "${sdk_commit}" "${native_versions}" "${{ steps.dependency-cache-key.outputs.hash }}" \
             | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1)"
