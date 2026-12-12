@@ -259,15 +259,6 @@ jobs:
             ${{ env.FLATPAK_STATE_DIR }}/ccache/cargo-target
           key: ${{ steps.application-cache-key.outputs.cache-primary-key }}
 
-      - name: Prune old Flatpak application caches
-        if: github.ref == 'refs/heads/main' && steps.save-application-cache.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: ${{ steps.application-cache.outputs.cache-primary-key }}
-        run: |
-          bash .github/scripts/prune-application-caches.sh "${CACHE_KEY}" \
-            "krimply-flatpak-application-v3-ubuntu-24.04-${{ runner.arch }}-"
-
       - name: Prepare signed repository and bundle
         env:
           KRIMPLY_GPG_PRIVATE_KEY: ${{ secrets.KRIMPLY_GPG_PRIVATE_KEY }}
