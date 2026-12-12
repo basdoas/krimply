@@ -34,7 +34,7 @@ STAGE="/tmp/krimply-stage"
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}"
 
-make install-nori DESTDIR="${STAGE}" PREFIX=/usr CARGO='cargo --locked'
+make install-nori DESTDIR="${STAGE}" PREFIX=/usr
 
 # Bundle runtime libraries as in Dockerfile
 mkdir -p "${STAGE}/usr/lib/shrimply"
