@@ -11,6 +11,7 @@ if ! command -v uv >/dev/null 2>&1; then
       | tar -xz --strip-components=1 -C /usr/local/bin --wildcards '*/uv'
   }
 fi
+uv python install 3.13
 
 if [[ ! -x /root/.cargo/bin/rustup ]]; then
   rustup-init -y --default-toolchain none --profile minimal
