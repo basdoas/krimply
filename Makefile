@@ -246,7 +246,7 @@ NORI_ENV = $(DEV_BUILD_ENV)
 endif
 
 nori-build nori-release: $(NORI_DEPS)
-	@$(NORI_ENV) $(CARGO) build --locked -p $(NORI_PACKAGE) $(if $(filter nori-release,$@),--release)
+	@$(NORI_ENV) $(CARGO) build -p $(NORI_PACKAGE) $(if $(filter nori-release,$@),--release)
 
 dev-nori: nori-build
 	@echo Launching Shrimply Nori
