@@ -255,7 +255,9 @@ impl ThemeStyle for Breeze {
     fn palette(&self, dark: bool, seed: Option<Color<u8>>) -> Option<PlatformPalette> {
         let color = |light, dim| Color::from(Color::from_rgb_u32(if dark { dim } else { light }));
         let foreground = color(0x232629, 0xfcfcfc);
-        let accent_bg = seed.map(Color::from).unwrap_or_else(|| color(0x3daee9, 0x3daee9));
+        let accent_bg = seed
+            .map(Color::from)
+            .unwrap_or_else(|| color(0x3daee9, 0x3daee9));
         let accent_luma = 0.2126 * accent_bg.r + 0.7152 * accent_bg.g + 0.0722 * accent_bg.b;
         let accent_fg = if accent_luma > 0.55 {
             Color::from(Color::from_rgb_u32(0x232629))
