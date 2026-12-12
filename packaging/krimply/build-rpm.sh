@@ -5,6 +5,12 @@ set -euo pipefail
 
 source /etc/os-release
 dnf install -y curl git make patchelf rustup rpm-build rpm-sign createrepo_c
+if ! command -v uv >/dev/null 2>&1; then
+  dnf install -y uv || {
+    curl -fsSL https://github.com/astral-sh/uv/releases/download/0.12.5/uv-x86_64-unknown-linux-musl.tar.gz \
+      | tar -xz --strip-components=1 -C /usr/local/bin --wildcards '*/uv'
+  }
+fi
 
 if [[ ! -x /root/.cargo/bin/rustup ]]; then
   rustup-init -y --default-toolchain none --profile minimal
