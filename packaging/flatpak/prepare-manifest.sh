@@ -13,7 +13,7 @@ fi
 source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 source_archive="$(realpath -- "$2")"
 test -f "$source_archive"
-template="$source_root/dev.shrimply.Shrimply.yml"
+template="${FLATPAK_MANIFEST_TEMPLATE:-$source_root/dev.shrimply.Shrimply.yml}"
 grep -Fq '@SHRIMPLY_SOURCE@' "$template"
 grep -Fq '@SHRIMPLY_GIT_HASH@' "$template"
 

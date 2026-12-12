@@ -1,0 +1,567 @@
+name: Krimply Linux release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/krimply-linux.yml"
+      - "packaging/flatpak/**"
+      - "packaging/krimply/**"
+      - "packaging/linux/**"
+      - "io.github.basdoas.Krimply.yml"
+      - ".cargo/**"
+      - ".gitmodules"
+      - "assets/**"
+      - "crates/**"
+      - "sanim/crates/**"
+      - "sanim/Cargo.toml"
+      - "sanim/Cargo.lock"
+      - "external/**"
+      - "vendor/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "Makefile"
+      - "rust-toolchain.toml"
+      - "!**/*.md"
+      - "!**/*.rst"
+      - "!**/docs/**"
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: krimply-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TZ: UTC
+  CARGO_HOME: /usr/local/cargo
+  CUDA_KEYRING_SHA256: d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba
+  CUDA_SERIES: 12-9
+  CUDA_VERSION: "12.9"
+  FLATPAK_BUILD_DIR: target/flatpak-qt/build
+  FLATPAK_BUNDLE: dist/krimply-x86_64.flatpak
+  FLATPAK_REPO_DIR: target/flatpak-qt/repo
+  FLATPAK_STATE_DIR: target/flatpak-qt/state
+  FLATPAK_PAGES_DIR: target/flatpak-pages
+  FLATPAK_PAGES_URL: https://basdoas.github.io/krimply
+  KDE_RUNTIME_VERSION: "6.10"
+  LLVM_EXTENSION_VERSION: "25.08"
+  RUSTUP_HOME: /usr/local/rustup
+
+jobs:
+  flatpak:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install host build dependencies
+        run: |
+          for source in /etc/apt/sources.list.d/*; do
+            if grep -q 'dl.google.com/linux/chrome' "${source}"; then
+              sudo mv "${source}" "${source}.disabled"
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            ca-certificates \
+            clang \
+            curl \
+            flatpak \
+            flatpak-builder \
+            g++ \
+            git \
+            gnupg \
+            ostree \
+            libclang-dev \
+            librsvg2-common \
+            make \
+            pkg-config
+
+          cuda_keyring="${RUNNER_TEMP}/cuda-keyring.deb"
+          curl --fail --location --silent --show-error \
+            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb" \
+            --output "${cuda_keyring}"
+          echo "${CUDA_KEYRING_SHA256}  ${cuda_keyring}" | sha256sum --check --strict
+          sudo dpkg --install "${cuda_keyring}"
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends "cuda-nvcc-${CUDA_SERIES}"
+          sudo apt-get clean
+
+          sudo install -d -o "${USER}" -g "$(id -gn)" "${RUSTUP_HOME}" "${CARGO_HOME}"
+          sudo install -d /usr/local/libclang-deps
+          for library in \
+            libbsd.so.0 \
+            libedit.so.2 \
+            libffi.so.8 \
+            libicudata.so.74 \
+            libicuuc.so.74 \
+            liblzma.so.5 \
+            libmd.so.0 \
+            libtinfo.so.6 \
+            libxml2.so.2 \
+            libz.so.1 \
+            libzstd.so.1; do
+            sudo cp -L "/usr/lib/x86_64-linux-gnu/${library}" /usr/local/libclang-deps/
+          done
+
+      - name: Restore Rust toolchain
+        id: rust-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            /usr/local/cargo
+            /usr/local/rustup
+          key: krimply-rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Install Rust toolchain
+        run: |
+          if [[ ! -x "${CARGO_HOME}/bin/rustup" ]]; then
+            rustup_init="${RUNNER_TEMP}/rustup-init"
+            curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+              https://sh.rustup.rs \
+              --output "${rustup_init}"
+            chmod +x "${rustup_init}"
+            "${rustup_init}" --yes --default-toolchain none --profile minimal
+          fi
+          echo "${CARGO_HOME}/bin" >> "${GITHUB_PATH}"
+          "${CARGO_HOME}/bin/rustup" show
+
+      - name: Save Rust toolchain
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            /usr/local/cargo
+            /usr/local/rustup
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+      - name: Install KDE SDK
+        run: |
+          flatpak remote-add --user --if-not-exists flathub \
+            https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --assumeyes --noninteractive flathub \
+            "org.kde.Sdk//${KDE_RUNTIME_VERSION}" \
+            "org.freedesktop.Sdk.Extension.llvm22//${LLVM_EXTENSION_VERSION}"
+
+      - name: Create Flatpak source archive
+        id: source
+        run: |
+          source_archive="${RUNNER_TEMP}/krimply-source.tar"
+          bash packaging/flatpak/source-archive.sh "${source_archive}"
+          source_hash="$(sha256sum "${source_archive}" | cut -d ' ' -f 1)"
+          hashed_archive="${RUNNER_TEMP}/krimply-source-${source_hash}.tar"
+          mv "${source_archive}" "${hashed_archive}"
+
+          manifest="${RUNNER_TEMP}/io.github.basdoas.Krimply.yml"
+          FLATPAK_MANIFEST_TEMPLATE=io.github.basdoas.Krimply.yml \
+            bash packaging/flatpak/prepare-manifest.sh "${manifest}" "${hashed_archive}" "${GITHUB_SHA}"
+          echo "manifest=${manifest}" >> "${GITHUB_OUTPUT}"
+
+      - name: Resolve dependency cache key
+        id: dependency-cache-key
+        run: |
+          {
+            sed '/^  - name: krimply-qt$/,$d' io.github.basdoas.Krimply.yml
+            git rev-parse :external/ffmpeg
+            printf '%s\n' "${{ hashFiles('packaging/flatpak/*.patch') }}"
+          } \
+            | sha256sum \
+            | cut -d ' ' -f 1 \
+            | sed 's/^/hash=/' >> "${GITHUB_OUTPUT}"
+
+      - name: Restore Flatpak dependency cache
+        id: dependency-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.FLATPAK_STATE_DIR }}
+          key: krimply-flatpak-dependencies-v2-ubuntu-24.04-${{ runner.arch }}-cuda-${{ env.CUDA_VERSION }}-${{ steps.dependency-cache-key.outputs.hash }}
+          restore-keys: |
+            krimply-flatpak-dependencies-v2-ubuntu-24.04-${{ runner.arch }}-cuda-${{ env.CUDA_VERSION }}-
+
+      - name: Prepare Flatpak dependencies
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${FLATPAK_BUILD_DIR}" "${FLATPAK_STATE_DIR}"
+          flatpak-builder \
+            --user \
+            --ccache \
+            --disable-rofiles-fuse \
+            --force-clean \
+            --state-dir="${FLATPAK_STATE_DIR}" \
+            --install-deps-from=flathub \
+            --stop-at=krimply-qt \
+            "${FLATPAK_BUILD_DIR}" \
+            "${{ steps.source.outputs.manifest }}"
+
+      - name: Save Flatpak dependency cache
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.FLATPAK_STATE_DIR }}
+          key: ${{ steps.dependency-cache.outputs.cache-primary-key }}
+
+      - name: Resolve application cache key
+        id: application-cache-key
+        run: |
+          sdk_commit="$(flatpak info --user --show-commit "org.kde.Sdk//${KDE_RUNTIME_VERSION}")"
+          native_versions="$(dpkg-query -W)"
+          native_hash="$(printf '%s\n' "${ImageOS}" "${ImageVersion}" "${sdk_commit}" "${native_versions}" "${{ steps.dependency-cache-key.outputs.hash }}" \
+            | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1)"
+          echo "prefix=krimply-flatpak-application-v2-ubuntu-24.04-${{ runner.arch }}-cuda-${CUDA_VERSION}-${{ hashFiles('rust-toolchain.toml') }}-${native_hash}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore Flatpak application cache
+        id: application-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.FLATPAK_STATE_DIR }}/ccache/cargo-home
+            ${{ env.FLATPAK_STATE_DIR }}/ccache/cargo-target
+          key: ${{ steps.application-cache-key.outputs.prefix }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'external/**/Cargo.toml', '.cargo/config.toml', 'Makefile', 'io.github.basdoas.Krimply.yml', 'packaging/flatpak/nvcc-g++', '.github/workflows/krimply-linux.yml') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ steps.application-cache-key.outputs.prefix }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'external/**/Cargo.toml', '.cargo/config.toml', 'Makefile', 'io.github.basdoas.Krimply.yml', 'packaging/flatpak/nvcc-g++', '.github/workflows/krimply-linux.yml') }}-
+            ${{ steps.application-cache-key.outputs.prefix }}-
+
+      - name: Build Flatpak
+        run: |
+          mkdir -p \
+            "${FLATPAK_BUILD_DIR}" \
+            "${FLATPAK_REPO_DIR}" \
+            "${FLATPAK_STATE_DIR}" \
+            "$(dirname "${FLATPAK_BUNDLE}")"
+          git config --global --add safe.directory '*'
+          flatpak-builder \
+            --user \
+            --ccache \
+            --disable-rofiles-fuse \
+            --force-clean \
+            --state-dir="${FLATPAK_STATE_DIR}" \
+            --repo="${FLATPAK_REPO_DIR}" \
+            --install-deps-from=flathub \
+            "${FLATPAK_BUILD_DIR}" \
+            "${{ steps.source.outputs.manifest }}"
+          df -h /
+
+      - name: Save Flatpak application cache
+        id: save-application-cache
+        if: ${{ success() && steps.application-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.FLATPAK_STATE_DIR }}/ccache/cargo-home
+            ${{ env.FLATPAK_STATE_DIR }}/ccache/cargo-target
+          key: ${{ steps.application-cache-key.outputs.cache-primary-key }}
+
+      - name: Prune old Flatpak application caches
+        if: github.ref == 'refs/heads/main' && steps.save-application-cache.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.application-cache.outputs.cache-primary-key }}
+        run: |
+          bash .github/scripts/prune-application-caches.sh "${CACHE_KEY}" \
+            "krimply-flatpak-application-v2-ubuntu-24.04-${{ runner.arch }}-"
+
+      - name: Prepare signed repository and bundle
+        env:
+          KRIMPLY_GPG_PRIVATE_KEY: ${{ secrets.KRIMPLY_GPG_PRIVATE_KEY }}
+        run: bash packaging/krimply/prepare-flatpak-repository.sh
+
+      - name: Prepare release identity
+        id: release
+        run: |
+          commit="$(ostree --repo="${FLATPAK_REPO_DIR}" rev-parse app/io.github.basdoas.Krimply/x86_64/master)"
+          echo "commit=${commit}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify Flatpak bundle
+        run: |
+          verify_repo="${RUNNER_TEMP}/flatpak-verify"
+          ostree init --repo="${verify_repo}" --mode=archive-z2
+          flatpak build-import-bundle "${verify_repo}" "${FLATPAK_BUNDLE}"
+          test "$(ostree --repo="${verify_repo}" rev-parse app/io.github.basdoas.Krimply/x86_64/master)" = "${{ steps.release.outputs.commit }}"
+
+      - name: Upload Flatpak bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: krimply-flatpak
+          path: |
+            ${{ env.FLATPAK_BUNDLE }}
+            ${{ env.FLATPAK_BUNDLE }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Flatpak Pages files
+        uses: actions/upload-artifact@v4
+        with:
+          name: krimply-pages-flatpak
+          path: ${{ env.FLATPAK_PAGES_DIR }}
+          if-no-files-found: error
+          retention-days: 7
+
+  rpm:
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: [44, 45]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Prepare RPM build cache directories
+        run: mkdir -p "${HOME}/rpm-cache/cargo" "${HOME}/rpm-cache/target"
+
+      - name: Restore RPM Cargo cache
+        id: rpm-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/rpm-cache/cargo
+            ~/rpm-cache/target
+          key: krimply-rpm-fedora-${{ matrix.fedora }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: |
+            krimply-rpm-fedora-${{ matrix.fedora }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}-
+            krimply-rpm-fedora-${{ matrix.fedora }}-
+
+      - name: Build and sign RPM in Fedora ${{ matrix.fedora }}
+        env:
+          KRIMPLY_GPG_PRIVATE_KEY: ${{ secrets.KRIMPLY_GPG_PRIVATE_KEY }}
+        run: |
+          docker run --rm \
+            -e KRIMPLY_GPG_PRIVATE_KEY \
+            -e GITHUB_SHA="${GITHUB_SHA}" \
+            -v "${PWD}:/src" \
+            -v "${HOME}/rpm-cache/cargo:/root/.cargo" \
+            -v "${HOME}/rpm-cache/target:/src/target" \
+            -w /src \
+            "fedora:${{ matrix.fedora }}" \
+            bash packaging/krimply/build-rpm.sh
+
+      - name: Smoke test RPM install in clean Fedora ${{ matrix.fedora }}
+        run: |
+          docker run --rm \
+            -v "${PWD}:/src:ro" \
+            -w /src \
+            "fedora:${{ matrix.fedora }}" \
+            bash -euo pipefail -c '
+              source /etc/os-release
+              dnf install -y \
+                "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-${VERSION_ID}.noarch.rpm" \
+                "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-${VERSION_ID}.noarch.rpm"
+              rpm --import packaging/krimply/krimply.asc
+              dnf install -y ./dist/krimply-*.fc'"${{ matrix.fedora }}"'.x86_64.rpm
+              test -x /usr/bin/krimply
+            '
+
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: krimply-rpm-f${{ matrix.fedora }}
+          path: dist/krimply-*.fc${{ matrix.fedora }}.x86_64.rpm
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.ref == 'refs/heads/main' || github.event_name == 'schedule'
+    needs: [flatpak, rpm]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      EXPECTED_COMMIT: ${{ needs.flatpak.outputs.commit }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: krimply-*
+          path: artifacts
+
+      - name: Install repo tools
+        run: |
+          for source in /etc/apt/sources.list.d/*; do
+            if grep -q 'dl.google.com/linux/chrome' "${source}"; then
+              sudo mv "${source}" "${source}.disabled"
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends createrepo-c flatpak gnupg
+
+      - name: Publish GitHub prerelease
+        id: release
+        run: |
+          mkdir -p dist
+          cp artifacts/krimply-flatpak/* dist/
+          cp artifacts/krimply-rpm-f44/*.rpm dist/
+          cp artifacts/krimply-rpm-f45/*.rpm dist/
+          (cd dist && sha256sum --check krimply-x86_64.flatpak.sha256)
+
+          short_sha="${GITHUB_SHA:0:12}"
+          timestamp="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%dT%H%M%SZ "${GITHUB_SHA}")"
+          release_date="$(TZ=UTC git show -s --format=%cd --date='format-local:%Y-%m-%d %H:%M:%S UTC' "${GITHUB_SHA}")"
+          tag="krimply-${timestamp}-${short_sha}"
+
+          notes="${RUNNER_TEMP}/release.md"
+          cat > "${notes}" <<EOF
+          Automated Krimply (KDE/Qt) build of [\`${short_sha}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}), committed ${release_date}.
+
+          - **Flatpak (recommended):**
+          \`\`\`console
+          flatpak install --user https://basdoas.github.io/krimply/krimply.flatpakref
+          flatpak update --user io.github.basdoas.Krimply
+          \`\`\`
+
+          - **Fedora DNF (requires RPM Fusion):**
+          \`\`\`console
+          sudo dnf config-manager addrepo --from-repofile=https://basdoas.github.io/krimply/krimply.repo
+          sudo dnf install krimply
+          \`\`\`
+          EOF
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" --clobber dist/*
+          else
+            gh release create "${tag}" dist/* \
+              --target "${GITHUB_SHA}" \
+              --title "Krimply ${release_date} (${short_sha})" \
+              --notes-file "${notes}" \
+              --prerelease --latest=false
+          fi
+
+          mapfile -t old_tags < <(gh release list --limit 100 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("krimply-"))] | sort_by(.createdAt) | reverse | .[3:][].tagName')
+          for old_tag in "${old_tags[@]}"; do
+            gh release delete "${old_tag}" --cleanup-tag -y || true
+          done
+
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build GitHub Pages repository tree
+        env:
+          KRIMPLY_GPG_PRIVATE_KEY: ${{ secrets.KRIMPLY_GPG_PRIVATE_KEY }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          mkdir -p pages
+          cp -rL artifacts/krimply-pages-flatpak/. pages/
+          cp packaging/krimply/krimply.asc pages/krimply.asc
+
+          export GNUPGHOME
+          GNUPGHOME="$(mktemp -d)"
+          trap 'gpgconf --kill gpg-agent || true; rm -rf -- "${GNUPGHOME}"' EXIT
+          gpg --batch --import packaging/krimply/krimply.asc
+          fingerprint="$(gpg --with-colons --show-keys packaging/krimply/krimply.asc | awk -F: '$1 == "fpr" {print $10; exit}')"
+          printf '%s\n' "${KRIMPLY_GPG_PRIVATE_KEY}" | gpg --batch --import
+          unset KRIMPLY_GPG_PRIVATE_KEY
+
+          for v in 44 45; do
+            rpm_stage="${RUNNER_TEMP}/rpm-f${v}"
+            mkdir -p "${rpm_stage}" "pages/rpm/fedora-${v}"
+            cp "artifacts/krimply-rpm-f${v}/"*.rpm "${rpm_stage}/"
+            createrepo_c \
+              --baseurl "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/" \
+              --outputdir "pages/rpm/fedora-${v}" \
+              "${rpm_stage}"
+            gpg --batch --yes --detach-sign --armor --local-user "${fingerprint}" \
+              --output "pages/rpm/fedora-${v}/repodata/repomd.xml.asc" \
+              "pages/rpm/fedora-${v}/repodata/repomd.xml"
+          done
+
+          cat > pages/krimply.repo <<'EOF'
+          [krimply]
+          name=Krimply
+          baseurl=https://basdoas.github.io/krimply/rpm/fedora-$releasever/
+          enabled=1
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=https://basdoas.github.io/krimply/krimply.asc
+          metadata_expire=6h
+          EOF
+
+          cat > pages/index.html <<EOF
+          <!doctype html>
+          <html lang="en">
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Krimply</title>
+          <h1>Krimply (KDE/Qt)</h1>
+          <p>Automated Linux builds from <code>main</code> for x86_64. Requires a supported NVIDIA GPU and driver.</p>
+          <h2>Flatpak</h2>
+          <pre>flatpak install --user https://basdoas.github.io/krimply/krimply.flatpakref
+          flatpak update --user io.github.basdoas.Krimply</pre>
+          <h2>Fedora DNF (Fedora 44 / 45)</h2>
+          <p>Requires RPM Fusion (free &amp; nonfree) enabled first.</p>
+          <pre>sudo dnf config-manager addrepo --from-repofile=https://basdoas.github.io/krimply/krimply.repo
+          sudo dnf install krimply</pre>
+          <p><a href="krimply.flatpakref">krimply.flatpakref</a> ·
+          <a href="krimply.flatpakrepo">krimply.flatpakrepo</a> ·
+          <a href="krimply.repo">krimply.repo</a> ·
+          <a href="https://github.com/${GITHUB_REPOSITORY}/releases">Releases</a></p>
+          <p>Commit: <a href="https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}">${GITHUB_SHA}</a></p>
+          </html>
+          EOF
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: pages
+
+      - name: Deploy Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Verify published endpoints
+        run: |
+          export FLATPAK_USER_DIR="${RUNNER_TEMP}/flatpak-user"
+          descriptor="${RUNNER_TEMP}/krimply.flatpakrepo"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 5 \
+            "${FLATPAK_PAGES_URL}/krimply.flatpakrepo" --output "${descriptor}"
+          flatpak remote-add --user krimply "${descriptor}"
+          actual_commit="$(flatpak remote-info --user --show-commit krimply io.github.basdoas.Krimply/x86_64/master)"
+          test "${actual_commit}" = "${EXPECTED_COMMIT}"
+          curl --fail --location --silent --show-error "${FLATPAK_PAGES_URL}/krimply.repo" >/dev/null
+          curl --fail --location --silent --show-error "${FLATPAK_PAGES_URL}/rpm/fedora-45/repodata/repomd.xml" >/dev/null

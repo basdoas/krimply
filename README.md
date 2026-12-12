@@ -23,6 +23,27 @@ However, if you noticed any performance/correctness issue, please open issues in
 
 See the original program shrimply's [documentation](https://shrimply.pages.dev) for more.
 
+## Install
+
+The Qt/KDE build requires a supported NVIDIA GPU and driver. Updates are delivered automatically through Discover, `flatpak update`, or `dnf upgrade`.
+
+### Flatpak (any Linux distro)
+
+```sh
+flatpak install --user https://basdoas.github.io/krimply/krimply.flatpakref
+```
+
+Update later with `flatpak update --user io.github.basdoas.Krimply` (or via Discover).
+
+### Fedora DNF (Fedora 44 / 45)
+
+Enable [RPM Fusion](https://rpmfusion.org/Configuration) (free & nonfree) first, then add the Krimply repository and install:
+
+```sh
+sudo dnf config-manager addrepo --from-repofile=https://basdoas.github.io/krimply/krimply.repo
+sudo dnf install krimply
+```
+
 ## Building
 
 The Qt/KDE frontend is Krimply's main Linux application:
