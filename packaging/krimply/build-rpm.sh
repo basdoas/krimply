@@ -23,12 +23,12 @@ dnf install -y \
   "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-${VERSION_ID}.noarch.rpm" \
   "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-${VERSION_ID}.noarch.rpm"
 
-make deps-fedora DNF="dnf -y"
-make native-deps
-
 git config --global --add safe.directory '*'
 export SHRIMPLY_BUILD_GIT_HASH="${GITHUB_SHA:-$(git rev-parse HEAD)}"
 rustup show
+
+make deps-fedora DNF="dnf -y"
+make native-deps
 
 STAGE="/tmp/krimply-stage"
 rm -rf "${STAGE}"
