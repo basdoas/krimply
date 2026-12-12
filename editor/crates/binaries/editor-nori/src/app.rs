@@ -454,6 +454,8 @@ pub fn run() -> Result<u8, String> {
         .unwrap_or_else(|| {
             if cfg!(target_os = "macos") {
                 Style::MacOs
+            } else if cfg!(target_os = "linux") {
+                Style::Breeze
             } else {
                 Style::default()
             }
@@ -642,7 +644,7 @@ impl App {
         if self.pending_trust.is_some() {
             self.status = error;
         } else {
-            self.dialog = Some(Dialog::new("Shrimply", Vec::new()).message(error));
+            self.dialog = Some(Dialog::new("Krimply", Vec::new()).message(error));
         }
     }
 

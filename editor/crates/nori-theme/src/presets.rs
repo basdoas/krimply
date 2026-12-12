@@ -239,3 +239,61 @@ impl ThemeStyle for MacOs {
         }
     }
 }
+
+pub(super) struct Breeze;
+
+impl ThemeStyle for Breeze {
+    fn typography(&self) -> Typography {
+        static STYLE: LazyLock<Typography> = LazyLock::new(|| {
+            // KDE Plasma's default 10-point interface font at 96 logical dpi.
+            let body = interface_font("Noto Sans").size(10.0 * 4.0 / 3.0);
+            Typography::new(body.clone()).label(body)
+        });
+        STYLE.clone()
+    }
+
+    fn palette(&self, dark: bool, seed: Option<Color<u8>>) -> Option<PlatformPalette> {
+        let color = |light, dim| Color::from(Color::from_rgb_u32(if dark { dim } else { light }));
+        let foreground = color(0x232629, 0xfcfcfc);
+        let accent_bg = seed.map(Color::from).unwrap_or_else(|| color(0x3daee9, 0x3daee9));
+        let accent_luma =
+            0.2126 * accent_bg.r + 0.7152 * accent_bg.g + 0.0722 * accent_bg.b;
+        let accent_fg = if accent_luma > 0.55 {
+            Color::from(Color::from_rgb_u32(0x232629))
+        } else {
+            Color::from(Color::from_rgb_u32(0xfcfcfc))
+        };
+        Some(PlatformPalette {
+            window_bg: color(0xeff0f1, 0x2a2e32),
+            window_fg: foreground,
+            view_bg: color(0xfcfcfc, 0x1b1e20),
+            view_fg: foreground,
+            alternate_bg: color(0xf7f7f7, 0x232629),
+            button_bg: color(0xfcfcfc, 0x31363b),
+            button_fg: foreground,
+            border: color(0xbcbebf, 0x4d5257),
+            accent_bg,
+            accent_fg,
+        })
+    }
+
+    fn button(&self) -> ButtonAppearance {
+        ButtonAppearance {
+            radius: 4.0,
+            timing: FAST_EFFECTS,
+            spatial_timing: FAST_SPATIAL,
+            pressed_scale: 0.97,
+            ..Default::default()
+        }
+    }
+
+    fn shell(&self) -> SurfaceShapes {
+        SurfaceShapes {
+            corner_radius: 5.0,
+            window_radius: 5.0,
+            list_radius: 4.0,
+            bordered_surfaces: true,
+            tonal_buttons: false,
+        }
+    }
+}

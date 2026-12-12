@@ -114,6 +114,16 @@ impl nori_ui::Theme for Theme {
         style.surface = self.colors.popover_bg;
         style.foreground = self.colors.popover_fg;
         match self.style {
+            Style::Breeze => {
+                style.radius = 5.0;
+                style.row_radius = 4.0;
+                style.padding = 4.0;
+                style.border = self.colors.headerbar_border;
+                style.row_height = 28.0;
+                style.placement = nori_theme::DropdownPlacement::BelowStart;
+                style.indicator = nori_theme::DropdownIndicator::Leading;
+                style.minimum_width = 96.0;
+            }
             Style::Adwaita => {
                 // libadwaita's menu and popover stylesheet metrics.
                 style.radius = 15.0;

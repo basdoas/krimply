@@ -8,20 +8,16 @@
 Name:           krimply
 Version:        %{krimply_version}
 Release:        %{krimply_release}
-Summary:        A simple yet powerful cross-platform video editor (KDE/Qt)
+Summary:        A simple yet powerful cross-platform video editor (KDE Breeze)
 License:        GPL-3.0-or-later
 URL:            https://github.com/basdoas/krimply
 ExclusiveArch:  x86_64
 
-Requires:       qt6-qtdeclarative
-Requires:       qt6-qtbase-gui
-Recommends:     kf6-qqc2-desktop-style
-Recommends:     kf6-kirigami
 Recommends:     breeze-icon-theme
 
 %description
-Krimply is a fork of Shrimply with a native KDE Plasma look and feel,
-built on Qt Quick and hardware-accelerated video rendering.
+Krimply is a fork of Shrimply with a native KDE Breeze look and feel,
+built on Nori and hardware-accelerated Vulkan video rendering.
 
 %install
 rm -rf %{buildroot}
@@ -30,7 +26,5 @@ cp -a %{_stagedir}/. %{buildroot}/
 find %{buildroot} \( -type f -o -type l \) | sed "s|^%{buildroot}||" | sed 's/^/"/; s/$/"/' > files.list
 
 %files -f files.list
-%dir /usr/libexec/shrimply
-%dir /usr/libexec/shrimply/qt
 %dir /usr/lib/shrimply
 %dir /usr/share/shrimply

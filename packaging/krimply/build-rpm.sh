@@ -17,33 +17,7 @@ dnf install -y \
   "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-${VERSION_ID}.noarch.rpm"
 
 make deps-fedora DNF="dnf -y"
-make qt-native-deps
-
-# CUDA from NVIDIA repo, falling back to the newest lower Fedora repo if needed.
-cuda_repo_ver=""
-for v in $(seq "${VERSION_ID}" -1 40); do
-  url="https://developer.download.nvidia.com/compute/cuda/repos/fedora${v}/x86_64/cuda-fedora${v}.repo"
-  if curl -fsIL "${url}" >/dev/null 2>&1; then
-    cuda_repo_ver="${v}"
-    curl -fsSL -o /etc/yum.repos.d/cuda-fedora.repo "${url}"
-    break
-  fi
-done
-test -n "${cuda_repo_ver}" || { echo "No NVIDIA CUDA repo found for Fedora <= ${VERSION_ID}" >&2; exit 1; }
-
-# Prefer cuda-toolkit-12-9 when available in that repo, else fall back to cuda-toolkit.
-if dnf list --available cuda-toolkit-12-9 >/dev/null 2>&1; then
-  dnf install -y cuda-toolkit-12-9
-  export CUDA_HOME=/usr/local/cuda-12.9
-else
-  dnf install -y cuda-toolkit
-  export CUDA_HOME=/usr/local/cuda
-fi
-export CUDA_TOOLKIT_PATH="${CUDA_HOME}"
-
-ln -sf libcuda.so "${CUDA_HOME}/lib64/stubs/libcuda.so.1"
-export LD_LIBRARY_PATH="${CUDA_HOME}/lib64/stubs:${LD_LIBRARY_PATH:-}"
-export LIBRARY_PATH="${CUDA_HOME}/lib64/stubs:${LIBRARY_PATH:-}"
+make native-deps
 
 git config --global --add safe.directory '*'
 export SHRIMPLY_BUILD_GIT_HASH="${GITHUB_SHA:-$(git rev-parse HEAD)}"
@@ -53,26 +27,15 @@ STAGE="/tmp/krimply-stage"
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}"
 
-make qt-release
-make install-qt DESTDIR="${STAGE}" PREFIX=/usr
-
-# Convenience symlink on PATH and rename MIME xml to avoid colliding with Shrimply
-install -d "${STAGE}/usr/bin"
-ln -s ../libexec/shrimply/qt/shrimply "${STAGE}/usr/bin/krimply"
-if [[ -f "${STAGE}/usr/share/mime/packages/dev.shrimply.Shrimply-mime.xml" ]]; then
-  mv "${STAGE}/usr/share/mime/packages/dev.shrimply.Shrimply-mime.xml" \
-     "${STAGE}/usr/share/mime/packages/io.github.basdoas.Krimply.xml"
-fi
+make install-nori DESTDIR="${STAGE}" PREFIX=/usr CARGO='cargo --locked'
 
 # Bundle runtime libraries as in Dockerfile
 mkdir -p "${STAGE}/usr/lib/shrimply"
-for bin in libexec/shrimply/qt/shrimply libexec/shrimply/qt/shrimply-editor; do
-  ldd "${STAGE}/usr/${bin}" | awk '{print $3}' | grep '^/' || true
-done | sort -u \
+ldd "${STAGE}/usr/bin/shrimply-nori" | awk '{print $3}' | grep '^/' | sort -u \
   | grep -Ev '/(ld-linux[^/]*|libc|libm|libdl|libpthread|librt|libresolv)\.so' \
-  | grep -Ev '/lib(GL|EGL|GLX|GLdispatch|drm|gbm)\.so' \
+  | grep -Ev '/lib(GL|EGL|GLX|GLdispatch|drm|gbm|vulkan)\.so' \
   | grep -Ev '/libcuda\.so|/libnvidia-' \
-  | xargs -r -I{} cp -Ln --remove-destination {} "${STAGE}/usr/lib/shrimply/"
+  | xargs -r -I{} cp -Ln --remove-destination {} "${STAGE}/usr/lib/shrimply/" || true
 
 for lib in "${STAGE}"/usr/lib/shrimply/*.so*; do
   [[ -e "${lib}" ]] && patchelf --set-rpath '$ORIGIN' "${lib}" || true
@@ -84,7 +47,7 @@ if [[ -d /usr/lib64/flexiblas ]]; then
   cp -a /etc/flexiblasrc "${STAGE}/usr/lib/shrimply/flexiblasrc"
   ldd "${STAGE}"/usr/lib/shrimply/flexiblas/*.so* | awk '{print $3}' | grep '^/' | sort -u \
     | grep -Ev '/(ld-linux[^/]*|libc|libm|libdl|libpthread|librt|libresolv)\.so' \
-    | grep -Ev '/lib(GL|EGL|GLX|GLdispatch|drm|gbm)\.so' \
+    | grep -Ev '/lib(GL|EGL|GLX|GLdispatch|drm|gbm|vulkan)\.so' \
     | grep -Ev '/libcuda\.so|/libnvidia-' \
     | xargs -r -I{} cp -Ln --remove-destination {} "${STAGE}/usr/lib/shrimply/" || true
   for lib in "${STAGE}"/usr/lib/shrimply/*.so*; do
@@ -95,20 +58,18 @@ if [[ -d /usr/lib64/flexiblas ]]; then
   done
 fi
 
-for bin in libexec/shrimply/qt/shrimply libexec/shrimply/qt/shrimply-editor; do
-  patchelf --set-rpath '$ORIGIN/../../../lib/shrimply' "${STAGE}/usr/${bin}"
-  mv "${STAGE}/usr/${bin}" "${STAGE}/usr/${bin}.bin"
-  cat > "${STAGE}/usr/${bin}" <<EOF
+patchelf --set-rpath '$ORIGIN/../lib/shrimply' "${STAGE}/usr/bin/shrimply-nori"
+mv "${STAGE}/usr/bin/shrimply-nori" "${STAGE}/usr/bin/shrimply-nori.bin"
+cat > "${STAGE}/usr/bin/shrimply-nori" <<'EOF'
 #!/bin/sh
-here="\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)"
-prefix="\$(CDPATH= cd -- "\$here/../../.." && pwd)"
-export XDG_DATA_DIRS="\$prefix/share:\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export FLEXIBLASRC="\$prefix/lib/shrimply/flexiblasrc"
-export FLEXIBLAS_LIBRARY_PATH="\$prefix/lib/shrimply/flexiblas"
-exec "\$here/${bin##*/}.bin" "\$@"
+here="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+prefix="$(CDPATH= cd -- "$here/.." && pwd)"
+export XDG_DATA_DIRS="$prefix/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export FLEXIBLASRC="$prefix/lib/shrimply/flexiblasrc"
+export FLEXIBLAS_LIBRARY_PATH="$prefix/lib/shrimply/flexiblas"
+exec "$here/shrimply-nori.bin" "$@"
 EOF
-  chmod 0755 "${STAGE}/usr/${bin}"
-done
+chmod 0755 "${STAGE}/usr/bin/shrimply-nori"
 
 version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
 commit_ts="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD)"

@@ -17,8 +17,8 @@ pub fn create(event_loop: &ActiveEventLoop, editor: bool) -> Result<DesktopWindo
     } else {
         ([760, 560], [440, 350])
     };
-    WindowBuilder::new("Shrimply")
-        .application_id("dev.shrimply.Shrimply.Nori", "shrimply-nori")
+    WindowBuilder::new("Krimply")
+        .application_id("io.github.basdoas.Krimply", "krimply")
         .size(initial)
         .minimum_size(minimum)
         // GtkWindow's resize band and corner extension in logical pixels.

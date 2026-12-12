@@ -53,7 +53,7 @@ pub struct Preferences {
 impl Preferences {
     pub fn buttons(&self, style: Style) -> &WindowButtons {
         match style {
-            Style::Adwaita => &self.adwaita,
+            Style::Breeze | Style::Adwaita => &self.adwaita,
             Style::Fluent => &self.fluent,
             Style::MaterialExpressive | Style::MacOs => &self.material,
         }

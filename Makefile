@@ -91,6 +91,8 @@ MIME_ICONDIR ?= $(DATADIR)/icons/hicolor/scalable/mimetypes
 PROJECT_MIME := assets/dev.shrimply.Shrimply-mime.xml
 PROJECT_ICON := assets/icons/dev.shrimply.Shrimply-project.svg
 DESKTOP_FILE := assets/dev.shrimply.Shrimply.desktop
+NORI_DESKTOP_FILE := assets/io.github.basdoas.Krimply.desktop
+NORI_METAINFO_FILE := assets/io.github.basdoas.Krimply.metainfo.xml
 APP_ICON := assets/icons/dev.shrimply.Shrimply.svg
 APPKIT_ICON_SOURCE := packaging/macos/Shrimply.icon
 APPKIT_ICON_DIR := $(CARGO_TARGET_DIR)/macos-icon
@@ -174,6 +176,8 @@ dev:
 		echo "Debug trace: $(DEV_LOG)"; \
 	fi; \
 	exit $$status
+
+run: dev-nori
 endif
 
 APPKIT_FFMPEG := $(abspath $(CARGO_TARGET_DIR)/macos-ffmpeg)
@@ -409,6 +413,42 @@ endif
 	fi
 	@echo "Installed $(APP_NAME) under $(DESTDIR)$(PREFIX)"
 
+install-nori: nori-release
+	sh packaging/linux/install-manim-worker.sh "$(DESTDIR)$(PREFIX)"
+	$(INSTALL) -Dm644 $(APP_ICON) "$(DESTDIR)$(ICONDIR)/io.github.basdoas.Krimply.svg"
+	$(INSTALL) -Dm644 $(PROJECT_ICON) "$(DESTDIR)$(MIME_ICONDIR)/dev.shrimply.Shrimply-project.svg"
+	$(INSTALL) -Dm644 $(PROJECT_MIME) "$(DESTDIR)$(MIMEDIR)/packages/io.github.basdoas.Krimply.xml"
+	$(INSTALL) -Dm644 $(NORI_METAINFO_FILE) "$(DESTDIR)$(DATADIR)/metainfo/io.github.basdoas.Krimply.metainfo.xml"
+	$(INSTALL) -Dm755 $(CARGO_TARGET_DIR)/release/$(NORI_BIN) "$(DESTDIR)$(BINDIR)/$(NORI_BIN)"
+	ln -sT "$(NORI_BIN)" "$(DESTDIR)$(BINDIR)/krimply"
+ifneq ($(FFMPEG_PREFIX),$(abspath $(DESTDIR)$(PREFIX)))
+	sh packaging/linux/install-ffmpeg.sh "$(FFMPEG_PREFIX)" "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(PREFIX)/lib/shrimply/ffmpeg" "$(NORI_BIN)"
+endif
+	$(INSTALL) -Dm644 vendor/pocketsphinx/LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/PocketSphinx-code.txt"
+	$(INSTALL) -Dm644 vendor/pocketsphinx/MODEL-LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/PocketSphinx-model.txt"
+	$(INSTALL) -Dm644 vendor/rhubarb-lip-sync/LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/Rhubarb-Lip-Sync.txt"
+	$(INSTALL) -Dm644 vendor/vision/LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/OpenCV-Vision.txt"
+	$(INSTALL) -Dm644 vendor/rubberband/COPYING "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/Rubber-Band.txt"
+	$(INSTALL) -Dm644 core/crates/panko/src/css/LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/GTK-Pango-Color.txt"
+	$(INSTALL) -Dm644 core/crates/panko/src/css/NOTICE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/GTK-Pango-Color-NOTICE.txt"
+	$(INSTALL) -Dm644 core/crates/panko/src/perceptual/material-LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/Material-Color-Utilities.txt"
+	$(INSTALL) -Dm644 core/crates/panko/crates/panko-media/LICENSE-FunDSP "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/FunDSP.txt"
+	$(INSTALL) -m644 $(ICON_LICENSES) "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/"
+	sed -e 's|^Exec=.*|Exec="$(BINDIR)/krimply" %f|' -e 's|^TryExec=.*|TryExec=$(BINDIR)/krimply|' $(NORI_DESKTOP_FILE) | $(INSTALL) -Dm644 /dev/stdin "$(DESTDIR)$(APPLICATIONSDIR)/io.github.basdoas.Krimply.desktop"
+	@if test -z "$(DESTDIR)"; then \
+		update-mime-database "$(MIMEDIR)"; \
+		command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$(DATADIR)/icons/hicolor" >/dev/null || true; \
+		command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(APPLICATIONSDIR)" >/dev/null || true; \
+	fi
+	@echo "Installed Krimply under $(DESTDIR)$(PREFIX)"
+
+uninstall-nori:
+	rm -f "$(DESTDIR)$(BINDIR)/shrimply-ffmpeg" "$(DESTDIR)$(BINDIR)/krimply" "$(DESTDIR)$(BINDIR)/$(NORI_BIN)"
+	rm -f "$(DESTDIR)$(APPLICATIONSDIR)/io.github.basdoas.Krimply.desktop" \
+		"$(DESTDIR)$(DATADIR)/metainfo/io.github.basdoas.Krimply.metainfo.xml" \
+		"$(DESTDIR)$(ICONDIR)/io.github.basdoas.Krimply.svg" \
+		"$(DESTDIR)$(MIMEDIR)/packages/io.github.basdoas.Krimply.xml"
+
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/shrimply-ffmpeg"
 	@test "$$(readlink "$(DESTDIR)$(BINDIR)/ebi" 2>/dev/null)" != "$(BIN_NAME)" || rm -f "$(DESTDIR)$(BINDIR)/ebi"
@@ -499,4 +539,4 @@ ANDROID_MEDIA_ENV = SYSTEM_DEPS_LINK=static PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_
 .PHONY: check lint test fmt fmt-check docs docs-check dev-compute-server compute-server-check manim manim-python-check
 .PHONY: gtk-components-showcase ebi-check dev-project-server project-server project-server-release project-server-check project-server-smoke
 
-.PHONY: nori-build nori-release nori-check dev-nori nori-dev
+.PHONY: nori-build nori-release nori-check dev-nori nori-dev install-nori uninstall-nori run

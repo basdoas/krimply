@@ -25,7 +25,7 @@ See the original program shrimply's [documentation](https://shrimply.pages.dev) 
 
 ## Install
 
-The Qt/KDE build requires a supported NVIDIA GPU and driver. Updates are delivered automatically through Discover, `flatpak update`, or `dnf upgrade`.
+Updates are delivered automatically through Discover, `flatpak update`, or `dnf upgrade`.
 
 ### Flatpak (any Linux distro)
 
@@ -46,17 +46,13 @@ sudo dnf install krimply
 
 ## Building
 
-The Qt/KDE frontend is Krimply's main Linux application:
+The KDE Breeze-styled Nori frontend is Krimply's main Linux application:
 
-- Build and run: `make dev-qt` (or `make run`)
-- Install: `make install-qt`
+- Build and run: `make dev-nori` (or `make run`)
+- Install: `make install-nori`
 - GTK frontend (still available): `make dev` / `make install`
 
-On Fedora, install the Qt/KDE dependencies first:
-
-```sh
-sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel kf6-qqc2-desktop-style kf6-kirigami
-```
+On Fedora, install the system dependencies first with `make deps-fedora`.
 
 ## Contributing
 

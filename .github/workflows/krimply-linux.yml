@@ -13,10 +13,8 @@ on:
       - ".cargo/**"
       - ".gitmodules"
       - "assets/**"
-      - "crates/**"
-      - "sanim/crates/**"
-      - "sanim/Cargo.toml"
-      - "sanim/Cargo.lock"
+      - "core/**"
+      - "editor/**"
       - "external/**"
       - "vendor/**"
       - "Cargo.lock"
@@ -44,13 +42,10 @@ defaults:
 env:
   TZ: UTC
   CARGO_HOME: /usr/local/cargo
-  CUDA_KEYRING_SHA256: d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba
-  CUDA_SERIES: 12-9
-  CUDA_VERSION: "12.9"
-  FLATPAK_BUILD_DIR: target/flatpak-qt/build
+  FLATPAK_BUILD_DIR: target/flatpak-nori/build
   FLATPAK_BUNDLE: dist/krimply-x86_64.flatpak
-  FLATPAK_REPO_DIR: target/flatpak-qt/repo
-  FLATPAK_STATE_DIR: target/flatpak-qt/state
+  FLATPAK_REPO_DIR: target/flatpak-nori/repo
+  FLATPAK_STATE_DIR: target/flatpak-nori/state
   FLATPAK_PAGES_DIR: target/flatpak-pages
   FLATPAK_PAGES_URL: https://basdoas.github.io/krimply
   KDE_RUNTIME_VERSION: "6.10"
@@ -99,16 +94,6 @@ jobs:
             librsvg2-common \
             make \
             pkg-config
-
-          cuda_keyring="${RUNNER_TEMP}/cuda-keyring.deb"
-          curl --fail --location --silent --show-error \
-            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb" \
-            --output "${cuda_keyring}"
-          echo "${CUDA_KEYRING_SHA256}  ${cuda_keyring}" | sha256sum --check --strict
-          sudo dpkg --install "${cuda_keyring}"
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends "cuda-nvcc-${CUDA_SERIES}"
-          sudo apt-get clean
 
           sudo install -d -o "${USER}" -g "$(id -gn)" "${RUSTUP_HOME}" "${CARGO_HOME}"
           sudo install -d /usr/local/libclang-deps
@@ -184,7 +169,7 @@ jobs:
         id: dependency-cache-key
         run: |
           {
-            sed '/^  - name: krimply-qt$/,$d' io.github.basdoas.Krimply.yml
+            sed '/^  - name: krimply-nori$/,$d' io.github.basdoas.Krimply.yml
             git rev-parse :external/ffmpeg
             printf '%s\n' "${{ hashFiles('packaging/flatpak/*.patch') }}"
           } \
@@ -197,9 +182,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.FLATPAK_STATE_DIR }}
-          key: krimply-flatpak-dependencies-v2-ubuntu-24.04-${{ runner.arch }}-cuda-${{ env.CUDA_VERSION }}-${{ steps.dependency-cache-key.outputs.hash }}
+          key: krimply-flatpak-dependencies-v3-ubuntu-24.04-${{ runner.arch }}-${{ steps.dependency-cache-key.outputs.hash }}
           restore-keys: |
-            krimply-flatpak-dependencies-v2-ubuntu-24.04-${{ runner.arch }}-cuda-${{ env.CUDA_VERSION }}-
+            krimply-flatpak-dependencies-v3-ubuntu-24.04-${{ runner.arch }}-
 
       - name: Prepare Flatpak dependencies
         if: steps.dependency-cache.outputs.cache-hit != 'true'
@@ -212,7 +197,7 @@ jobs:
             --force-clean \
             --state-dir="${FLATPAK_STATE_DIR}" \
             --install-deps-from=flathub \
-            --stop-at=krimply-qt \
+            --stop-at=krimply-nori \
             "${FLATPAK_BUILD_DIR}" \
             "${{ steps.source.outputs.manifest }}"
 
@@ -230,7 +215,7 @@ jobs:
           native_versions="$(dpkg-query -W)"
           native_hash="$(printf '%s\n' "${ImageOS}" "${ImageVersion}" "${sdk_commit}" "${native_versions}" "${{ steps.dependency-cache-key.outputs.hash }}" \
             | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1)"
-          echo "prefix=krimply-flatpak-application-v2-ubuntu-24.04-${{ runner.arch }}-cuda-${CUDA_VERSION}-${{ hashFiles('rust-toolchain.toml') }}-${native_hash}" >> "${GITHUB_OUTPUT}"
+          echo "prefix=krimply-flatpak-application-v3-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${native_hash}" >> "${GITHUB_OUTPUT}"
 
       - name: Restore Flatpak application cache
         id: application-cache
@@ -239,9 +224,9 @@ jobs:
           path: |
             ${{ env.FLATPAK_STATE_DIR }}/ccache/cargo-home
             ${{ env.FLATPAK_STATE_DIR }}/ccache/cargo-target
-          key: ${{ steps.application-cache-key.outputs.prefix }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'external/**/Cargo.toml', '.cargo/config.toml', 'Makefile', 'io.github.basdoas.Krimply.yml', 'packaging/flatpak/nvcc-g++', '.github/workflows/krimply-linux.yml') }}-${{ github.sha }}
+          key: ${{ steps.application-cache-key.outputs.prefix }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'core/**/Cargo.toml', 'editor/**/Cargo.toml', 'external/**/Cargo.toml', '.cargo/config.toml', 'Makefile', 'io.github.basdoas.Krimply.yml', '.github/workflows/krimply-linux.yml') }}-${{ github.sha }}
           restore-keys: |
-            ${{ steps.application-cache-key.outputs.prefix }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'external/**/Cargo.toml', '.cargo/config.toml', 'Makefile', 'io.github.basdoas.Krimply.yml', 'packaging/flatpak/nvcc-g++', '.github/workflows/krimply-linux.yml') }}-
+            ${{ steps.application-cache-key.outputs.prefix }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'core/**/Cargo.toml', 'editor/**/Cargo.toml', 'external/**/Cargo.toml', '.cargo/config.toml', 'Makefile', 'io.github.basdoas.Krimply.yml', '.github/workflows/krimply-linux.yml') }}-
             ${{ steps.application-cache-key.outputs.prefix }}-
 
       - name: Build Flatpak
@@ -281,7 +266,7 @@ jobs:
           CACHE_KEY: ${{ steps.application-cache.outputs.cache-primary-key }}
         run: |
           bash .github/scripts/prune-application-caches.sh "${CACHE_KEY}" \
-            "krimply-flatpak-application-v2-ubuntu-24.04-${{ runner.arch }}-"
+            "krimply-flatpak-application-v3-ubuntu-24.04-${{ runner.arch }}-"
 
       - name: Prepare signed repository and bundle
         env:
@@ -349,9 +334,9 @@ jobs:
           path: |
             ~/rpm-cache/cargo
             ~/rpm-cache/target
-          key: krimply-rpm-fedora-${{ matrix.fedora }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}-${{ github.sha }}
+          key: krimply-rpm-fedora-${{ matrix.fedora }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'core/**/Cargo.toml', 'editor/**/Cargo.toml') }}-${{ github.sha }}
           restore-keys: |
-            krimply-rpm-fedora-${{ matrix.fedora }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}-
+            krimply-rpm-fedora-${{ matrix.fedora }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'core/**/Cargo.toml', 'editor/**/Cargo.toml') }}-
             krimply-rpm-fedora-${{ matrix.fedora }}-
 
       - name: Build and sign RPM in Fedora ${{ matrix.fedora }}

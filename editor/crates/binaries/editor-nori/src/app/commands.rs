@@ -442,7 +442,7 @@ impl App {
                 self.dialog = Some(Dialog::new("Keyboard shortcuts", Vec::new()).message(keys));
             }
             Project::About => {
-                self.dialog = Some(Dialog::new("Shrimply", Vec::new()).message(launcher::version()))
+                self.dialog = Some(Dialog::new("Krimply", Vec::new()).message(launcher::version()))
             }
             Project::Close => self.close(event_loop)?,
             _ => return Err(format!("{} is unavailable in this window", action.label())),

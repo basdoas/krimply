@@ -88,6 +88,7 @@ impl<'a> Header<'a> {
 
     fn metrics(style: Style) -> (f32, f32, f32) {
         match style {
+            Style::Breeze => (24.0, 4.0, 10.0),
             Style::Adwaita => (24.0, 3.0, 10.0),
             Style::Fluent => (42.0, 2.0, 1.0),
             Style::MaterialExpressive => (30.0, 6.0, 10.0),
@@ -120,6 +121,10 @@ impl<'a> Header<'a> {
                 };
                 let mut button = Button::new(label, Action::Window(action));
                 button = match self.style {
+                    Style::Breeze if action == Command::Close => {
+                        button.hover_style(ButtonStyle::ERROR).radius(Radius::Full)
+                    }
+                    Style::Breeze => button.style(ButtonStyle::SURFACE).radius(Radius::Full),
                     Style::Adwaita => button.style(ButtonStyle::SURFACE).radius(Radius::Full),
                     Style::MaterialExpressive => button.style(ButtonStyle::SURFACE),
                     Style::Fluent if action == Command::Close => {

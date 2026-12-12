@@ -8,7 +8,7 @@ mod switch;
 
 use panko::{Color, Vec2};
 use panko_interpolation::cubic_bezier;
-use presets::{Adwaita, Fluent, MacOs, MaterialExpressive, ThemeStyle};
+use presets::{Adwaita, Breeze, Fluent, MacOs, MaterialExpressive, ThemeStyle};
 use std::time::Duration;
 
 pub use button::{
@@ -372,13 +372,15 @@ pub struct PlatformPalette {
 pub enum Style {
     #[default]
     Fluent,
+    Breeze,
     Adwaita,
     MaterialExpressive,
     MacOs,
 }
 
 impl Style {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::Breeze,
         Self::Adwaita,
         Self::Fluent,
         Self::MaterialExpressive,
@@ -387,6 +389,7 @@ impl Style {
 
     pub const fn id(self) -> &'static str {
         match self {
+            Self::Breeze => "breeze",
             Self::Adwaita => "adwaita",
             Self::Fluent => "fluent",
             Self::MaterialExpressive => "material-expressive",
@@ -403,6 +406,7 @@ impl Style {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Breeze => "Breeze",
             Self::Fluent => "Fluent",
             Self::Adwaita => "Adwaita",
             Self::MaterialExpressive => "Material Expressive",
@@ -412,6 +416,7 @@ impl Style {
 
     fn provider(self) -> &'static dyn ThemeStyle {
         match self {
+            Self::Breeze => &Breeze,
             Self::Adwaita => &Adwaita,
             Self::Fluent => &Fluent,
             Self::MaterialExpressive => &MaterialExpressive,
@@ -457,6 +462,12 @@ impl Style {
                     easing: math::material_dialog_exit,
                 },
                 exit_scale: None,
+                ..ModalStyle::default()
+            },
+            Self::Breeze => ModalStyle {
+                opening_scale: 0.96,
+                shadow: 8.0,
+                scrim_opacity: 0.28,
                 ..ModalStyle::default()
             },
             Self::Fluent => ModalStyle::default(),
