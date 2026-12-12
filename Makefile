@@ -136,7 +136,8 @@ MIME_ICONDIR ?= $(DATADIR)/icons/hicolor/scalable/mimetypes
 PROJECT_MIME := assets/dev.shrimply.Shrimply-mime.xml
 PROJECT_ICON := assets/icons/dev.shrimply.Shrimply-project.svg
 DESKTOP_FILE := assets/dev.shrimply.Shrimply.desktop
-QT_DESKTOP_FILE := assets/dev.shrimply.Shrimply.Qt.desktop
+QT_DESKTOP_FILE := assets/io.github.basdoas.Krimply.desktop
+QT_METAINFO_FILE := assets/io.github.basdoas.Krimply.metainfo.xml
 APP_ICON := assets/icons/dev.shrimply.Shrimply.svg
 APPKIT_ICON_SOURCE := packaging/macos/Shrimply.icon
 APPKIT_ICON_DIR := $(CARGO_TARGET_DIR)/macos-icon
@@ -264,7 +265,7 @@ project-mime:
 
 uninstall-desktop-assets:
 	@set -e; if test ! -e "$(DESTDIR)$(APPLICATIONSDIR)/dev.shrimply.Shrimply.desktop" && \
-		test ! -e "$(DESTDIR)$(APPLICATIONSDIR)/dev.shrimply.Shrimply.Qt.desktop"; then \
+		test ! -e "$(DESTDIR)$(APPLICATIONSDIR)/io.github.basdoas.Krimply.desktop"; then \
 		rm -rf "$(DESTDIR)$(MANIM_WORKER_RESOURCE_DIR)" "$(DESTDIR)$(MANIM_SOURCE_RESOURCE_DIR)" "$(DESTDIR)$(PREFIX)/lib/shrimply/ffmpeg"; \
 		rm -f "$(DESTDIR)$(MIMEDIR)/packages/dev.shrimply.Shrimply-mime.xml" \
 			"$(DESTDIR)$(MIME_ICONDIR)/dev.shrimply.Shrimply-project.svg" \
@@ -350,7 +351,9 @@ qt-build: native-deps qt-native-deps cuda-artifacts
 
 dev-qt: SHELL := /bin/bash
 qt-desktop-file: desktop-icon project-mime
-	sed -e 's|^Exec=.*|Exec="$(abspath $(QT_TARGET_DIR))/debug/$(QT_BIN_NAME)" %f|' -e 's|^TryExec=.*|TryExec=$(abspath $(QT_TARGET_DIR))/debug/$(QT_BIN_NAME)|' $(QT_DESKTOP_FILE) | $(INSTALL) -Dm644 /dev/stdin "$(DESTDIR)$(APPLICATIONSDIR)/dev.shrimply.Shrimply.Qt.desktop"
+	$(INSTALL) -Dm644 $(APP_ICON) "$(DESTDIR)$(ICONDIR)/io.github.basdoas.Krimply.svg"
+	$(INSTALL) -Dm644 $(QT_METAINFO_FILE) "$(DESTDIR)$(DATADIR)/metainfo/io.github.basdoas.Krimply.metainfo.xml"
+	sed -e 's|^Exec=.*|Exec="$(abspath $(QT_TARGET_DIR))/debug/$(QT_BIN_NAME)" %f|' -e 's|^TryExec=.*|TryExec=$(abspath $(QT_TARGET_DIR))/debug/$(QT_BIN_NAME)|' $(QT_DESKTOP_FILE) | $(INSTALL) -Dm644 /dev/stdin "$(DESTDIR)$(APPLICATIONSDIR)/io.github.basdoas.Krimply.desktop"
 	@if test -z "$(DESTDIR)"; then \
 		command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(APPLICATIONSDIR)" >/dev/null || true; \
 	fi
@@ -761,7 +764,9 @@ endif
 	$(INSTALL) -Dm644 vendor/vision/LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/OpenCV-Vision.txt"
 	$(INSTALL) -Dm644 crates/math/color/src/css/LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/GTK-Pango-Color.txt"
 	$(INSTALL) -Dm644 crates/math/color/src/css/NOTICE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/GTK-Pango-Color-NOTICE.txt"
-	sed -e 's|^Exec=.*|Exec="$(QT_BINDIR)/$(QT_BIN_NAME)" %f|' -e 's|^TryExec=.*|TryExec=$(QT_BINDIR)/$(QT_BIN_NAME)|' $(QT_DESKTOP_FILE) | $(INSTALL) -Dm644 /dev/stdin "$(DESTDIR)$(APPLICATIONSDIR)/dev.shrimply.Shrimply.Qt.desktop"
+	$(INSTALL) -Dm644 $(APP_ICON) "$(DESTDIR)$(ICONDIR)/io.github.basdoas.Krimply.svg"
+	$(INSTALL) -Dm644 $(QT_METAINFO_FILE) "$(DESTDIR)$(DATADIR)/metainfo/io.github.basdoas.Krimply.metainfo.xml"
+	sed -e 's|^Exec=.*|Exec="$(QT_BINDIR)/$(QT_BIN_NAME)" %f|' -e 's|^TryExec=.*|TryExec=$(QT_BINDIR)/$(QT_BIN_NAME)|' $(QT_DESKTOP_FILE) | $(INSTALL) -Dm644 /dev/stdin "$(DESTDIR)$(APPLICATIONSDIR)/io.github.basdoas.Krimply.desktop"
 	@if test -z "$(DESTDIR)"; then \
 		command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(APPLICATIONSDIR)" >/dev/null || true; \
 	fi
@@ -786,7 +791,9 @@ uninstall-qt:
 	rm -f "$(DESTDIR)$(QT_BINDIR)/shrimply-ffmpeg"
 	rm -f "$(DESTDIR)$(QT_BINDIR)/$(QT_BIN_NAME)"
 	rm -f "$(DESTDIR)$(QT_BINDIR)/$(QT_EDITOR_BIN_NAME)"
-	rm -f "$(DESTDIR)$(APPLICATIONSDIR)/dev.shrimply.Shrimply.Qt.desktop"
+	rm -f "$(DESTDIR)$(APPLICATIONSDIR)/io.github.basdoas.Krimply.desktop"
+	rm -f "$(DESTDIR)$(ICONDIR)/io.github.basdoas.Krimply.svg"
+	rm -f "$(DESTDIR)$(DATADIR)/metainfo/io.github.basdoas.Krimply.metainfo.xml"
 	$(MAKE) uninstall-desktop-assets
 
 .PHONY: intel-feature-validation

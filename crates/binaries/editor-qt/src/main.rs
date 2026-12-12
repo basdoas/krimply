@@ -24,7 +24,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     backend::qobject::force_opengl();
-    QGuiApplication::set_desktop_file_name(&QString::from("dev.shrimply.Shrimply.Qt"));
+    QGuiApplication::set_desktop_file_name(&QString::from("io.github.basdoas.Krimply"));
     let mut app = shrimply_application_qt::new_widget_application();
     let Some(mut app) = app.as_mut() else {
         eprintln!("could not create Qt application");
