@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Shrimply Qt
+Name=Krimply
 GenericName=Video Editor
-Comment=A simple video editor
+Comment=A simple video editor for KDE Plasma
 Exec=/usr/libexec/shrimply/qt/shrimply %f
 TryExec=/usr/libexec/shrimply/qt/shrimply
 Icon=dev.shrimply.Shrimply

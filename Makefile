@@ -375,7 +375,7 @@ docs:
 docs-check:
 	uv run --project docs --locked sphinx-build -W --keep-going docs/source docs/build
 
-run: dev
+run: dev-qt
 
 run-qt: qt-build
 	$(BUILD_ENV) RUST_LOG=$(RUST_LOG) $(QT_TARGET_DIR)/debug/$(QT_BIN_NAME)

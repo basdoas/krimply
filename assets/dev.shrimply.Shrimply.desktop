@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Shrimply
+Name=Krimply (GTK)
 GenericName=Video Editor
 Comment=A simple video editor
 Exec=shrimply %f

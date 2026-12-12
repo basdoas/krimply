@@ -38,6 +38,7 @@ InspectorCard {
             }
         },
         ToolButton {
+            icon.name: "edit-copy"
             icon.source: "qrc:/shrimply/icons/edit-copy-symbolic.svg"
             icon.color: palette.buttonText
             display: AbstractButton.IconOnly

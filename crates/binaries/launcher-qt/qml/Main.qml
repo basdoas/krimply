@@ -13,7 +13,7 @@ ApplicationWindow {
     minimumWidth: 560
     minimumHeight: 420
     visible: true
-    title: backend.text("Shrimply")
+    title: "Krimply"
 
     readonly property int sidebarWidth: 200
     readonly property int pageMargin: 12

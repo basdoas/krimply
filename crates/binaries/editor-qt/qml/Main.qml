@@ -442,6 +442,7 @@ ApplicationWindow {
                                 ToolButton {
                                     id: previewStatusButton
                                     Layout.alignment: Qt.AlignHCenter
+                                    icon.name: "checkbox"
                                     icon.source: "qrc:/shrimply/icons/checkbox-checked-symbolic.svg"
                                     text: backend.translate("Ready")
                                     display: AbstractButton.IconOnly
@@ -481,6 +482,7 @@ ApplicationWindow {
                                 }
                                 ToolSeparator {}
                                 ToolButton {
+                                    icon.name: "document-edit"
                                     icon.source: "qrc:/shrimply/icons/document-edit-symbolic.svg"
                                     text: backend.translate("Pen")
                                     display: AbstractButton.IconOnly
@@ -570,14 +572,17 @@ ApplicationWindow {
                                 Layout.column: 0
                                 Layout.columnSpan: 1
                                 Layout.alignment: Qt.AlignLeft
-                                ToolButton { icon.source: "qrc:/shrimply/icons/media-seek-backward-symbolic.svg"; onClicked: backend.stepFrame(-1) }
+                                ToolButton { icon.name: "media-seek-backward"; icon.source: "qrc:/shrimply/icons/media-seek-backward-symbolic.svg"; onClicked: backend.stepFrame(-1) }
                                 ToolButton {
+                                    icon.name: backend.playing
+                                        ? "media-playback-pause"
+                                        : "media-playback-start"
                                     icon.source: backend.playing
                                         ? "qrc:/shrimply/icons/media-playback-pause-symbolic.svg"
                                         : "qrc:/shrimply/icons/media-playback-start-symbolic.svg"
                                     onClicked: backend.togglePlaying()
                                 }
-                                ToolButton { icon.source: "qrc:/shrimply/icons/media-seek-forward-symbolic.svg"; onClicked: backend.stepFrame(1) }
+                                ToolButton { icon.name: "media-seek-forward"; icon.source: "qrc:/shrimply/icons/media-seek-forward-symbolic.svg"; onClicked: backend.stepFrame(1) }
                             }
                             Slider {
                                 Layout.row: 0
@@ -602,6 +607,9 @@ ApplicationWindow {
                             ToolButton {
                                 Layout.row: 0
                                 Layout.column: 3
+                                icon.name: window.fullscreenPreview
+                                    ? "view-restore"
+                                    : "view-fullscreen"
                                 icon.source: window.fullscreenPreview
                                     ? "qrc:/shrimply/icons/view-restore-symbolic.svg"
                                     : "qrc:/shrimply/icons/view-fullscreen-symbolic.svg"
@@ -706,6 +714,7 @@ ApplicationWindow {
                                 timelineLoader.item.cutEnabled = false
                         }
                         ToolButton {
+                            icon.name: "edit-cut"
                             icon.source: "qrc:/shrimply/icons/edit-cut-symbolic.svg"
                             text: backend.translate("Cut")
                             display: AbstractButton.IconOnly
@@ -898,6 +907,12 @@ ApplicationWindow {
                         enabled: modelData.enabled
                         checkable: modelData.checkable
                         checked: modelData.checked
+                        icon.name: modelData.label === "Copy"
+                            ? "edit-copy"
+                            : modelData.label === "Cut"
+                            ? "edit-cut"
+                            : modelData.label === "Paste"
+                            ? "edit-paste" : ""
                         icon.source: modelData.label === "Copy"
                             ? "qrc:/shrimply/icons/edit-copy-symbolic.svg"
                             : modelData.label === "Cut"

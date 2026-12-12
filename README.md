@@ -23,6 +23,20 @@ However, if you noticed any performance/correctness issue, please open issues in
 
 See the original program shrimply's [documentation](https://shrimply.pages.dev) for more.
 
+## Building
+
+The Qt/KDE frontend is Krimply's main Linux application:
+
+- Build and run: `make dev-qt` (or `make run`)
+- Install: `make install-qt`
+- GTK frontend (still available): `make dev` / `make install`
+
+On Fedora, install the Qt/KDE dependencies first:
+
+```sh
+sudo dnf install qt6-qtbase-devel qt6-qtdeclarative-devel kf6-qqc2-desktop-style kf6-kirigami
+```
+
 ## Contributing
 
 Contributions are welcome.

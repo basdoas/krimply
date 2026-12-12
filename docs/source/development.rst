@@ -12,7 +12,7 @@ A source build needs about 70 GB free. The setup targets Fedora:
    $ make deps-fedora
    $ make dev
 
-The Qt launcher is ``make dev-qt``. The dev log is ``target/shrimply-dev.log``.
+The Qt launcher is ``make dev-qt`` (and ``make run`` now launches the Qt app). The dev log is ``target/shrimply-dev.log``.
 
 * **Slang**: downloaded automatically during build (requires ``curl``, ``tar``,
   and ``sha256sum``). To use a local copy, set ``SLANG_LIBRARY_DIR`` and

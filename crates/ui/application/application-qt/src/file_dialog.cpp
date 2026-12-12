@@ -1,9 +1,11 @@
 #include "file_dialog.h"
 
 #include <QApplication>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QIcon>
+#include <QLibraryInfo>
 #include <QPalette>
 #include <QQuickStyle>
 #include <QResource>
@@ -23,6 +25,15 @@ bool register_rcc_resource(const uint8_t *rcc_data)
   return QResource::registerResource(reinterpret_cast<const uchar *>(rcc_data));
 }
 
+// Plasma session with KDE's Qt Quick desktop style installed.
+static bool kde_desktop_style_available()
+{
+  const auto desktops = qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(u':');
+  return desktops.contains(QStringLiteral("KDE"), Qt::CaseInsensitive)
+    && QFile::exists(QLibraryInfo::path(QLibraryInfo::QmlImportsPath)
+                     + QStringLiteral("/org/kde/desktop/qmldir"));
+}
+
 std::unique_ptr<QGuiApplication> new_widget_application()
 {
   QVector<QByteArray> arguments{ QByteArrayLiteral("shrimply") };
@@ -35,7 +46,10 @@ std::unique_ptr<QGuiApplication> new_widget_application()
 #ifdef Q_OS_WIN
   QQuickStyle::setStyle(quick_style.isEmpty() ? QStringLiteral("FluentWinUI3") : quick_style);
 #else
-  QQuickStyle::setStyle(quick_style.isEmpty() ? QStringLiteral("Fusion") : quick_style);
+  const auto default_style = kde_desktop_style_available()
+    ? QStringLiteral("org.kde.desktop")
+    : QStringLiteral("Fusion");
+  QQuickStyle::setStyle(quick_style.isEmpty() ? default_style : quick_style);
 #endif
   QApplication::setWindowIcon(QIcon(QStringLiteral(
     ":/shrimply/icons/dev.shrimply.Shrimply-symbolic.svg")));
@@ -99,7 +113,9 @@ static void prepare_dialog(QFileDialog &dialog,
   dialog.setWindowTitle(title);
   dialog.setNameFilter(filter);
 #ifndef Q_OS_WIN
-  dialog.setOption(QFileDialog::DontUseNativeDialog);
+  if (!kde_desktop_style_available()) {
+    dialog.setOption(QFileDialog::DontUseNativeDialog);
+  }
 #endif
   dialog.setWindowModality(Qt::WindowModal);
 

@@ -2355,6 +2355,7 @@ Item {
                             Button {
                                 visible: modifierMenuRow.presentation.pasteVisible
                                 flat: true
+                                icon.name: "edit-paste"
                                 icon.source: "qrc:/shrimply/icons/edit-paste-symbolic.svg"
                                 text: modifierMenuRow.presentation.pasteLabel
                                 display: AbstractButton.IconOnly

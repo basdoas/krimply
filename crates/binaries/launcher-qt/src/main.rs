@@ -62,7 +62,7 @@ fn main() -> ExitCode {
     app.as_mut()
         .set_application_name(&QString::from("shrimply"));
     app.as_mut()
-        .set_application_display_name(&QString::from("Shrimply"));
+        .set_application_display_name(&QString::from("Krimply"));
     let mut engine = QQmlApplicationEngine::new();
     let Some(mut engine) = engine.as_mut() else {
         eprintln!("could not create QML engine");

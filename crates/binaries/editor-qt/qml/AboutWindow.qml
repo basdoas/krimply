@@ -10,7 +10,7 @@ ApplicationWindow {
     required property var backend
     required property var owner
 
-    title: backend.translate("About Shrimply")
+    title: qsTr("About Krimply")
     transientParent: owner
     modality: Qt.WindowModal
     flags: Qt.Dialog
@@ -52,7 +52,7 @@ ApplicationWindow {
                     spacing: 4
 
                     Label {
-                        text: "Shrimply"
+                        text: "Krimply"
                         font.pointSize: 22
                         font.bold: true
                     }
