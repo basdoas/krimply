@@ -1,0 +1,11 @@
+[package]
+name = "panko-geometry"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+panko.workspace = true
+lyon_path = "1"
+rayon.workspace = true
+serde = { workspace = true, features = ["derive"] }
+uuid = { workspace = true, features = ["v4", "serde"] }

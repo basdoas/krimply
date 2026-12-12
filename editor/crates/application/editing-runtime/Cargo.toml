@@ -1,0 +1,53 @@
+[package]
+name = "shrimply-editing-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+shrimply-visual-core.workspace = true
+async-channel.workspace = true
+base64.workspace = true
+ffmpeg-next.workspace = true
+glib.workspace = true
+serde_json.workspace = true
+shrimply-editing-api = { workspace = true, features = ["local"] }
+shrimply-local-ipc.workspace = true
+shrimply-rpc.workspace = true
+shrimply-audio-engine.workspace = true
+shrimply-blender-core.workspace = true
+shrimply-asset.workspace = true
+shrimply-path-core.workspace = true
+panko-core.workspace = true
+shrimply-manim-bridge.workspace = true
+shrimply-profiling.workspace = true
+shrimply-project-service.workspace = true
+shrimply-project-protocol.workspace = true
+shrimply-project-types.workspace = true
+shrimply-property-model.workspace = true
+shrimply-video-recording = { workspace = true, features = ["stream"] }
+shrimply-project-document.workspace = true
+shrimply-project-evaluation.workspace = true
+shrimply-resource-pipeline.workspace = true
+shrimply-compute-client.workspace = true
+shrimply-editor-state.workspace = true
+shrimply-timeline-edit.workspace = true
+shrimply-transcription.workspace = true
+shrimply-tts.workspace = true
+shrimply-visual-modifiers.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["time", "sync"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tonic.workspace = true
+uuid.workspace = true
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+shrimply-video-recording = { workspace = true, features = ["capture", "stream"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+shrimply-preview-render-metal.workspace = true
+shrimply-video-recording = { workspace = true, features = ["capture"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+shrimply-preview-render-vulkan.workspace = true
+ika = { workspace = true, features = ["image"] }

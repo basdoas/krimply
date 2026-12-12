@@ -6,7 +6,6 @@
 .flatpak-builder
 .slang-artifacts
 Dockerfile
-Dockerfile.flatpak-gtk
 AGENTS.md
 CONTRIBUTING.md
 shared.md
@@ -16,7 +15,7 @@ config/*.sqlite-shm
 config/*.sqlite-wal
 dist
 docs
-server
+compute-server
 target
 
 **/.DS_Store

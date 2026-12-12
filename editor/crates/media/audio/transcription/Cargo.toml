@@ -1,0 +1,11 @@
+[package]
+name = "shrimply-transcription"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hashbrown.workspace = true
+shrimply-audio-engine = { workspace = true }
+shrimply-project-document = { workspace = true, features = ["editor"] }
+panko-core = { workspace = true }
+panko-media = { workspace = true }

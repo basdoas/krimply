@@ -1,8 +1,13 @@
 package dev.shrimply.app
 
+import android.graphics.Rect
+import android.view.ActionMode
+import android.view.Menu
+import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.View
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.background
@@ -22,65 +27,95 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.Dp
 import org.json.JSONObject
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 internal val ColorScheme.previewBackground: Color get() = surfaceContainerLowest
 
+@Composable
+private fun PreviewRailReadout(slotSize: Dp, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Box(modifier.size(slotSize), contentAlignment = Alignment.Center) { content() }
+}
+
 /** Native widgets bind Rust's preview presentation and opaque commands. */
 @Composable
-internal fun PreviewControls(timeline: TimelineSession, modifier: Modifier = Modifier, compact: Boolean = false, pendingOperation: String? = null) {
-    val snapshot by timeline.snapshot
-    val controls = snapshot.optJSONObject("preview_controls") ?: return
+internal fun PreviewControls(timeline: TimelineSession, controls: JSONObject, rail: EditorToolRail,
+    compact: Boolean, pendingOperation: String?) {
     if (!controls.getBoolean("visible")) return
-    val guide = controls.getJSONObject("guide")
-    val size = if (compact) 40.dp else 48.dp
+    val slotSize = rail.slotSize(compact)
     val scope = rememberCoroutineScope()
     var failure by remember { mutableStateOf<String?>(null) }
-    Surface(modifier.width(size), color = MaterialTheme.colorScheme.previewBackground) {
-        Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(Modifier.size(size), contentAlignment = Alignment.Center) {
-                if (controls.getBoolean("loading") || pendingOperation != null) {
-                    CircularProgressIndicator(Modifier.size(16.dp).semantics {
-                        contentDescription = pendingOperation?.ifEmpty { controls.getString("loading_status") } ?: controls.getString("status")
-                    }, strokeWidth = 2.dp)
-                } else {
-                    Icon(iconVector("check-plain-symbolic"), controls.getString("status"), Modifier.size(16.dp))
-                }
-            }
-            Box(Modifier.size(size).semantics { contentDescription = controls.getString("frame_rate_label") }, contentAlignment = Alignment.Center) {
-                Text(controls.getString("frame_rate"), fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-            }
-            Box(Modifier.size(size).semantics { contentDescription = controls.getString("speed_label") }, contentAlignment = Alignment.Center) {
-                Text(controls.getString("speed"), fontSize = 11.sp)
-            }
-            HorizontalDivider()
-            IconToggleButton(checked = guide.getBoolean("active"), enabled = guide.getBoolean("enabled"), onCheckedChange = {
-                val command = guide.getJSONObject("command")
-                scope.launch {
-                    try {
-                        timeline.request(command)
-                    } catch (error: Exception) { failure = error.message }
-                }
-            }, modifier = Modifier.size(size)) {
-                Icon(iconVector("ruler-angled-symbolic"), guide.getString("label"), Modifier.size(16.dp))
-            }
-            controls.optJSONObject("paint")?.let { paint ->
-                PreviewPaintControls(paint, size, controls.getString("close_label")) { command ->
-                    scope.launch {
-                        try { timeline.request(command) } catch (error: Exception) { failure = error.message }
+    fun send(command: JSONObject) {
+        scope.launch {
+            try { timeline.request(command) } catch (error: Exception) { failure = error.message }
+        }
+    }
+    Column(Modifier.width(slotSize).fillMaxHeight().verticalScroll(rememberScrollState()).padding(vertical = rail.padding),
+        verticalArrangement = Arrangement.spacedBy(rail.spacing), horizontalAlignment = Alignment.CenterHorizontally) {
+        for (index in 0 until rail.slots.length()) {
+            val slot = rail.slots.getString(index)
+            key(slot) {
+                when (slot) {
+                    "status" -> PreviewRailReadout(slotSize) {
+                        val loading = controls.getBoolean("loading") || pendingOperation != null
+                        ActivityIndicator(
+                            controls.getString("status_icon"),
+                            pendingOperation?.ifEmpty { controls.getString("loading_status") } ?: controls.getString("status"),
+                            busy = loading, iconSize = rail.iconSize, spinnerSize = rail.spinnerSize,
+                        )
                     }
+                    "frame_rate" -> {
+                        val label = tr("Performance")
+                        EditorToolButton(rail, slotSize, checked = controls.getBoolean("performance_active"),
+                            modifier = Modifier.semantics { contentDescription = label },
+                            onCheckedChange = { send(JSONObject().put("op", "toggle_performance_inspector")) }) {
+                            Text(controls.getString("frame_rate"), fontFamily = FontFamily.Monospace,
+                                fontSize = rail.fpsFontSize, maxLines = 1, softWrap = false)
+                        }
+                    }
+                    "speed" -> PreviewRailReadout(slotSize, Modifier.semantics { contentDescription = controls.getString("speed_label") }) {
+                        Text(controls.getString("speed"), style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    "divider" -> EditorToolDivider(rail)
+                    "guides" -> {
+                        val guide = controls.getJSONObject("guide")
+                        EditorToolButton(rail, slotSize, checked = guide.getBoolean("active"), enabled = guide.getBoolean("enabled"),
+                            onCheckedChange = { send(guide.getJSONObject("command")) }) {
+                            Icon(iconVector(guide.getString("icon")), guide.getString("label"), Modifier.size(rail.iconSize))
+                        }
+                    }
+                    "text_selection" -> controls.optJSONObject("text_selection")?.let { text ->
+                        EditorToolButton(rail, slotSize, checked = text.getBoolean("active"),
+                            onCheckedChange = { send(text.getJSONObject("command")) }) {
+                            val recognizing = text.getBoolean("recognizing")
+                            ActivityIndicator(
+                                text.getString("icon"),
+                                text.getString(if (recognizing) "recognizing_label" else "label"),
+                                busy = recognizing, iconSize = rail.iconSize, spinnerSize = rail.spinnerSize,
+                            )
+                        }
+                    }
+                    else -> error("Unknown preview rail slot: $slot")
                 }
             }
+        }
+        controls.optJSONObject("paint")?.let { paint ->
+            PreviewPaintControls(paint, rail, slotSize, controls.getString("close_label"), ::send)
         }
     }
     failure?.let { message ->
@@ -93,16 +128,14 @@ internal fun PreviewControls(timeline: TimelineSession, modifier: Modifier = Mod
 /** Paint controls carry Rust labels, values and commands; native code only renders them. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PreviewPaintControls(paint: JSONObject, size: androidx.compose.ui.unit.Dp, closeLabel: String, send: (JSONObject) -> Unit) {
+private fun PreviewPaintControls(paint: JSONObject, rail: EditorToolRail, slotSize: Dp, closeLabel: String, send: (JSONObject) -> Unit) {
     val buttons = paint.getJSONArray("buttons")
     for (index in 0 until buttons.length()) {
         val control = buttons.getJSONObject(index)
-        if (control.getBoolean("separator")) HorizontalDivider()
+        if (control.getBoolean("separator")) EditorToolDivider(rail)
         val anchor: @Composable (open: () -> Unit) -> Unit = { open ->
-            IconToggleButton(checked = control.getBoolean("active"),
-                colors = IconButtonDefaults.iconToggleButtonColors(checkedContainerColor = MaterialTheme.colorScheme.secondaryContainer),
-                onCheckedChange = { if (control.isNull("editor")) send(control.getJSONObject("command")) else open() },
-                modifier = Modifier.size(size)) {
+            EditorToolButton(rail, slotSize, checked = control.getBoolean("active"),
+                onCheckedChange = { if (control.isNull("editor")) send(control.getJSONObject("command")) else open() }) {
                 when {
                     !control.isNull("color") -> {
                         val rgba = control.getJSONArray("color")
@@ -110,7 +143,7 @@ private fun PreviewPaintControls(paint: JSONObject, size: androidx.compose.ui.un
                             rgba.getDouble(2).toFloat(), rgba.getDouble(3).toFloat()), CircleShape)
                             .semantics { contentDescription = control.getString("label") })
                     }
-                    !control.isNull("icon") -> Icon(iconVector(control.getString("icon")), control.getString("label"), Modifier.size(16.dp))
+                    !control.isNull("icon") -> Icon(iconVector(control.getString("icon")), control.getString("label"), Modifier.size(rail.iconSize))
                     else -> Text(control.getString("text"), fontSize = 11.sp,
                         modifier = Modifier.semantics { contentDescription = control.getString("label") })
                 }
@@ -133,15 +166,23 @@ private fun PreviewPaintControls(paint: JSONObject, size: androidx.compose.ui.un
 
 /** Native widgets display Rust's menu contract without interpreting its actions. */
 @Composable
-internal fun PreviewContextMenu(timeline: TimelineSession) {
+internal fun BoxScope.PreviewContextMenu(timeline: TimelineSession) {
     val snapshot by timeline.snapshot
-    val menu = snapshot.optJSONObject("preview_context") ?: return
+    val menu = snapshot.optJSONObject("preview_context")
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var failure by remember { mutableStateOf<String?>(null) }
     val send: (JSONObject) -> Unit = { command -> scope.launch {
-        try { timeline.request(command) } catch (error: Exception) { failure = error.message }
+        try {
+            copyPreviewText(context, timeline.request(command))
+        } catch (error: Exception) { failure = error.message }
     } }
-    AdaptiveMenu(expanded = true, bottomSheet = menu.getBoolean("bottom_sheet"),
+    val touchSelection = menu?.optJSONObject("touch_selection")
+    if (menu != null && touchSelection != null) {
+        if (!touchSelection.getBoolean("touch_active")) {
+            TouchTextActions(menu, touchSelection, send)
+        }
+    } else if (menu != null) AdaptiveMenu(expanded = true, bottomSheet = menu.getBoolean("bottom_sheet"),
         dismiss = { send(menu.getJSONObject("dismiss")) }, atPoint = true,
         offset = DpOffset(menu.getDouble("x").dp, menu.getDouble("y").dp)) {
         val items = menu.getJSONArray("items")
@@ -156,15 +197,92 @@ internal fun PreviewContextMenu(timeline: TimelineSession) {
         confirmButton = { TextButton(onClick = { failure = null }) { Text(snapshot.getJSONObject("preview_controls").getString("close_label")) } }) }
 }
 
+@Composable
+private fun BoxScope.TouchTextActions(menu: JSONObject, selection: JSONObject, send: (JSONObject) -> Unit) {
+    val view = LocalView.current
+    val density = LocalDensity.current.density
+    val currentSend by rememberUpdatedState(send)
+    val bounds = selection.getJSONArray("bounds")
+    var origin by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
+    Box(Modifier.matchParentSize().onGloballyPositioned { coordinates ->
+        val viewPosition = IntArray(2)
+        view.getLocationInWindow(viewPosition)
+        origin = coordinates.positionInWindow() - androidx.compose.ui.geometry.Offset(
+            viewPosition[0].toFloat(), viewPosition[1].toFloat(),
+        )
+    })
+    val position = origin ?: return
+    val rect = Rect(
+        (position.x + bounds.getDouble(0) * density).roundToInt(),
+        (position.y + bounds.getDouble(1) * density).roundToInt(),
+        (position.x + bounds.getDouble(2) * density).roundToInt(),
+        (position.y + bounds.getDouble(3) * density).roundToInt(),
+    )
+    val currentRect by rememberUpdatedState(rect)
+    val serial = menu.getLong("serial")
+    var actionMode by remember(view, serial) { mutableStateOf<ActionMode?>(null) }
+    DisposableEffect(view, serial) {
+        val items = menu.getJSONArray("items")
+        var disposing = false
+        var actionSent = false
+        val mode = view.startActionMode(object : ActionMode.Callback2() {
+            override fun onCreateActionMode(mode: ActionMode, actions: Menu): Boolean {
+                for (index in 0 until items.length()) {
+                    val item = items.getJSONObject(index)
+                    actions.add(Menu.NONE, index, index, item.getString("label")).apply {
+                        isEnabled = item.getBoolean("enabled")
+                        setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                    }
+                }
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: ActionMode, actions: Menu): Boolean = false
+
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+                if (!actionSent) {
+                    actionSent = true
+                    currentSend(items.getJSONObject(item.itemId).getJSONObject("command"))
+                }
+                return true
+            }
+
+            override fun onGetContentRect(mode: ActionMode, view: View, outRect: Rect) {
+                outRect.set(currentRect)
+            }
+
+            override fun onDestroyActionMode(mode: ActionMode) {
+                if (!disposing && !actionSent) currentSend(menu.getJSONObject("dismiss"))
+            }
+        }, ActionMode.TYPE_FLOATING)
+        actionMode = mode
+        onDispose {
+            disposing = true
+            mode?.finish()
+        }
+    }
+    LaunchedEffect(actionMode, rect) { actionMode?.invalidateContentRect() }
+}
+
+internal fun copyPreviewText(context: android.content.Context, result: JSONObject) {
+    if (result.isNull("clipboard_text")) return
+    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("", result.getString("clipboard_text")))
+}
+
 /** Raw contacts and buttons enter Rust's shared touch/guide handlers. */
 @OptIn(ExperimentalComposeUiApi::class)
 internal fun Modifier.previewInput(timeline: TimelineSession): Modifier = composed {
     val density = LocalDensity.current.density
-    val viewConfiguration = android.view.ViewConfiguration.get(LocalContext.current)
+    val context = LocalContext.current
+    val viewConfiguration = android.view.ViewConfiguration.get(context)
     val focus = remember { FocusRequester() }
     var size by remember { mutableStateOf(IntSize.Zero) }
     var pressedButtons by remember { mutableIntStateOf(0) }
     var wasFocused by remember { mutableStateOf(false) }
+    var lastClickTime by remember { mutableStateOf(0L) }
+    var lastClickPosition by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    var clickCount by remember { mutableIntStateOf(0) }
     DisposableEffect(timeline.identity) {
         onDispose { timeline.input(floatArrayOf(14f, 0f, 0f, 0f, 0f, 0f)) }
     }
@@ -172,10 +290,8 @@ internal fun Modifier.previewInput(timeline: TimelineSession): Modifier = compos
         val event = key.nativeKeyEvent
         if (event.isSystem || event.keyCode == KeyEvent.KEYCODE_TAB) return@onPreviewKeyEvent false
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return@onPreviewKeyEvent false
-        val flags = (if (event.isShiftPressed) 4 else 0) or (if (event.isCtrlPressed) 8 else 0) or
-            (if (event.isAltPressed) 16 else 0) or (if (event.isMetaPressed) 32 else 0)
         timeline.input(floatArrayOf(42f, event.keyCode.toFloat(),
-            event.getUnicodeChar(event.metaState and KeyEvent.META_CTRL_MASK.inv()).toFloat(), flags.toFloat(),
+            event.shortcutCharacter().toFloat(), event.shortcutModifiers().toFloat(),
             if (event.action == KeyEvent.ACTION_UP) 1f else 0f, event.repeatCount.toFloat()))
         true
     }.onFocusChanged { state ->
@@ -194,10 +310,19 @@ internal fun Modifier.previewInput(timeline: TimelineSession): Modifier = compos
         if (pointer) {
             if (action == MotionEvent.ACTION_DOWN) pressedButtons = event.buttonState
             val buttons = if (action == MotionEvent.ACTION_UP) pressedButtons else event.buttonState
+            if (!pen && action == MotionEvent.ACTION_DOWN) {
+                val position = androidx.compose.ui.geometry.Offset(event.x, event.y)
+                clickCount = if (event.eventTime - lastClickTime <= android.view.ViewConfiguration.getDoubleTapTimeout() &&
+                    (position - lastClickPosition).getDistance() <= viewConfiguration.scaledDoubleTapSlop
+                ) (clickCount + 1).coerceAtMost(3) else 1
+                lastClickTime = event.eventTime
+                lastClickPosition = position
+            }
             val flags = (if (pen) 1 else 0) or (if (buttons and MotionEvent.BUTTON_TERTIARY != 0) 2 else 0) or
                 (if (event.metaState and KeyEvent.META_SHIFT_MASK != 0) 4 else 0) or (if (event.metaState and KeyEvent.META_CTRL_MASK != 0) 8 else 0) or
                 (if (event.metaState and KeyEvent.META_ALT_MASK != 0) 16 else 0) or (if (event.metaState and KeyEvent.META_META_MASK != 0) 32 else 0) or
-                (if (touchpad) 64 else 0) or (if (tool == MotionEvent.TOOL_TYPE_ERASER) 128 else 0)
+                (if (touchpad) 64 else 0) or (if (tool == MotionEvent.TOOL_TYPE_ERASER) 128 else 0) or
+                (if (!pen && action == MotionEvent.ACTION_DOWN) clickCount shl 8 else 0)
             val kind = when (action) {
                 MotionEvent.ACTION_DOWN -> if (event.buttonState and (MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) 19f else 11f
                 MotionEvent.ACTION_MOVE -> 12f

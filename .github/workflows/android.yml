@@ -1,30 +1,39 @@
-name: Android prerelease
+name: Android Dev build
 
 on:
   push:
     branches: [main]
     paths:
       - ".github/workflows/android.yml"
+      - ".github/workflows/publish-zip.yml"
+      - ".github/actions/cache-cargo/**"
+      - ".github/actions/release-cache/**"
       - ".github/actions/setup-android/**"
       - ".github/scripts/publish-prerelease.sh"
       - "android/**"
       - "packaging/android-*.py"
-      - "packaging/cache-skia.py"
       - "packaging/native_sources.py"
       - "packaging/*.patch"
       - ".cargo/**"
       - ".gitmodules"
       - "assets/**"
-      - "crates/**"
-      - "sanim/crates/**"
-      - "sanim/Cargo.toml"
-      - "sanim/Cargo.lock"
+      - "core/**"
+      - "editor/**"
       - "external/**"
       - "vendor/**"
       - "Cargo.lock"
       - "Cargo.toml"
       - "Makefile"
       - "rust-toolchain.toml"
+      - "!editor/crates/ebi/crates/ebi-presenter/**"
+      - "!editor/crates/ika/crates/ika-video/src/browser.rs"
+      - "!editor/crates/ebi/crates/ebi-web/**"
+      - "!editor/crates/ebi/editors/**"
+      - "!editor/crates/ebi/web/**"
+      - "!editor/crates/ika/crates/ika-video/web/**"
+      - "!editor/crates/ika/crates/ika-video/Makefile"
+      - "!vendor/libcodec/shrimply-prores/**"
+      - "!vendor/libcodec/shrimply-video-codec/src/web.c"
       - "!**/*.md"
       - "!**/*.rst"
       - "!**/docs/**"
@@ -33,15 +42,16 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: android-prerelease-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   TZ: UTC
 
 jobs:
   build:
+    permissions:
+      contents: write
+    concurrency:
+      group: android-build-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -53,20 +63,22 @@ jobs:
       - uses: ./.github/actions/setup-android
         id: setup
 
-      - name: Build the release APK
-        run: make android-build ANDROID_PROFILE=release ANDROID_SDK_ROOT="${ANDROID_HOME}"
-
-      - name: Archive compiled Skia binaries
-        id: skia-archive
-        if: steps.setup.outputs.skia-hit != 'true'
-        run: python3 packaging/cache-skia.py target/aarch64-linux-android/release/build "${SKIA_ARCHIVE}"
-
-      - name: Save Android Skia binaries
-        if: steps.skia-archive.outputs.ready == 'true'
-        uses: actions/cache/save@v6
+      - name: Cache compiled Cargo artifacts
+        uses: ./.github/actions/release-cache
+        env:
+          TARGET_ABI: ${{ steps.setup.outputs.native-cache-key }}-${{ hashFiles('Cargo.toml', 'core/**/Cargo.toml', 'editor/**/Cargo.toml', 'external/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml') }}
         with:
-          path: ${{ env.SKIA_ARCHIVE }}
-          key: ${{ steps.setup.outputs.skia-key }}
+          scope: android-target
+          paths: |
+            target/release
+            target/aarch64-linux-android/release
+          key: ${{ env.TARGET_ABI }}-${{ github.sha }}
+          restore-prefix: ${{ env.TARGET_ABI }}-
+
+      - name: Build the release APK
+        env:
+          SHRIMPLY_DEV_BUILD: "1"
+        run: make android-build ANDROID_PROFILE=release ANDROID_SDK_ROOT="${ANDROID_HOME}"
 
       - name: Sign, verify, and package the release APK
         env:
@@ -91,47 +103,19 @@ jobs:
           python3 packaging/android-check.py "${apk}" \
             "${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
             "${ANDROID_HOME}"
-          (cd dist && zip -9 -q shrimply-android-arm64.zip shrimply-android-arm64.apk && sha256sum shrimply-android-arm64.zip > shrimply-android-arm64.zip.sha256)
+          (cd dist && zip -9 -q shrimply-android-arm64.zip shrimply-android-arm64.apk)
 
       - name: Upload signed release APK ZIP
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: shrimply-android-arm64
-          path: |
-            dist/shrimply-android-arm64.zip
-            dist/shrimply-android-arm64.zip.sha256
+          path: dist/shrimply-android-arm64.zip
           if-no-files-found: error
 
   publish:
-    if: github.ref == 'refs/heads/main'
     needs: build
-    runs-on: ubuntu-24.04
+    uses: ./.github/workflows/publish-zip.yml
     permissions:
       contents: write
-    defaults:
-      run:
-        shell: bash
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Download release assets
-        uses: actions/download-artifact@v6
-        with:
-          name: shrimply-android-arm64
-          path: dist
-
-      - name: Verify release archive
-        run: |
-          (cd dist && sha256sum --check --strict shrimply-android-arm64.zip.sha256)
-          unzip -tq dist/shrimply-android-arm64.zip
-
-      - name: Publish prerelease
-        run: |
-          bash .github/scripts/publish-prerelease.sh \
-            "dist/shrimply-android-arm64.zip"
+    with:
+      artifact: shrimply-android-arm64

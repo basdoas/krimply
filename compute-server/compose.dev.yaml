@@ -1,0 +1,7 @@
+services:
+  server:
+    image: shrimply-compute:dev
+    build:
+      context: .
+      args:
+        SHRIMPLY_SERVER_GIT_HASH: ${SHRIMPLY_SERVER_GIT_HASH:-}

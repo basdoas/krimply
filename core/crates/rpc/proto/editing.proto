@@ -1,0 +1,34 @@
+syntax = "proto3";
+package shrimply.editing.v2;
+
+import "waveform.proto";
+
+service EditingService {
+  rpc Version(Project) returns (Build);
+  rpc Handshake(Project) returns (Ready);
+  rpc Execute(Command) returns (Reply);
+  rpc UpdatePresence(Command) returns (Reply);
+  rpc Waveform(WaveformRequest) returns (shrimply.waveform.Peaks);
+}
+message Project { string path = 1; }
+message WaveformRequest {
+  string path = 1;
+  string item = 2;
+  string key = 3;
+}
+message Build {
+  string version = 1;
+  optional string git_hash = 2;
+  uint32 protocol = 3;
+  optional uint64 source_time = 4;
+}
+message Ready {
+  string mode = 1;
+  optional string project_path = 2;
+  optional string project_name = 3;
+}
+message Command {
+  string path = 1;
+  bytes msgpack = 2;
+}
+message Reply { bytes msgpack = 1; }

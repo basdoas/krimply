@@ -1,4 +1,4 @@
-name: Nix Flake Build & Cachix Push
+name: Nix Dev build
 
 on:
   push:
@@ -11,16 +11,23 @@ on:
       - "flake.lock"
       - "pkgs/**"
       - "packaging/linux/**"
-      - "crates/**"
-      - "sanim/crates/**"
-      - "sanim/Cargo.toml"
-      - "sanim/Cargo.lock"
+      - "core/**"
+      - "editor/**"
       - "assets/**"
       - "vendor/**"
       - "Cargo.lock"
       - "Cargo.toml"
       - "Makefile"
       - "rust-toolchain.toml"
+      - "!editor/crates/ebi/crates/ebi-presenter/**"
+      - "!editor/crates/ika/crates/ika-video/src/browser.rs"
+      - "!editor/crates/ebi/crates/ebi-web/**"
+      - "!editor/crates/ebi/editors/**"
+      - "!editor/crates/ebi/web/**"
+      - "!editor/crates/ika/crates/ika-video/web/**"
+      - "!editor/crates/ika/crates/ika-video/Makefile"
+      - "!vendor/libcodec/shrimply-prores/**"
+      - "!vendor/libcodec/shrimply-video-codec/src/web.c"
       - "!**/*.md"
       - "!**/*.rst"
       - "!**/docs/**"
@@ -95,7 +102,6 @@ jobs:
           echo "=== Built binaries in result/bin ==="
           ls -la result/bin/
           test -x result/bin/shrimply
-          test -x result/bin/shrimply-editor
 
       - name: Explicitly push build result to Cachix
         if: ${{ env.CACHIX_CACHE != '' && env.CACHIX_AUTH_TOKEN != '' }}

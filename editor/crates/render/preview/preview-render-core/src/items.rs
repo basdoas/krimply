@@ -1,0 +1,327 @@
+use super::*;
+use shrimply_project_document::project::{ItemAddress, VideoItem, VisualTrack};
+use shrimply_visual_core::clip_transition::{ActiveClipTransition, held_item};
+use shrimply_visual_core::modifier_input::{CaptureBranch, capture_branch, capture_item};
+use shrimply_visual_core::sequence::morph_endpoint;
+use std::borrow::Cow;
+
+pub(super) struct PreparedItem<'a> {
+    pub item: Cow<'a, VideoItem>,
+    pub motion_blur_source: Option<Cow<'a, VideoItem>>,
+    pub address: ItemAddress,
+    pub time: Time,
+    pub sample_time: Time,
+    pub content_time: Time,
+    pub capture_branch: CaptureBranch,
+    pub scope_positions: Vec<Time>,
+    pub audio: Option<FrameAudioAnalysis>,
+    pub clip_transition: Option<ActiveClipTransition>,
+    pub morph_peer: Option<uuid::Uuid>,
+    pub children: Option<Vec<PreparedItem<'a>>>,
+    pub video_mask: Option<shrimply_project_document::project::CanvasSize>,
+}
+
+impl PreparedItem<'_> {
+    pub(super) fn uses_live_input(&self) -> bool {
+        let source = self.motion_blur_source.as_ref().unwrap_or(&self.item);
+        (source.is_live() && !source.has_recorded_live_media())
+            || self
+                .children
+                .as_ref()
+                .is_some_and(|children| children.iter().any(Self::uses_live_input))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Target<'a> {
+    Items(&'a [uuid::Uuid]),
+    Item {
+        address: &'a ItemAddress,
+        scope_positions: Option<&'a [Time]>,
+        modifier_input: Option<bool>,
+    },
+    Track(&'a TrackAddress),
+}
+
+#[derive(Default)]
+pub(super) struct Scope {
+    pub time: Time,
+    pub path: Vec<uuid::Uuid>,
+    pub ancestors: Vec<uuid::Uuid>,
+    pub positions: Vec<Time>,
+}
+
+impl Scene {
+    pub(super) fn items<'a>(
+        &mut self,
+        project: &'a Project,
+        tracks: &'a [VisualTrack],
+        audio: &FrameAudioAnalysis,
+        scope: &Scope,
+        target: Option<Target<'_>>,
+        requests: &mut Vec<media::Request>,
+    ) -> Result<Vec<PreparedItem<'a>>, String> {
+        let position = match target {
+            Some(Target::Item {
+                scope_positions: Some(positions),
+                ..
+            }) => positions
+                .get(scope.path.len())
+                .copied()
+                .unwrap_or(scope.time),
+            _ => scope.time,
+        };
+        let mut scope_positions = scope.positions.clone();
+        scope_positions.push(position);
+        let selected = match target {
+            Some(Target::Items(ids)) if scope.path.is_empty() => Some(ids),
+            _ => None,
+        };
+        let mut active_items =
+            shrimply_visual_core::sequence::active_tracks(tracks, position, selected);
+        if target.is_none() {
+            active_items.retain(|active| Some(active.item.id) != self.excluded_item_id);
+        }
+        if let Some(Target::Item {
+            address: target, ..
+        }) = target
+        {
+            let depth = scope.path.len();
+            if depth <= target.sequence_path().len() {
+                let target_item_id = target
+                    .sequence_path()
+                    .get(depth)
+                    .copied()
+                    .unwrap_or_else(|| target.item_id());
+                let final_item = depth == target.sequence_path().len();
+                active_items.retain(|active| {
+                    active.item.id == target_item_id
+                        && (!final_item || active.track_id == target.track_id())
+                });
+            }
+        }
+        if let Some(Target::Track(track)) = target {
+            let TrackAddress::Video {
+                sequence_path,
+                track_id,
+            } = track
+            else {
+                return Err("Frame capture requires a visual track".into());
+            };
+            let depth = scope.path.len();
+            if let Some(host) = sequence_path.get(depth) {
+                active_items.retain(|active| active.item.id == *host);
+            } else if depth == sequence_path.len() {
+                active_items.retain(|active| active.track_id == *track_id);
+            }
+        }
+        let mut items = Vec::new();
+        for (active_index, active) in active_items.iter().enumerate() {
+            let address = ItemAddress::Video {
+                sequence_path: scope.path.clone(),
+                track_id: active.track_id,
+                item_id: active.item.id,
+            };
+            let (branch, snap_content) = match target {
+                Some(Target::Item {
+                    address: target,
+                    modifier_input: Some(snap),
+                    ..
+                }) => (capture_branch(target, &address), snap),
+                _ => (CaptureBranch::Normal, false),
+            };
+            let clip_transition = (branch == CaptureBranch::Normal)
+                .then_some(active.clip_transition)
+                .flatten();
+            let morph = (branch == CaptureBranch::Normal)
+                .then(|| morph_endpoint(&active_items, active_index))
+                .flatten();
+            let endpoint_time = morph.map(|endpoint| endpoint.sample_time);
+            let item_time = endpoint_time.unwrap_or(position);
+            let sample_time = active.item.playback_sample_time(item_time);
+            let mut item_scope_positions = scope_positions.clone();
+            *item_scope_positions
+                .last_mut()
+                .expect("prepared item has an active sequence scope") = item_time;
+            let audio_time = if scope.path.is_empty() && sample_time != item_time {
+                Some(sample_time)
+            } else {
+                endpoint_time
+            };
+            let sampled_audio = audio_time.map(|time| {
+                let audio = self
+                    .audio_sampler
+                    .sample(project, time, self.audio_revision);
+                self.sampled_audio.push(audio.clone());
+                audio
+            });
+            let item_audio = sampled_audio.as_ref().unwrap_or(audio);
+            let item = if endpoint_time.is_some() || branch != CaptureBranch::Normal {
+                Cow::Borrowed(active.item)
+            } else {
+                held_item(active.item, position, clip_transition.is_some())
+            };
+            let show_capture = self.live_recording_active() && branch == CaptureBranch::Normal;
+            let Some(item) = super::live_preview_item(item, show_capture) else {
+                continue;
+            };
+            let (item, motion_blur_source) = if branch == CaptureBranch::Host {
+                (item, None)
+            } else {
+                match shrimply_visual_core::modifier_cache::effective_item_at(
+                    &address,
+                    &item,
+                    project.canvas_size,
+                    sample_time,
+                )? {
+                    Some(cached) => (Cow::Owned(cached), Some(item)),
+                    None => (item, None),
+                }
+            };
+            let item = capture_item(item, branch);
+            let motion_blur_source = motion_blur_source.map(|source| capture_item(source, branch));
+            let ignore_visibility = branch != CaptureBranch::Normal
+                || matches!(
+                    target,
+                    Some(Target::Item {
+                        modifier_input: None,
+                        ..
+                    })
+                );
+            if !ignore_visibility
+                && !resolve_bool(
+                    &item.visibility,
+                    &VisualEvaluation::for_item_with_audio(project, &item, sample_time, item_audio),
+                    &mut self.expressions,
+                )
+            {
+                continue;
+            }
+            let content_time = if branch == CaptureBranch::Item && snap_content {
+                shrimply_visual_core::transparent_fill::snapped_transparent_fill_position(
+                    project,
+                    &item,
+                    sample_time,
+                )
+            } else {
+                shrimply_visual_core::transparent_fill::render_position(project, &item, sample_time)
+            };
+            let source_time = match item.content {
+                VideoItemContent::Media
+                | VideoItemContent::Gif
+                | VideoItemContent::AnimatedImage => {
+                    let Some(time) = video_source_time_at(&item, content_time) else {
+                        continue;
+                    };
+                    time
+                }
+                VideoItemContent::Live(_) if item.has_recorded_live_media() => {
+                    let Some(time) = video_source_time_at(&item, content_time) else {
+                        continue;
+                    };
+                    time
+                }
+                VideoItemContent::Background(_)
+                | VideoItemContent::Shape(_)
+                | VideoItemContent::Text(_)
+                | VideoItemContent::Paint(_) => {
+                    if shrimply_project_document::project::generated_item_time(&item, sample_time)
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    Time::ZERO
+                }
+                _ => Time::ZERO,
+            };
+            let children = if let VideoItemContent::FoldedSequence(reference) = item.content {
+                let Some((sequence, time)) = shrimply_visual_core::sequence::resolve(
+                    project,
+                    &item,
+                    reference,
+                    sample_time,
+                    &scope.ancestors,
+                )?
+                else {
+                    continue;
+                };
+                let mut child_scope = Scope {
+                    time,
+                    path: scope.path.clone(),
+                    ancestors: scope.ancestors.clone(),
+                    positions: item_scope_positions.clone(),
+                };
+                child_scope.path.push(item.id);
+                child_scope.ancestors.push(reference.sequence_id);
+                let children = self.items(
+                    project,
+                    &sequence.video_tracks,
+                    item_audio,
+                    &child_scope,
+                    target,
+                    requests,
+                )?;
+                if children.is_empty() {
+                    continue;
+                }
+                Some(children)
+            } else {
+                if let Some(request) = media::Request::new(
+                    &item,
+                    address.clone(),
+                    source_time,
+                    self.requested_accuracy,
+                    media::Plane::Content,
+                ) {
+                    requests.push(request);
+                }
+                None
+            };
+            let video_mask = item
+                .alpha_mask_video
+                .map(|stream| {
+                    let (source, size) = shrimply_visual_core::alpha_mask::video_source(
+                        &item,
+                        stream,
+                        project.canvas_size,
+                    );
+                    let request = media::Request::new(
+                        &source,
+                        address.clone(),
+                        source_time,
+                        self.requested_accuracy,
+                        media::Plane::Alpha,
+                    )
+                    .ok_or("This source does not provide an alpha video stream")?;
+                    requests.push(request);
+                    Ok::<_, String>(size)
+                })
+                .transpose()?;
+            items.push(PreparedItem {
+                item,
+                motion_blur_source,
+                address,
+                time: item_time,
+                sample_time,
+                content_time,
+                capture_branch: branch,
+                scope_positions: item_scope_positions,
+                audio: sampled_audio,
+                clip_transition,
+                morph_peer: morph.map(|endpoint| endpoint.peer_id),
+                children,
+                video_mask,
+            });
+        }
+        let prepared_ids = items
+            .iter()
+            .map(|prepared| prepared.address.item_id())
+            .collect::<std::collections::HashSet<_>>();
+        items.retain(|prepared| {
+            prepared
+                .morph_peer
+                .is_none_or(|peer| prepared_ids.contains(&peer))
+        });
+        Ok(items)
+    }
+}

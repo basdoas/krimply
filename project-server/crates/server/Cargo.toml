@@ -1,0 +1,36 @@
+[package]
+name = "shrimply-project-server"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+mdns-sd.workspace = true
+ring = "0.17"
+rmp-serde.workspace = true
+rusqlite = { workspace = true, features = ["bundled"] }
+serde = { workspace = true, features = ["derive"] }
+serde-value.workspace = true
+serde_json.workspace = true
+shrimply-media-info.workspace = true
+shrimply-project-document.workspace = true
+shrimply-project-protocol.workspace = true
+shrimply-project-types.workspace = true
+shrimply-rpc.workspace = true
+shrimply-resource-pipeline.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
+tonic.workspace = true
+tower.workspace = true
+url.workspace = true
+uuid = { workspace = true, features = ["serde", "v4"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

@@ -1,14 +1,14 @@
 # Adaptive Android layout
 
-Android 13+ application using the shared project backend and a Vulkan / Skia
+Android 13+ application using the shared project backend and an Ika/Vulkan
 timeline. Normal launches show the project launcher, then open the selected real
 `.shrimp` project in the editor. Project storage, history, timeline actions, and
 exact playback state are shared with the desktop. Android uses the existing FFmpeg,
 audio engine, Pango/Cairo, shared Rust vision, Poppler, and Vulkan compositor crates, while
 excluding GTK and CUDA host code. Video export uses the shared export pipeline.
 
-The Rust `shrimply-timeline-skia::scene::Scene` owns the same timeline drawing,
-selection, editing, media jobs and input behavior as GTK, AppKit and Qt. Compose owns
+The Rust `shrimply-timeline-nori::scene::Scene` owns the same timeline drawing,
+selection, editing, media jobs and input behavior as GTK, AppKit and Nori. Compose owns
 Android's native launcher, header, transport, menus, and adaptive panes.
 
 ## Build
@@ -34,9 +34,6 @@ is left to the release environment.
 segment checks, and APK ZIP alignment checks for 16 KiB pages. The native linker
 uses `-z max-page-size=16384`; NDK r28 supplies aligned native runtime libraries.
 See [Android's page-size guidance](https://developer.android.com/guide/practices/page-sizes).
-`make android-layout-check` compiles and lints Kotlin without a native build.
-`make android-host-check` type-checks and lints the shared painter and portable
-Vulkan code on the desktop. Run `make check` for the existing desktop checks.
 
 ## Projects and lifecycle
 
@@ -86,20 +83,22 @@ the existing translation catalog supply controls and text.
 
 Compose owns the native controls and resizable panes. AndroidExternalSurface
 hosts the full shared timeline Scene. The project worker owns its canonical
-`Rc<RefCell<Project>>`, history and input state, and records immutable Skia
-Pictures. The Vulkan worker replays these commands directly on the GPU, without
-CPU pixel presentation or per-frame project copies. Surface replacement, resize, pause, and destruction acknowledge
-completion before the native window is released. Pending UI snapshots and watch
-notifications are coalesced. Unchanged state blocks on its mailbox; waveform,
-beat and performance completion wake the worker. Animation and active jobs use
-bounded timers. Touchscreen contacts on Android, GTK, AppKit and Qt enter the
+`Rc<RefCell<Project>>`, history and input state, and records immutable Ika
+drawing commands. The presentation worker renders new recordings with Ika's
+WebGPU renderer, reads back the pixels, and uploads them to Vulkan. Unchanged
+recordings reuse the uploaded texture. Surface replacement, resize, pause, and
+destruction acknowledge completion before the native window is released.
+Pending UI snapshots and watch notifications are coalesced. The worker waits
+on its mailbox when state is unchanged. Waveform, beat and performance
+completion wake the worker. Animation and active jobs use
+bounded timers. Touchscreen contacts on Android, GTK, AppKit and Nori enter the
 same input recognizer. A direct drag moves an item; two contacts pan and pinch
 the timeline. Native mouse and keyboard events enter the existing Scene input
 and key bindings. The left rail uses the GTK tool descriptions, preferences and
 symbolic paths; it scrolls when a narrow window cannot fit all tools.
 
 Inspector categories, cards, controls, effect menus, resets, and header actions
-come from `shrimply-inspector-document`. Its reusable native-host bridge resolves
+come from `shrimply-inspector-ffi`. Its reusable native-host bridge resolves
 commands against the current selection and stable item/effect identifiers before
 calling the existing inspector controllers. Compose supplies native widgets;
 numeric conversions, constraints, exact fractions, property changes, expressions,
@@ -108,13 +107,13 @@ selection and property clipboard state. Specialized controls are still being
 integrated; the generic controls do not imply complete inspector parity.
 
 The preview uses the same playback scheduling, cancellation, frame planning, and
-Vulkan compositor worker as the desktop. Android's surface adapter borrows completed
-Vulkan textures directly into Skia and retains each allocation through its draw
-fence. It restores the texture layout before another surface can borrow it. The
-timeline and preview share the Vulkan device and queue; their window lifecycle
-acknowledgments remain independent of project I/O. Runtime validation of video
+Vulkan compositor worker as the desktop. Android's surface adapter samples
+completed Vulkan video textures directly and retains each allocation through
+its draw fence. It restores the texture layout before another surface can
+borrow it. The timeline and preview share the Vulkan device and queue.
+Window lifecycle acknowledgments remain independent of project I/O. Runtime validation of video
 decoding and presentation is tracked separately from successful cross-compilation.
-Caption overlays use the same Skia drawing entry point as GTK. Android supplies
+Caption overlays use the same Ika drawing entry point as GTK. Android supplies
 system font directories and an application cache directory to the shared native
 Fontconfig initializer on the project worker. The shared Vulkan device also owns
 a pipeline cache, with optional private disk persistence, bounded input, checksum,
@@ -122,24 +121,31 @@ and driver/device compatibility validation.
 
 Video export uses `shrimply-export-core` for audio mixing/effects, audio encoding,
 frame iteration, muxing, cancellation, asset validation, and output publication.
-The Android backend renders accurate frames through the shared Vulkan compositor,
-then uses the same Skia/Vulkan surface host as preview to queue completed textures
-directly on a MediaCodec encoder input surface. H.264/H.265 export does not read
-video pixels back to the CPU. Hardware codec enumeration is shared with decoding;
-there is no software-video fallback. Timestamped surfaces require
-`VK_GOOGLE_display_timing`. GIF retains the desktop's explicit GPU readback and
-shared CPU palette encoder.
+The Android backend renders frames through the shared Vulkan compositor. When
+the device supports a hardware H.264 or H.265 encoder input surface and
+`VK_GOOGLE_display_timing`, it can queue textures directly on that surface.
+Buffered MediaCodec input reads pixels back to the CPU. The export settings
+offer supported software MediaCodec encoders and the software encoders
+available in the bundled FFmpeg. GIF uses GPU readback and the shared CPU
+palette encoder.
 
 GTK and Android share the bounded export worker, cancellation state, progress
-labels, percentages, and exact-time ETA. Android stages the complete file in its
-private cache before streaming it to the user's document-provider destination.
-The staged file is removed after a successful save; a failed copy retains it for
-retry. Native dialogs account for keyboard insets and keep their actions visible.
+labels, percentages, and exact-time ETA. Android streams to the selected document
+provider. AVI and APNG need seekable output. When the provider supplies a
+nonseekable stream for either format, Android stages the file in a temporary
+cache file and copies it to the destination after encoding. Native dialogs
+account for keyboard insets and keep their actions visible.
+
+### Background recording
+
+Start screen, camera, or microphone recording in Shrimply before switching apps.
+Android keeps the capture active in a foreground service. Shrimply asks once
+whether Android can exempt it from battery optimization after recording starts.
 
 ## Benchmarks and device checks
 
 ```sh
-make android-benchmark-install ANDROID_SERIAL=PHONE_IP:CONNECTION_PORT
+make android-install ANDROID_SERIAL=PHONE_IP:CONNECTION_PORT
 make android-benchmark ANDROID_SERIAL=PHONE_IP:CONNECTION_PORT
 make android-benchmark STRESS=true ANDROID_SERIAL=PHONE_IP:CONNECTION_PORT
 ```
@@ -166,15 +172,15 @@ recreation. Measure the full Scene path on hardware before claiming sustained 60
 
 Kotlin debug compilation and lint have passed for the launcher/editor controls,
 project lifecycle adapter, retained session, and schema-generated track menus.
-The dependency guard excludes GTK/GDK and the CUDA preview/runtime crates.
-FFmpeg, Pango/Cairo, and the shared audio engine are part of the portable editor graph. Sanim's headless duration,
+The dependency guard excludes GTK and GDK.
+FFmpeg, Pango/Cairo, and the shared audio engine are part of the portable editor graph. Ebi's headless duration,
 data, SQLite, and hot-reload regressions pass without native text/media features;
 requesting an unavailable shaping or decoding operation produces a capability error.
 
 Debug APK checks and the full Linux `make check` have passed. Wireless-device
-smoke checks have exercised real project storage, SAF video import, MediaCodec
-hardware decoding, Vulkan/Skia preview presentation, scrubbing, and the shared
-audio transport. Decoder images are acquired after shared frame selection;
+smoke checks before the Ika migration exercised real project storage, SAF video
+import, MediaCodec hardware decoding, GPU preview presentation, scrubbing, and
+the shared audio transport. Decoder images are acquired after shared frame selection;
 skipped frames never wait for ImageReader delivery. Native image descriptor
 pools grow to the format's actual requirements rather than reserving the GPU's
 entire sampler limit for each frame.
@@ -182,8 +188,7 @@ The generic inspector has also been exercised on the wireless debug device:
 project dimensions and video opacity were edited through the shared controllers,
 the GPU preview reflected opacity changes, and undo restored them. A vignette
 was inserted and edited, then its value edit and insertion were undone separately.
-Multilingual captions have rendered through the shared Skia overlay. These are
-specific smoke checks, rather than validation of every inspector control.
+The device test also rendered multilingual caption overlays.
 
 H.264 hardware export with AAC has produced decodable MP4 files with verified frame
 counts, timestamps, source-image timecode, generated audio, and a silent tail.

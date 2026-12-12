@@ -1,0 +1,142 @@
+# A normal Box owns overflow. Its code child keeps its natural content height.
+mut scroll: List<Percent, 2> = [0%, 0%]
+mut stage = "Scroll through the source"
+
+let heading = <Text font_size={28pt} position={[0%, -43%]}>Code, inside a box.</Text>
+let subtitle = <Text
+    font_size={14pt}
+    fill="light4"
+    position={[0%, -36%]}
+    text={"Native syntax trees · animated scopes · optional line numbers"}
+/>
+
+let code = <Code lang="python" font_size={15pt} line_height={24pt} width={100%}>
+    from collections import deque
+    from dataclasses import dataclass
+
+
+    @dataclass(frozen=True)
+    class Job:
+        name: str
+        priority: int = 0
+
+
+    class WorkQueue:
+        """A small FIFO queue with explicit, readable operations."""
+
+        def __init__(self):
+            self.pending = deque()
+            self.completed = []
+
+        def push(self, job):
+            self.pending.append(job)
+
+        def pop(self):
+            if not self.pending:
+                raise IndexError("the queue is empty")
+            return self.pending.popleft()
+
+        def run_next(self):
+            job = self.pop()
+            print(f"Running {job.name}")
+            self.completed.append(job)
+            return job
+
+        def drain(self):
+            while self.pending:
+                self.run_next()
+
+
+    def main():
+        queue = WorkQueue()
+        queue.push(Job("Read source"))
+        queue.push(Job("Build syntax tree"))
+        queue.push(Job("Resolve layout"))
+        queue.push(Job("Record draw calls"))
+        queue.drain()
+        print(f"Completed {len(queue.completed)} jobs")
+
+
+    if __name__ == "__main__":
+        main()
+</Code>
+
+let panel = <Box w-84% h-70% p-24 gap-16 rounded-xl bg-card_bg_dark position={[8%, 20%]}>
+    <Box flex flex-row gap-12 h-28 items-center>
+        <Box
+            fill="green3"
+            width={2 * (5pt)}
+            height={2 * (5pt)}
+            rounded-full
+            x_align={Align.Center}
+            y_align={Align.Center}
+        />
+        <Text font_size={17pt}>work_queue.py</Text>
+    </Box>
+    <Box
+        w-full
+        h-400
+        p-12
+        rounded-lg
+        bg-view_bg_dark
+        overflow-x-hidden
+        overflow-y-scroll
+        scroll={scroll}
+    >
+        {code}
+    </Box>
+    <Box w-full flex-row items-center justify-between>
+        <Text id="stage_label" font_size={13pt} fill="light4">{stage}</Text>
+        <Text font_size={13pt} fill="blue2">overflow-y-scroll</Text>
+    </Box>
+</Box>
+
+Animation(children = [heading])
+Animation(children = [subtitle])
+Animation(children = [panel])
+wait(400ms)
+animate(stage, to = "Reveal the gutter", duration = 0s)
+code.style(line_numbers = true, scope_indicators = true, duration = 350ms, ease = "smooth")
+animate(scroll, to = [0%, 100%], duration = 1800ms, ease = "smooth")
+wait(500ms)
+animate(scroll, to = [0%, 25%], duration = 1200ms, ease = "smooth")
+wait(400ms)
+let push = code.range(name = "WorkQueue.push")
+let pop_range = code.range(name = "WorkQueue.pop")
+animate(stage, to = "Fold push; pop remains open", duration = 0s)
+push.fold(duration = 600ms, ease = "smooth")
+wait(600ms)
+animate(stage, to = "Fold pop independently", duration = 0s)
+pop_range.fold(duration = 600ms, ease = "smooth")
+wait(600ms)
+animate(stage, to = "Open push; pop stays folded", duration = 0s)
+push.unfold(duration = 600ms, ease = "smooth")
+wait(600ms)
+animate(stage, to = "Hide line numbers; keep scope controls", duration = 0s)
+code.style(line_numbers = false, duration = 400ms, ease = "smooth")
+wait(600ms)
+animate(stage, to = "Fold the class; remember individual method choices", duration = 0s)
+let queue = code.range(name = "WorkQueue")
+queue.fold(duration = 700ms, ease = "smooth")
+wait(600ms)
+animate(stage, to = "Open the class; pop is still folded", duration = 0s)
+queue.unfold(duration = 700ms, ease = "smooth")
+wait(600ms)
+pop_range.unfold(duration = 600ms, ease = "smooth")
+code.style(line_numbers = true, duration = 400ms, ease = "smooth")
+wait(500ms)
+animate(stage, to = "Insert one word; unchanged code stays visible", duration = 0s)
+animate(scroll, to = [0%, 45%], duration = 600ms, ease = "smooth")
+wait(400ms)
+code
+    .range(name = "WorkQueue.run_next")
+    .edit(
+        src = "code_view_scroller.py.patch",
+        animation = "morph",
+        duration = 1200ms,
+        ease = "smooth"
+    )
+wait(1s)
+animate(stage, to = "Hide the gutter", duration = 0s)
+code.style(line_numbers = false, scope_indicators = false, duration = 400ms, ease = "smooth")
+wait(600ms)

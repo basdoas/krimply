@@ -1,0 +1,157 @@
+//! Keep the user shader ABI stable across Slang's WGSL symbol mangling.
+use std::path::Path;
+
+pub fn write(output: &Path) {
+    let mut module = read_module(output, "custom_surface");
+    let material = module
+        .functions
+        .iter()
+        .find_map(|(_, function)| {
+            compiler_name(function.name.as_deref()?, "material").then_some(function)
+        })
+        .expect("Slang surface adapter omitted the material call");
+    let input_type = material.arguments[0].ty;
+    let mut input = module.types[input_type].clone();
+    input.name = Some("SurfaceInput".into());
+    let naga::TypeInner::Struct { members, .. } = &mut input.inner else {
+        panic!("Slang surface input must be a struct");
+    };
+    assert_eq!(members.len(), 4);
+    for (member, name) in members.iter_mut().zip(["uv", "local", "bounds", "pixel"]) {
+        member.name = Some(name.into());
+    }
+    module.types.replace(input_type, input);
+
+    preserve_functions(
+        &mut module,
+        [
+            "material",
+            "param",
+            "backdrop",
+            "frosted_backdrop",
+            "ika_periodic_coverage",
+            "ika_shade_surface",
+            "ika_noise_hash",
+            "ika_noise_gradient",
+            "ika_gradient_noise",
+            "ika_filtered_gradient_noise",
+        ],
+    );
+    let source = stable_source(&module);
+    std::fs::write(
+        output.join("surface_adapter.wgsl"),
+        remove_function(&source, "material"),
+    )
+    .expect("write generated surface adapter");
+    let resources = module
+        .global_variables
+        .iter()
+        .filter(|(_, variable)| variable.binding.is_some())
+        .count();
+    std::fs::write(output.join("surface_adapter_layout.rs"), format!(
+        "const SURFACE_ADAPTER_RESOURCES: usize = {resources};\nconst SURFACE_ADAPTER_ENTRIES: usize = {};\n",
+        module.entry_points.len()
+    )).expect("write surface ABI validation counts");
+}
+
+pub fn write_mesh(output: &Path) {
+    let mut module = read_module(output, "mesh_geometry");
+    let hooks = ["ika_mesh_vertex", "ika_mesh_fragment"];
+    preserve_functions(
+        &mut module,
+        [
+            hooks[0],
+            hooks[1],
+            "ika_mesh_sample",
+            "ika_mesh_footprint",
+            "ika_perlin_noise",
+            "ika_simplex_noise",
+        ],
+    );
+    let output_type = module
+        .functions
+        .iter()
+        .find_map(|(_, function)| {
+            (function.name.as_deref() == Some("ika_mesh_vertex")).then_some(function)
+        })
+        .and_then(|function| function.result.as_ref())
+        .expect("mesh vertex hook returns varyings")
+        .ty;
+    let mut output_type_def = module.types[output_type].clone();
+    output_type_def.name = Some("IkaMeshOutput".into());
+    module.types.replace(output_type, output_type_def);
+    let mut source = stable_source(&module);
+    for hook in hooks {
+        source = remove_function(&source, hook);
+    }
+    std::fs::write(output.join("mesh_adapter.wgsl"), source).expect("write generated mesh adapter");
+}
+
+fn read_module(output: &Path, name: &str) -> naga::Module {
+    let generated = std::fs::read_to_string(output.join(format!("{name}.wgsl")))
+        .unwrap_or_else(|error| panic!("read Slang {name} adapter: {error}"));
+    naga::front::wgsl::parse_str(generated.trim_end_matches('\0'))
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&generated)))
+}
+
+fn preserve_functions<const N: usize>(module: &mut naga::Module, names: [&str; N]) {
+    for name in names {
+        let (_, function) = module
+            .functions
+            .iter_mut()
+            .find(|(_, function)| {
+                function
+                    .name
+                    .as_deref()
+                    .is_some_and(|symbol| compiler_name(symbol, name))
+            })
+            .unwrap_or_else(|| panic!("Slang omitted shader ABI function {name}"));
+        function.name = Some(name.into());
+    }
+}
+
+fn stable_source(module: &naga::Module) -> String {
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::LINEAR_INTERPOLATION,
+    )
+    .validate(module)
+    .expect("validate Slang surface ABI");
+    naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty())
+        .expect("write stable shader ABI")
+}
+
+fn remove_function(source: &str, name: &str) -> String {
+    let start = source
+        .find(&format!("fn {name}("))
+        .expect("emitted shader ABI function");
+    let body = start + source[start..].find('{').expect("shader ABI function body");
+    let mut depth = 0;
+    let end = source[body..]
+        .char_indices()
+        .find_map(|(index, c)| {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(body + index + 1);
+                    }
+                }
+                _ => {}
+            }
+            None
+        })
+        .expect("balanced shader ABI function");
+    format!("{}{}", &source[..start], &source[end..])
+}
+
+fn compiler_name(symbol: &str, spelling: &str) -> bool {
+    symbol == spelling
+        || symbol
+            .strip_prefix(spelling)
+            .and_then(|tail| tail.strip_prefix('_'))
+            .is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            })
+}

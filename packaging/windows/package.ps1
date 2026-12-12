@@ -30,7 +30,6 @@ $ffmpegDlls = @(
     "avutil-61.dll",
     "swresample-7.dll",
     "swscale-10.dll",
-    "fdk-aac.dll",
     "opus.dll"
 )
 
@@ -38,32 +37,19 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 if (Test-Path $archive) { Remove-Item -Force $archive }
 New-Item -ItemType Directory -Force $stage | Out-Null
 
-$qmlDirs = @{
-    "shrimply.exe" = @(
-        "crates/binaries/launcher-qt/qml"
-    )
-    "shrimply-editor.exe" = @(
-        "crates/binaries/editor-qt/qml"
-        "crates/ui/components/components-qt/qml"
-        "crates/ui/export/export-qt/qml"
-        "crates/ui/inspector/inspector-qt/qml"
-        "crates/ui/preferences/preferences-qt/qml"
-    )
+$source = Join-Path $release "shrimply-nori.exe"
+if (!(Test-Path $source)) { throw "Missing release executable: $source" }
+Copy-Item $source (Join-Path $stage "shrimply.exe")
+$gitRoot = Split-Path (Split-Path (Get-Command git.exe).Source -Parent) -Parent
+Push-Location (Join-Path $root "vendor/nonfree-codec")
+try {
+    & (Join-Path $gitRoot "bin/bash.exe") -lc 'make worker'
+    if ($LASTEXITCODE -ne 0) { throw "Could not build the optional decoder workers" }
+} finally {
+    Pop-Location
 }
-
-foreach ($name in @("shrimply.exe", "shrimply-editor.exe")) {
-    $source = Join-Path $release $name
-    if (!(Test-Path $source)) { throw "Missing release executable: $source" }
-    Copy-Item $source $stage
-    foreach ($qmlDir in $qmlDirs[$name]) {
-        $qmlPath = Join-Path $root $qmlDir
-        & windeployqt.exe --release --qmldir $qmlPath (Join-Path $stage $name)
-        if ($LASTEXITCODE -ne 0) {
-            throw "windeployqt failed for $name while scanning $qmlPath"
-        }
-    }
-}
-
+Copy-Item (Join-Path $root "target/nonfree-codec/shrimply-red-worker.exe") $stage
+Copy-Item (Join-Path $root "target/nonfree-codec/shrimply-braw-worker.exe") $stage
 if (!(Test-Path $vcpkgBin)) { throw "Missing vcpkg runtime directory: $vcpkgBin" }
 foreach ($name in $ffmpegDlls) {
     if (!(Test-Path (Join-Path $vcpkgBin $name))) {
@@ -88,8 +74,11 @@ $licenses = Join-Path $stage "licenses"
 New-Item -ItemType Directory -Force $licenses | Out-Null
 foreach ($license in @(
     @{ Package = "ffmpeg"; Name = "ffmpeg.txt" },
-    @{ Package = "fdk-aac"; Name = "fdk-aac.txt" },
     @{ Package = "ffnvcodec"; Name = "nv-codec-headers.txt" },
+    @{ Package = "libogg"; Name = "libogg.txt" },
+    @{ Package = "libvorbis"; Name = "libvorbis.txt" },
+    @{ Package = "libvpx"; Name = "libvpx.txt" },
+    @{ Package = "mp3lame"; Name = "mp3lame.txt" },
     @{ Package = "opus"; Name = "opus.txt" },
     @{ Package = "x264"; Name = "x264.txt" },
     @{ Package = "x265"; Name = "x265.txt" }
@@ -99,9 +88,19 @@ foreach ($license in @(
     Copy-Item $source (Join-Path $licenses $license.Name)
 }
 foreach ($license in @(
+    @{ Source = "vendor/pocketsphinx/LICENSE"; Name = "PocketSphinx-code.txt" },
+    @{ Source = "vendor/pocketsphinx/MODEL-LICENSE"; Name = "PocketSphinx-model.txt" },
+    @{ Source = "vendor/rhubarb-lip-sync/LICENSE"; Name = "Rhubarb-Lip-Sync.txt" },
     @{ Source = "vendor/vision/LICENSE"; Name = "OpenCV-Vision.txt" },
-    @{ Source = "crates/math/color/src/css/LICENSE"; Name = "GTK-Pango-Color.txt" },
-    @{ Source = "crates/math/color/src/css/NOTICE"; Name = "GTK-Pango-Color-NOTICE.txt" }
+    @{ Source = "vendor/nonfree-codec/LICENSE"; Name = "Nonfree-Codec-Worker.txt" },
+    @{ Source = "vendor/rubberband/COPYING"; Name = "Rubber-Band.txt" },
+    @{ Source = "core/crates/panko/src/css/LICENSE"; Name = "GTK-Pango-Color.txt" },
+    @{ Source = "core/crates/panko/src/css/NOTICE"; Name = "GTK-Pango-Color-NOTICE.txt" },
+    @{ Source = "core/crates/panko/src/perceptual/material-LICENSE"; Name = "Material-Color-Utilities.txt" },
+    @{ Source = "core/crates/panko/crates/panko-media/LICENSE-FunDSP"; Name = "FunDSP.txt" },
+    @{ Source = "editor/crates/ika-icons/catalogs/Fluent-LICENSE"; Name = "Fluent-LICENSE" },
+    @{ Source = "editor/crates/ika-icons/catalogs/Material-LICENSE"; Name = "Material-LICENSE" },
+    @{ Source = "editor/crates/ika-icons/catalogs/Libpanel-LICENSE"; Name = "Libpanel-LICENSE" }
 )) {
     Copy-Item (Join-Path $root $license.Source) (Join-Path $licenses $license.Name)
 }
@@ -113,7 +112,7 @@ foreach ($license in @(
 
 $uv = (Get-Command uv.exe -ErrorAction Stop).Source
 Copy-Item $uv (Join-Path $stage "uv.exe")
-$manimSource = Join-Path $root "crates/media/visual/manim/manim-bridge/python"
+$manimSource = Join-Path $root "editor/crates/media/visual/manim/manim-bridge/python"
 $manim = Join-Path $stage "resources/manim-worker"
 New-Item -ItemType Directory -Force $manim | Out-Null
 Copy-Item (Join-Path $manimSource "shrimply_manim") $manim -Recurse
@@ -129,6 +128,9 @@ $project = $project -replace 'manimgl = \{ path = .*', "manimgl = { url = `"http
 )
 & $uv lock --python 3.14 --project $manim
 if ($LASTEXITCODE -ne 0) { throw "Could not lock bundled Manim environment" }
+
+& (Join-Path $stage "shrimply.exe") --version
+if ($LASTEXITCODE -ne 0) { throw "Packaged Shrimply CLI exited $LASTEXITCODE" }
 
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $archive -CompressionLevel Optimal
 $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -1,5 +1,4 @@
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
 
 pub(crate) const PHONE_COUNT: usize = 46;
 pub(crate) const SENONE_COUNT: usize = 138;
@@ -29,9 +28,7 @@ pub(crate) struct AcousticModel {
 }
 
 impl AcousticModel {
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let bytes = fs::read(path)
-            .map_err(|error| format!("cannot read model {}: {error}", path.display()))?;
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < MAGIC.len() + CHECKSUM_LENGTH {
             return Err("truncated compact model".to_owned());
         }
@@ -151,21 +148,23 @@ impl Reader<'_> {
     }
 
     fn u16s(&mut self, count: usize) -> Result<Vec<u16>, String> {
-        self.take(count * 2)?
-            .chunks_exact(2)
-            .map(|bytes| {
-                Ok(u16::from_le_bytes(
-                    bytes.try_into().expect("length checked"),
-                ))
-            })
-            .collect()
+        Ok(self
+            .take(count * 2)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect())
     }
 
     fn f32s(&mut self, count: usize) -> Result<Vec<f32>, String> {
         self.take(count * 4)?
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|bytes| {
-                let value = f32::from_le_bytes(bytes.try_into().expect("length checked"));
+                let value = f32::from_le_bytes(*bytes);
                 if value.is_infinite() {
                     Err("model contains an infinite float".to_owned())
                 } else {

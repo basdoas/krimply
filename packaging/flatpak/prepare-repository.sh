@@ -31,7 +31,7 @@ flatpak build-sign --arch="${arch}" --gpg-sign="${fingerprint}" \
 flatpak build-update-repo \
   --gpg-sign="${fingerprint}" \
   --gpg-import="${public_key}" \
-  --title='Shrimply Prerelease' \
+  --title='Shrimply Dev' \
   --comment='Pre-alpha GTK builds from main' \
   --homepage="${FLATPAK_PAGES_URL%/}/" \
   --default-branch="${branch}" \
@@ -45,9 +45,9 @@ cp -rL "${FLATPAK_REPO_DIR}/." "${FLATPAK_PAGES_DIR}/repo/"
 gpg --export "${fingerprint}" > "${FLATPAK_PAGES_DIR}/shrimply.gpg"
 encoded_key="$(base64 --wrap=0 < "${FLATPAK_PAGES_DIR}/shrimply.gpg")"
 
-cat > "${FLATPAK_PAGES_DIR}/shrimply-prerelease.flatpakrepo" <<EOF
+cat > "${FLATPAK_PAGES_DIR}/shrimply-dev.flatpakrepo" <<EOF
 [Flatpak Repo]
-Title=Shrimply Prerelease
+Title=Shrimply Dev
 Comment=Pre-alpha GTK builds from main
 Url=${repo_url}
 Homepage=${FLATPAK_PAGES_URL%/}/
@@ -55,9 +55,9 @@ DefaultBranch=${branch}
 GPGKey=${encoded_key}
 EOF
 
-cat > "${FLATPAK_PAGES_DIR}/shrimply-prerelease.flatpakref" <<EOF
+cat > "${FLATPAK_PAGES_DIR}/shrimply-dev.flatpakref" <<EOF
 [Flatpak Ref]
-Title=Shrimply Prerelease
+Title=Shrimply Dev
 Name=${app_id}
 Branch=${branch}
 Url=${repo_url}
@@ -68,19 +68,24 @@ IsRuntime=false
 GPGKey=${encoded_key}
 EOF
 
+for extension in flatpakref flatpakrepo; do
+  cp "${FLATPAK_PAGES_DIR}/shrimply-dev.${extension}" \
+    "${FLATPAK_PAGES_DIR}/shrimply-prerelease.${extension}"
+done
+
 cat > "${FLATPAK_PAGES_DIR}/index.html" <<EOF
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Shrimply Prerelease</title>
-<h1>Shrimply Prerelease</h1>
+<title>Shrimply Dev</title>
+<h1>Shrimply Dev</h1>
 <p>Pre-alpha GTK builds for x86_64 Linux, updated from main.
-An Intel GPU with Vulkan and VA-API drivers, or a compatible NVIDIA GPU and driver, is required.</p>
-<p><a href="shrimply-prerelease.flatpakref">Install Shrimply</a> ·
-<a href="shrimply-prerelease.flatpakrepo">Add Flatpak repository</a> ·
+Use a compatible AMD, Intel, or NVIDIA GPU with Vulkan 1.3 and OpenGL drivers.</p>
+<p><a href="shrimply-dev.flatpakref">Install Shrimply</a> ·
+<a href="shrimply-dev.flatpakrepo">Add Flatpak repository</a> ·
 <a href="https://github.com/${GITHUB_REPOSITORY}/releases">Download bundles</a></p>
-<pre>flatpak install --user ${FLATPAK_PAGES_URL%/}/shrimply-prerelease.flatpakref
+<pre>flatpak install --user ${FLATPAK_PAGES_URL%/}/shrimply-dev.flatpakref
 flatpak update --user ${app_id}</pre>
 <p>Source: <a href="https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}">${GITHUB_SHA}</a></p>
 </html>
@@ -92,9 +97,3 @@ flatpak build-bundle \
   --gpg-keys="${FLATPAK_PAGES_DIR}/shrimply.gpg" \
   --runtime-repo="${runtime_repo}" \
   "${FLATPAK_REPO_DIR}" "${FLATPAK_BUNDLE}" "${app_id}" "${branch}"
-(
-  cd "$(dirname "${FLATPAK_BUNDLE}")"
-  bundle_name="$(basename "${FLATPAK_BUNDLE}")"
-  sha256sum "${bundle_name}" > "${bundle_name}.sha256"
-  sha256sum --check "${bundle_name}.sha256"
-)

@@ -1,0 +1,124 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/asset",
+    "crates/i18n",
+    "crates/ika-fonts",
+    "crates/integrations/compute-client",
+    "crates/media-info",
+    "crates/media/audio/audio-modifiers",
+    "crates/media/audio/tts",
+    "crates/media/visual/3d/3dgs/3dgs-core",
+    "crates/media/visual/3d/scene-3d",
+    "crates/media/visual/3d/scene-3d-modifiers",
+    "crates/media/visual/3d/shape-3d",
+    "crates/media/visual/3d/text-3d",
+    "crates/media/visual/3d/transform-3d",
+    "crates/media/visual/background",
+    "crates/media/visual/video/video-generation",
+    "crates/media/visual/visual-modifiers",
+    "crates/paint-interpolation",
+    "crates/paint-model",
+    "crates/panko",
+    "crates/panko/crates/panko-core",
+    "crates/panko/crates/panko-geometry",
+    "crates/panko/crates/panko-interpolation",
+    "crates/panko/crates/panko-media",
+    "crates/path-core",
+    "crates/project-document",
+    "crates/project-protocol",
+    "crates/project-types",
+    "crates/property-model",
+    "crates/resource-pipeline",
+    "crates/rpc",
+    "crates/timeline-value",
+    "crates/trust-core",
+    "crates/ui/3d/3d-control-core",
+]
+
+[workspace.package]
+version = "0.2.1"
+
+[workspace.dependencies]
+async-channel = "2"
+autodiff = "0.7"
+cached = { version = "4", default-features = false, features = ["ahash"] }
+cairo = { package = "cairo-rs", version = "0.22" }
+ebi-core = { path = "../editor/crates/ebi/crates/ebi-core" }
+ffmpeg-next = "9.1"
+fraction = "0.17"
+gdk = { package = "gdk4", version = "0.11", features = ["v4_22"] }
+glib = "0.22"
+gltf = { version = "1", features = ["KHR_texture_transform"] }
+hashbrown = { version = "0.17", features = ["serde"] }
+icu_locale = "2"
+ika-fonts = { path = "crates/ika-fonts" }
+imagesize = "0.15"
+kamadak-exif = "0.6"
+libc = "0.2"
+lofty = "0.25"
+lyon_tessellation = "1"
+notify = "9"
+num-traits = "0.2"
+objc2-foundation = "0.3"
+oklab = "1"
+pango = "0.22"
+pangocairo = "0.22"
+panko = { path = "crates/panko" }
+panko-core = { path = "crates/panko/crates/panko-core" }
+panko-geometry = { path = "crates/panko/crates/panko-geometry" }
+panko-interpolation = { path = "crates/panko/crates/panko-interpolation" }
+panko-media = { path = "crates/panko/crates/panko-media" }
+parley = { version = "0.14", default-features = false, features = ["std"] }
+pest = "2"
+pest_derive = "2"
+prost = "0.14.4"
+protoc-bin-vendored = "3.3"
+quick-xml = "0.42"
+rayon = "1"
+reqwest = { version = "0.13", default-features = false }
+rmp-serde = "1"
+rusqlite = "0.43"
+rust-i18n = "4"
+schemars = "1"
+serde = "1"
+serde-value = "0.7"
+serde_bytes = "0.11"
+serde_json = "1"
+sha2 = "0.11"
+shrimply-3d-control-core = { path = "crates/ui/3d/3d-control-core" }
+shrimply-3dgs-core = { path = "crates/media/visual/3d/3dgs/3dgs-core" }
+shrimply-asset = { path = "crates/asset" }
+shrimply-audio-modifiers = { path = "crates/media/audio/audio-modifiers" }
+shrimply-background = { path = "crates/media/visual/background" }
+shrimply-compute-client = { path = "crates/integrations/compute-client" }
+shrimply-i18n = { path = "crates/i18n" }
+shrimply-paint-edit-nori = { path = "../editor/crates/ui/paint/paint-edit-nori" }
+shrimply-paint-interpolation = { path = "crates/paint-interpolation" }
+shrimply-paint-model = { path = "crates/paint-model" }
+shrimply-path-core = { path = "crates/path-core" }
+shrimply-preview-provider-nori = { path = "../editor/crates/ui/preview/preview-provider-nori" }
+shrimply-project-types = { path = "crates/project-types" }
+shrimply-property-model = { path = "crates/property-model" }
+shrimply-resource-pipeline = { path = "crates/resource-pipeline" }
+shrimply-rpc = { path = "crates/rpc" }
+shrimply-scene-3d = { path = "crates/media/visual/3d/scene-3d" }
+shrimply-scene-3d-modifiers = { path = "crates/media/visual/3d/scene-3d-modifiers", default-features = false }
+shrimply-shape-3d = { path = "crates/media/visual/3d/shape-3d" }
+shrimply-text-3d = { path = "crates/media/visual/3d/text-3d", default-features = false }
+shrimply-timeline-value = { path = "crates/timeline-value" }
+shrimply-transform-3d = { path = "crates/media/visual/3d/transform-3d" }
+shrimply-trust-core = { path = "crates/trust-core" }
+shrimply-tts = { path = "crates/media/audio/tts" }
+shrimply-video-generation = { path = "crates/media/visual/video/video-generation" }
+shrimply-visual-modifiers = { path = "crates/media/visual/visual-modifiers", default-features = false }
+strum = "0.28"
+tempfile = "3"
+tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread"] }
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+tonic-prost-build = "0.14.9"
+tracing = "0.1"
+unicode-segmentation = "1"
+uuid = "1"
+windows = "0.101"

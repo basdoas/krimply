@@ -1,7 +1,5 @@
 package dev.shrimply.app
 
-import android.media.MediaCodecInfo
-
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -14,6 +12,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.graphics.Bitmap
 import android.graphics.ColorSpace
+import android.graphics.ImageFormat
 import android.graphics.PixelFormat
 import android.hardware.HardwareBuffer
 import android.media.ImageReader
@@ -22,6 +21,8 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
+import android.util.Size
 import android.view.Surface
 import org.json.JSONObject
 import java.io.File
@@ -37,14 +38,14 @@ internal object NativeScreenRecorder {
     external fun close()
 }
 
-/** Android's screen grant feeds a hardware encoder Surface without CPU pixel copies. */
+/** Android's screen grant feeds the hardware encoder and preview without CPU pixel copies. */
 class ScreenRecordingService : Service() {
     companion object {
         private const val Channel = "screen-recording"
         private const val NotificationId = 1
         private const val Stop = "dev.shrimply.app.STOP_SCREEN_RECORDING"
         private const val PollIntervalMs = 10L
-        private const val ImageTimeoutMs = 10_000L
+        private const val FirstFrameTimeoutMs = 10_000L
         private class Delivery(val owner: String, @Volatile var event: (JSONObject) -> Unit) {
             @Volatile var terminal: JSONObject? = null
             @Volatile var image: Bitmap? = null
@@ -173,7 +174,7 @@ class ScreenRecordingService : Service() {
             projection = capture
             display = capture.createVirtualDisplay(config.getString("notification_title"), width, height,
                 config.getInt("density_dpi"), DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, images.surface, null, null)
-            val deadline = android.os.SystemClock.elapsedRealtime() + ImageTimeoutMs
+            val deadline = android.os.SystemClock.elapsedRealtime() + FirstFrameTimeoutMs
             while (!stopping.get()) {
                 check(android.os.SystemClock.elapsedRealtime() < deadline) { "Screen capture returned no image" }
                 if (!frames.tryAcquire(100, TimeUnit.MILLISECONDS)) continue
@@ -207,6 +208,8 @@ class ScreenRecordingService : Service() {
         if (config.optString("mode") == "image") { captureImage(config, resultCode, grant); return }
         val id = config.getString("id")
         var surface: Surface? = null
+        var previewSurface: Surface? = null
+        var captureSurfaces: ScreenRecordingSurfaces? = null
         var projection: MediaProjection? = null
         var display: VirtualDisplay? = null
         var successful = false
@@ -219,34 +222,74 @@ class ScreenRecordingService : Service() {
             val screenHeight = config.getInt("screen_height")
             val mime = config.getString("mime")
             val fps = config.getLong("fps_numerator").toDouble() / config.getLong("fps_denominator")
-            val settings = videoEncoders(mime, hardware = true).firstNotNullOfOrNull { (codec, caps) ->
-                if (MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats) return@firstNotNullOfOrNull null
-                val video = caps.videoCapabilities ?: return@firstNotNullOfOrNull null
-                fun align(size: Int, multiple: Int) = ((size + multiple - 1) / multiple) * multiple
-                val width = align(screenWidth, video.widthAlignment)
-                val height = align(screenHeight, video.heightAlignment)
-                if (!video.areSizeAndRateSupported(width, height, fps)) return@firstNotNullOfOrNull null
-                config.put("width", width).put("height", height).put("codec_name", codec.name)
-                    .put("bitrate", video.bitrateRange.clamp(config.getInt("bitrate")))
-            } ?: error("No hardware encoder supports the captured screen size and frame rate")
-            val width = settings.getInt("width")
-            val height = settings.getInt("height")
-            surface = NativeScreenRecorder.open(settings.toString())
+            val previewOnly = config.optBoolean("preview_only")
+            val itemId = config.optString("item_id").takeIf { !config.isNull("item_id") }
+            val encoder = if (previewOnly) null else {
+                ScreenEncoders(mime).select(Size(screenWidth, screenHeight), fps)
+                    ?: error("No hardware encoder supports the captured screen size and frame rate")
+            }
+            val width = encoder?.width ?: screenWidth
+            val height = encoder?.height ?: screenHeight
+            val input = if (encoder == null) {
+                NativeVideoRecordingPreview.openSurface(id, width, height, width, height, 0, itemId, PixelFormat.RGBA_8888)
+                    .also { previewSurface = it }
+            } else {
+                config.put("width", width).put("height", height).put("codec_name", encoder.name)
+                    .put("bitrate", encoder.bitrate.clamp(config.getInt("bitrate")))
+                val output = NativeScreenRecorder.open(config.toString())
+                surface = output
+                val surfaces = ScreenRecordingSurfaces(width, height)
+                captureSurfaces = surfaces
+                val captureInput = try {
+                    surfaces.open(output)
+                } catch (error: IllegalStateException) {
+                    Log.w("ScreenRecording", "Screen capture preview is unavailable", error)
+                    surfaces.close()
+                    captureSurfaces = null
+                    output
+                }
+                if (captureSurfaces != null) {
+                    try {
+                        val preview = NativeVideoRecordingPreview.openSurface(id, width, height, width, height, 0, itemId, ImageFormat.PRIVATE)
+                        previewSurface = preview
+                        surfaces.attachPreview(preview)
+                    } catch (error: IllegalStateException) {
+                        Log.w("ScreenRecording", "Could not open the screen recording preview", error)
+                    }
+                }
+                captureInput
+            }
             val activeProjection = projection(resultCode, grant)
             projection = activeProjection
             display = checkNotNull(activeProjection.createVirtualDisplay(config.getString("notification_title"), width, height,
-                config.getInt("density_dpi"), DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)) { "Could not create the recording display" }
-            val started = System.nanoTime()
-            deliver(id, JSONObject().put("event", "ready").put("width", width).put("height", height))
+                config.getInt("density_dpi"), DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, input, null, null)) { "Could not create the recording display" }
+            val ready = JSONObject().put("event", "ready").put("width", width).put("height", height)
+            if (previewOnly) deliver(id, ready)
+            val deadline = android.os.SystemClock.elapsedRealtime() + FirstFrameTimeoutMs
+            var startedAt: Long? = null
             while (!stopping.get()) {
-                if (!NativeScreenRecorder.poll()) Thread.sleep(PollIntervalMs)
+                val drained = !previewOnly && NativeScreenRecorder.poll()
+                captureSurfaces?.draw(NativeVideoRecordingPreview.isCapturing(itemId))
+                if (!previewOnly && startedAt == null) {
+                    if (drained) {
+                        startedAt = System.nanoTime()
+                        deliver(id, ready)
+                    } else {
+                        check(android.os.SystemClock.elapsedRealtime() < deadline) { "Screen capture returned no video frames" }
+                    }
+                }
+                if (!drained) Thread.sleep(PollIntervalMs)
             }
-            val elapsedUs = TimeUnit.NANOSECONDS.toMicros(System.nanoTime() - started)
+            if (previewOnly) return
+            val elapsedUs = startedAt?.let { TimeUnit.NANOSECONDS.toMicros(System.nanoTime() - it) } ?: 0L
             display.release()
             display = null
             activeProjection.stop()
             projection = null
+            captureSurfaces?.close()
+            captureSurfaces = null
             val duration = NativeScreenRecorder.finish(elapsedUs)
+            if (duration == 0L) return
             terminal = JSONObject().put("event", "finished").put("width", width).put("height", height)
                 .put("duration_us", duration)
             successful = true
@@ -257,6 +300,9 @@ class ScreenRecordingService : Service() {
             fun release(action: () -> Unit) { try { action() } catch (error: Exception) { if (cleanupFailure == null) cleanupFailure = error } }
             release { display?.release() }
             release { projection?.stop() }
+            release { captureSurfaces?.close() }
+            release { previewSurface?.release() }
+            release { NativeVideoRecordingPreview.closeSurface(id) }
             release { NativeScreenRecorder.close() }
             release { surface?.release() }
             if (successful && cleanupFailure != null) {

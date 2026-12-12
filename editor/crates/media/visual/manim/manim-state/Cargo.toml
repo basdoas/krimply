@@ -1,0 +1,10 @@
+[package]
+name = "shrimply-manim-state"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hashbrown.workspace = true
+panko-core = { workspace = true }
+shrimply-project-document = { workspace = true, features = ["editor", "preview"] }
+uuid.workspace = true

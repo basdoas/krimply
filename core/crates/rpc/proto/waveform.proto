@@ -1,0 +1,6 @@
+syntax = "proto3";
+package shrimply.waveform;
+
+message Peaks {
+  bytes bins = 1;
+}

@@ -9,9 +9,18 @@ AUTHOR: ishto
 
 ---
 
-COLLECTION: Fluent UI Icons Filled
+COLLECTION: Fluent UI System Icons (editor/crates/ika-icons/catalogs)
+SOURCE: https://github.com/microsoft/fluentui-system-icons
+VERSION: 1.1.347
 LICENSE: MIT License
 AUTHOR: Microsoft
+
+---
+
+COLLECTION: Material Symbols (editor/crates/ika-icons/catalogs)
+SOURCE: https://github.com/google/material-design-icons, distributed in @material-symbols/svg-400 0.50.0
+LICENSE: Apache License 2.0
+AUTHOR: Google
 
 ---
 
@@ -26,6 +35,14 @@ COMPONENT: perfect-freehand
 SOURCE: https://github.com/steveruizok/perfect-freehand
 LICENSE: MIT License
 AUTHOR: Stephen Ruiz Ltd.
+
+---
+
+COMPONENT: FunDSP-derived filter and limiter math (core/crates/panko/crates/panko-media)
+SOURCE: https://github.com/SamiPerttu/fundsp
+VERSION: 0.23.0
+LICENSE: MIT License
+AUTHOR: Sami Perttu
 
 ---
 
@@ -69,14 +86,6 @@ AUTHORS: Jehan Pages; David Tschumperle; Quentin Fourey; David Revoy; GIMP contr
 
 ---
 
-COMPONENT: GNOME Developer Documentation Sphinx theme
-SOURCE: https://gitlab.gnome.org/Teams/Websites/developer.gnome.org
-VERSION: 315a4ba8eb4990f25e0c1cb39934f9e9b420fa32
-LICENSE: MIT (templates); Creative Commons Attribution-ShareAlike 3.0 (static assets)
-AUTHORS: Pradyun Gedam; Jakub Steiner; GNOME contributors
-
----
-
 COMPONENT: Rhubarb Lip Sync Rust port
 SOURCE: https://github.com/DanielSWolf/rhubarb-lip-sync
 VERSION: Based on 9b9573cd21b253c9ba58739bbd1aa0b50b991bff
@@ -86,8 +95,8 @@ AUTHOR: Daniel Wolf
 ---
 
 COMPONENT: OpenCV-derived stabilization vision primitives (Rust and Slang port)
-SOURCE: https://github.com/opencv/opencv/tree/4.13.0
-VERSION: 4.13.0
+SOURCE: https://github.com/opencv/opencv/tree/5.1.0 and https://github.com/opencv/opencv_contrib/tree/5.1.0
+VERSION: 5.1.0
 LICENSE: Apache License 2.0 and retained legacy BSD notices; see vendor/vision/LICENSE
 AUTHORS: OpenCV contributors; original per-source copyright notices retained in vendor/vision/LICENSE
 SOURCE MAP: vendor/vision/README.md
@@ -101,8 +110,30 @@ AUTHORS: Carnegie Mellon University; Alpha Cephei Inc.; CMU Sphinx contributors
 
 ---
 
+COMPONENT: Rubber Band R3 LiveShifter (Rust port)
+SOURCE: https://breakfastquay.com/rubberband/
+VERSION: 4.0.0
+LICENSE: GPL-2.0-or-later; see vendor/rubberband/COPYING
+AUTHOR: Particular Programs Ltd.
+
+---
+
 COMPONENT: Rhubarb Lip Sync mouth-shape documentation images
 SOURCE: https://github.com/DanielSWolf/rhubarb-lip-sync
 VERSION: 9b9573cd21b253c9ba58739bbd1aa0b50b991bff
 LICENSE: MIT License
 AUTHOR: Daniel Wolf
+
+---
+
+COMPONENT: RaTeX math typesetting engine
+SOURCE: https://github.com/erweixin/RaTeX
+LICENSE: MIT License
+AUTHOR: RaTeX contributors
+
+---
+
+COLLECTION: KaTeX math fonts bundled by RaTeX
+SOURCE: https://github.com/KaTeX/KaTeX/tree/main/fonts
+LICENSE: SIL Open Font License 1.1, see the notices in ratex-katex-fonts
+AUTHORS: KaTeX contributors and the original font authors listed in the font notices

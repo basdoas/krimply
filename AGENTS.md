@@ -20,20 +20,21 @@
 - You are not allowed to use `#[allow(deprecated)]`.
 - Put math logic into the `math` module and use `num_traits` when it fits.
 - Use fractions instead of `f64` when dealing with time.
-- CUDA Oxide supports many Rust features like `enum` and `match`; use them when needed.
 
 ## UI & Platform Guidelines
 
 - Try to put as much logic into the shared Rust backend as possible.
 - Avoid platform-specific code unless absolutely necessary.
 - When porting to a new UI framework, use the GTK UI as the reference.
-- Always prefer Skia for 2D rendering.
+- Use Ika for shared 2D rendering.
 - Do not use WebKit unless it is literally for rendering a webpage. Avoid using JS.
+- Avoid platform specific translation.
 
 ## Dependencies
 
 - Reusing dependencies already declared or locked in this repository is allowed without asking, including adding an existing workspace crate or third-party crate as a direct dependency.
 - Ask the user before introducing a dependency that is new to the repository.
+- Specify stable dependency versions by major version alone (such as `"1"` or `"2"`). Use `"0.x"` for pre-1.0 dependencies.
 
 ## Build, Verification & Tooling
 
@@ -51,7 +52,9 @@
 
 - Focus on your task. Never revert changes made by other agents or users unless explicitly requested.
 - Use the ignored root `LOCAL.md` for agent coordination:
-  - Read it at task start and before editing shared files (create it locally if absent; never commit it).
+  - Create it locally if absent and keep it uncommitted.
+  - At task start and before editing shared files, use `head -n 25 LOCAL.md` for standing instructions and `tail -n 30 LOCAL.md` for recent updates. Use `rg` to find relevant older entries.
   - Append dated task ownership, progress, requests, and replies.
   - Preserve other agents' entries and check pending requests before finishing.
-- Before you stop, you must spawn a review agent to ensure the code has no duplicated paths or logic: zoom out to the big picture, identify new ways to unify things, and see what existing code can now be removed as a result of the unified structure.
+- If you edited files, spawn a review agent before you stop to look for duplicated logic and code that can be removed. Review agents are for code edits only.
+

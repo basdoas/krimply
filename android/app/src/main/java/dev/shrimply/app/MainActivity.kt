@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.AndroidExternalSurface
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -36,17 +37,40 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.window.embedding.RuleController
+import java.lang.ref.WeakReference
 
-private class EditorModel(context: android.content.Context, stress: Boolean, benchmark: Boolean) : ViewModel() {
+internal class EditorModel(
+    context: android.content.Context, stress: Boolean, benchmark: Boolean, private val task: Int,
+) : ViewModel() {
     val projects = ProjectFiles(context.applicationContext)
-    val timeline = TimelineSession(stress, benchmark, projects)
-    override fun onCleared() { timeline.close(); projects.close() }
+    val timeline = TimelineSession(context.applicationContext, stress, benchmark, projects)
+    val settings = SettingsSession(timeline, viewModelScope)
+    var settingsCategory by mutableStateOf<String?>(null)
+
+    init { sessions[task] = WeakReference(this) }
+
+    override fun onCleared() {
+        if (forTask(task) === this) sessions.remove(task)
+        timeline.close()
+        projects.close()
+    }
+
+    companion object {
+        private val sessions = mutableMapOf<Int, WeakReference<EditorModel>>()
+        fun forTask(task: Int): EditorModel? = sessions[task]?.get()
+    }
 }
 
 class MainActivity : ComponentActivity() {
     private lateinit var timeline: TimelineSession
     private lateinit var projects: ProjectFiles
+    private var focusGeneration by mutableIntStateOf(0)
+    private var previewFullscreen by mutableStateOf(false)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // App-sharing pickers can launch the current app above its permission activity.
@@ -55,17 +79,17 @@ class MainActivity : ComponentActivity() {
             finish()
             return
         }
+        CrashDumps.install(applicationContext)
         if (Build.VERSION.SDK_INT < 35) enableEdgeToEdge()
-        val fontDirectories = android.graphics.fonts.SystemFonts.getAvailableFonts()
-            .mapNotNull { it.file?.parentFile?.absolutePath }.distinct().sorted()
         NativeTimeline.initialize(applicationContext, java.io.File(filesDir, "config").absolutePath,
-            cacheDir.absolutePath, org.json.JSONArray(fontDirectories).toString(), NativeTimeline.videoEncoderNames)
+            cacheDir.absolutePath, NativeTimeline.fontResources, NativeTimeline.videoEncoderNames)
         NativeI18n.initializeLocale(resources.configuration.locales.toLanguageTags())
         val stress = intent.getBooleanExtra("stress", false)
         val benchmark = intent.getBooleanExtra("benchmark", false)
+        RuleController.getInstance(this).setRules(RuleController.parseRules(this, R.xml.settings_embedding))
         val model = ViewModelProvider(this, object : ViewModelProvider.Factory {
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                modelClass.cast(EditorModel(applicationContext, stress, benchmark))!!
+                modelClass.cast(EditorModel(applicationContext, stress, benchmark, taskId))!!
         })[EditorModel::class.java]
         timeline = model.timeline
         projects = model.projects
@@ -92,12 +116,12 @@ class MainActivity : ComponentActivity() {
             view.onApplyWindowInsets(insets)
         }
         setContent {
+            StreamingNotificationPermission(timeline)
             if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
                 val project = intent.getStringExtra("debug_project")
                 LaunchedEffect(timeline.identity, project) {
                     if (project != null) {
                         timeline.request("open", "path" to project)
-                        timeline.request("remove_recent", "path" to project)
                         if (intent.getBooleanExtra("debug_playback_capture", false)) {
                             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             try {
@@ -113,20 +137,38 @@ class MainActivity : ComponentActivity() {
                 }
             }
             val currentCaption = caption.value
+            val fullscreen = previewFullscreen
+            val currentFocus = focusGeneration
             val context = LocalContext.current
             val dark = isSystemInDarkTheme()
             val colors = if (dark) dynamicDarkColorScheme(context)
                 else dynamicLightColorScheme(context)
-            LaunchedEffect(window, dark, colors.primary, colors.surfaceContainerLowest, currentCaption.height > 0) {
-                WindowCompat.getInsetsController(window, window.decorView).apply {
-                    isAppearanceLightStatusBars = !dark
-                    isAppearanceLightNavigationBars = !dark
+            LaunchedEffect(window, fullscreen, dark, colors.primary, colors.surfaceContainerLowest, currentCaption.height > 0, currentFocus) {
+                fun applySystemBars() {
+                    val controller = WindowCompat.getInsetsController(window, window.decorView)
+                    controller.isAppearanceLightStatusBars = !dark
+                    controller.isAppearanceLightNavigationBars = !dark
+                    if (Build.VERSION.SDK_INT >= 35) {
+                        val transparent = WindowInsetsController.APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND
+                        val light = WindowInsetsController.APPEARANCE_LIGHT_CAPTION_BARS
+                        val appearance = if (customCaptionSupported) transparent or (if (dark) 0 else light) else 0
+                        window.insetsController?.setSystemBarsAppearance(appearance, transparent or light)
+                    }
+                    if (fullscreen) {
+                        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        controller.hide(WindowInsetsCompat.Type.systemBars())
+                    } else {
+                        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+                        controller.show(WindowInsetsCompat.Type.systemBars())
+                        window.decorView.requestApplyInsets()
+                    }
                 }
-                if (Build.VERSION.SDK_INT >= 35) {
-                    val transparent = WindowInsetsController.APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND
-                    val light = WindowInsetsController.APPEARANCE_LIGHT_CAPTION_BARS
-                    val appearance = if (customCaptionSupported) transparent or (if (dark) 0 else light) else 0
-                    window.insetsController?.setSystemBarsAppearance(appearance, transparent or light)
+                applySystemBars()
+                if (!fullscreen) {
+                    // Edge-swipe Back can exit fullscreen while SystemUI is still animating
+                    // transient bars; re-apply on the next frame so bars and insets settle.
+                    withFrameNanos {}
+                    applySystemBars()
                 }
                 if (!customCaptionSupported) {
                     // Developer-forced freeform can expose a legacy opaque caption shell.
@@ -149,11 +191,18 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = colors) {
                 Surface(Modifier.fillMaxSize()) {
                     if (benchmark) NativeSurface(timeline, Modifier.fillMaxSize())
-                    else ProjectApp(timeline, projects, currentCaption)
+                    else {
+                        ProjectApp(timeline, projects, currentCaption) { previewFullscreen = it }
+                        CrashDumpPrompt()
+                    }
                 }
             }
         }
         window.decorView.requestApplyInsets()
+    }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) focusGeneration++
     }
     override fun onResume() {
         super.onResume()
@@ -187,16 +236,14 @@ internal fun NativeSurface(timeline: TimelineSession, modifier: Modifier, role: 
         .onPreviewKeyEvent { key ->
             val event = key.nativeKeyEvent
             if (!enabled) return@onPreviewKeyEvent false
-            if (event.action != KeyEvent.ACTION_DOWN || event.isAltPressed || event.isMetaPressed) return@onPreviewKeyEvent false
-            val character = when (event.keyCode) {
-                KeyEvent.KEYCODE_ESCAPE -> 27
-                KeyEvent.KEYCODE_DEL -> 8
-                KeyEvent.KEYCODE_FORWARD_DEL -> 127
-                else -> event.getUnicodeChar(event.metaState and KeyEvent.META_CTRL_MASK.inv())
+            if (event.action != KeyEvent.ACTION_DOWN || event.isSystem || event.keyCode == KeyEvent.KEYCODE_TAB) return@onPreviewKeyEvent false
+            if (!graph) {
+                return@onPreviewKeyEvent timeline.input(floatArrayOf(8f, event.keyCode.toFloat(), 0f,
+                    event.shortcutCharacter().toFloat(), event.shortcutModifiers().toFloat(), 0f), role)
             }
-            if (!graph && character == 0) return@onPreviewKeyEvent false
-            val flags = (if (event.metaState and KeyEvent.META_CTRL_MASK != 0) 1 else 0) or (if (event.metaState and KeyEvent.META_SHIFT_MASK != 0) 2 else 0)
-            timeline.input(floatArrayOf(if (graph) 28f else 8f, if (graph) event.keyCode.toFloat() else 0f, 0f, character.toFloat(), flags.toFloat(), 0f), role)
+            if (event.isAltPressed || event.isMetaPressed) return@onPreviewKeyEvent false
+            val flags = (if (event.isCtrlPressed) 1 else 0) or (if (event.isShiftPressed) 2 else 0)
+            timeline.input(floatArrayOf(28f, event.keyCode.toFloat(), 0f, event.shortcutCharacter().toFloat(), flags.toFloat(), 0f), role)
         }
         .focusable(enabled)
         .pointerInteropFilter { event ->
@@ -250,8 +297,24 @@ internal fun NativeSurface(timeline: TimelineSession, modifier: Modifier, role: 
 }
 
 @Composable
-internal fun NativePreview(timeline: TimelineSession, modifier: Modifier) {
-    NativeTextureSurface(timeline, 1, LocalDensity.current.density, modifier.previewInput(timeline))
+internal fun NativePreview(timeline: TimelineSession, modifier: Modifier, animateResize: Boolean) {
+    NativeVideoSurface(timeline, 1, modifier.previewInput(timeline), animateResize)
+}
+
+@Composable
+internal fun NativeVideoSurface(timeline: TimelineSession, role: Int, modifier: Modifier, animateResize: Boolean) {
+    val density by rememberUpdatedState(LocalDensity.current.density)
+    val coalesceSizes by rememberUpdatedState(animateResize)
+    key(timeline.identity, role) {
+        // SurfaceFlinger can present the video independently of Compose UI redraws.
+        AndroidExternalSurface(modifier = modifier.clipToBounds()) {
+            onSurface { surface, width, height ->
+                timeline.surface(role, surface, width, height, density, true)
+                surface.onChanged { w, h -> timeline.resize(role, w, h, coalesceSizes) }
+                surface.onDestroyed { timeline.surface(role, null, 0, 0, density, false) }
+            }
+        }
+    }
 }
 
 @Composable

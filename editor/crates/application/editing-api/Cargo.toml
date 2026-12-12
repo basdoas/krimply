@@ -1,0 +1,40 @@
+[package]
+name = "shrimply-editing-api"
+version.workspace = true
+edition = "2024"
+
+[features]
+default = ["local"]
+local = ["dep:shrimply-media-import"]
+
+[dependencies]
+panko.workspace = true
+schemars.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+shrimply-property-model = { workspace = true }
+panko-core = { workspace = true }
+shrimply-media-info = { workspace = true }
+shrimply-media-import = { workspace = true, optional = true }
+shrimply-asset.workspace = true
+shrimply-tts.workspace = true
+shrimply-project-document = { workspace = true, features = ["editor"] }
+shrimply-project-protocol.workspace = true
+shrimply-timeline-edit = { workspace = true }
+shrimply-visual-modifiers.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+shrimply-local-ipc.workspace = true
+shrimply-rpc.workspace = true
+tonic.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+shrimply-path-core.workspace = true
+sha2.workspace = true
+regex.workspace = true
+strum = { workspace = true, features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Threading"] }

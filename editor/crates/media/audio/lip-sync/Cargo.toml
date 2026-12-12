@@ -1,0 +1,10 @@
+[package]
+name = "shrimply-lip-sync"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hashbrown.workspace = true
+panko-media = { workspace = true }
+panko-core.workspace = true
+shrimply-rhubarb-lip-sync.workspace = true

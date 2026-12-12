@@ -1,0 +1,213 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use shrimply_project_document::project::{
+    acquire_project_lock, is_project_path, release_project_lock,
+};
+
+use crate::{ProjectClient, ProjectLink, SharedWorkspace};
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ProjectEntry {
+    pub name: String,
+    pub tags: Vec<String>,
+    pub path: Option<PathBuf>,
+    pub remote: Option<ProjectLink>,
+    #[serde(default)]
+    pub opened_at: Option<i64>,
+}
+
+impl ProjectEntry {
+    pub fn key(&self) -> String {
+        match &self.remote {
+            Some(link) => link.argument(),
+            None => format!("{:?}", self.path),
+        }
+    }
+
+    pub fn delete(&self) -> Result<(), String> {
+        if let Some(link) = &self.remote {
+            return ProjectClient::new(&link.server)?
+                .delete(link.project_id)
+                .map_err(|error| error.to_string());
+        }
+        let path = self.path.as_deref().ok_or("Project file is missing")?;
+        if !is_project_path(path) {
+            return Err("Only .shrimp project files can be deleted here".into());
+        }
+        acquire_project_lock(path)
+            .map_err(|error| format!("Could not acquire the project for deletion: {error:?}"))?;
+        let result = std::fs::remove_file(path).map_err(|error| error.to_string());
+        release_project_lock(path);
+        result
+    }
+
+    pub fn destination(&self) -> Result<PathBuf, String> {
+        self.remote
+            .as_ref()
+            .map(ProjectLink::session_path)
+            .or_else(|| self.path.clone())
+            .ok_or_else(|| "catalog entry has no project location".into())
+    }
+}
+
+pub fn search(query: &str) -> impl Fn(&ProjectEntry) -> bool {
+    let query = query.trim().to_lowercase();
+    move |project| {
+        query.is_empty()
+            || project.name.to_lowercase().contains(&query)
+            || project
+                .tags
+                .iter()
+                .any(|tag| tag.to_lowercase().contains(&query))
+            || project
+                .path
+                .as_ref()
+                .is_some_and(|path| path.to_string_lossy().to_lowercase().contains(&query))
+            || project
+                .remote
+                .as_ref()
+                .is_some_and(|link| link.server.to_lowercase().contains(&query))
+    }
+}
+
+pub fn register(
+    path: &Path,
+    project: &shrimply_project_document::project::Project,
+) -> Result<(), String> {
+    if SharedWorkspace::open(path)?.is_some()
+        || shrimply_path_core::cache_directory().is_ok_and(|cache| path.starts_with(cache))
+    {
+        return Ok(());
+    }
+    shrimply_recent_projects::touch(path, &project.name, &project.tags)
+}
+
+pub fn local_projects() -> Result<Vec<ProjectEntry>, String> {
+    Ok(shrimply_recent_projects::load()?
+        .into_iter()
+        .filter(|entry| is_project_path(&entry.path))
+        .map(|entry| ProjectEntry {
+            name: entry.name,
+            tags: entry.tags,
+            path: Some(entry.path),
+            remote: None,
+            opened_at: i64::try_from(entry.opened_at).ok(),
+        })
+        .collect())
+}
+
+#[derive(Serialize)]
+pub struct ProjectSource {
+    pub url: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ProjectSource {
+    fn new(url: String) -> Self {
+        let name = url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .to_owned();
+        Self {
+            url,
+            name,
+            error: None,
+        }
+    }
+}
+
+fn project_sources() -> Vec<ProjectSource> {
+    let preferences = shrimply_preferences_core::open_with_defaults();
+    shrimply_preferences_core::snapshot(&preferences)
+        .project_server_urls
+        .into_iter()
+        .map(ProjectSource::new)
+        .collect()
+}
+
+pub struct ProjectCatalog {
+    pub projects: Vec<ProjectEntry>,
+    pub servers: Vec<ProjectSource>,
+}
+
+pub fn local_catalog() -> Result<ProjectCatalog, String> {
+    Ok(ProjectCatalog {
+        projects: local_projects()?,
+        servers: project_sources(),
+    })
+}
+
+pub fn list() -> Result<ProjectCatalog, String> {
+    Ok(load_remote(local_catalog()?))
+}
+
+pub fn list_server(server: &str) -> Result<ProjectCatalog, String> {
+    let server = shrimply_preferences_core::normalize_project_server_url(server)?;
+    let catalog = load_remote(ProjectCatalog {
+        projects: Vec::new(),
+        servers: vec![ProjectSource::new(server)],
+    });
+    if let Some(error) = &catalog.servers[0].error {
+        return Err(format!(
+            "Could not list projects on {}: {error}",
+            catalog.servers[0].url
+        ));
+    }
+    Ok(catalog)
+}
+
+fn load_remote(mut catalog: ProjectCatalog) -> ProjectCatalog {
+    std::thread::scope(|scope| {
+        let tasks = catalog
+            .servers
+            .iter_mut()
+            .map(|source| {
+                scope.spawn(move || {
+                    let result = ProjectClient::new(&source.url).and_then(|client| {
+                        client.list_projects().map_err(|error| error.to_string())
+                    });
+                    match result {
+                        Ok((projects, name)) => {
+                            if let Some(name) = name {
+                                source.name = name;
+                            }
+                            projects
+                                .into_iter()
+                                .map(|entry| ProjectEntry {
+                                    name: entry.name,
+                                    tags: Vec::new(),
+                                    path: None,
+                                    remote: Some(ProjectLink {
+                                        server: source.url.clone(),
+                                        project_id: entry.id,
+                                    }),
+                                    opened_at: entry.opened_at,
+                                })
+                                .collect::<Vec<_>>()
+                        }
+                        Err(error) => {
+                            tracing::warn!(server = %source.url, %error, "Could not list projects");
+                            source.error = Some(error);
+                            Vec::new()
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for task in tasks {
+            catalog
+                .projects
+                .extend(task.join().expect("project listing worker panicked"));
+        }
+    });
+    catalog.projects.sort_by_cached_key(|entry| {
+        (
+            std::cmp::Reverse(entry.opened_at),
+            entry.name.to_lowercase(),
+        )
+    });
+    catalog
+}

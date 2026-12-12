@@ -89,6 +89,8 @@ internal object NativeLayout {
     external fun menuUsesBottomSheet(inputSource: String): Boolean
     external fun compactControls(width: Float, height: Float): Boolean
     external fun iconVector(name: String): String
+    external fun controlRowLabelColumns(): Int
+    external fun controlRowGap(): Int
     external fun inspectorMinWidth(): Float
     external fun inspectorMaxWidth(width: Float): Float
     external fun inspectorOverlay(width: Float): Boolean
@@ -96,6 +98,9 @@ internal object NativeLayout {
     external fun editorPaneBounds(width: Float, height: Float, inspectorWidth: Float, timelineFraction: Float,
         inspectorVisible: Boolean, timelineVisible: Boolean): FloatArray
     external fun transportStacked(width: Float): Boolean
+    external fun scopesStacked(width: Float): Boolean
+    external fun scopesExtent(total: Float, stacked: Boolean, preferred: Float): Float
+    external fun panelAnimationDuration(): Int
     external fun choiceSearchable(count: Int): Boolean
     external fun matchingChoices(labels: String, query: String): String
 }

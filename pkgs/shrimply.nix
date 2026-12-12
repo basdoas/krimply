@@ -3,14 +3,11 @@
   boost,
   clang,
   cmake,
-  cudaPackages,
   expat,
-  fetchFromGitHub,
   ffmpeg,
   fontconfig,
   freetype,
   gcc,
-  gn,
   gnumake,
   gobject-introspection,
   gtk4,
@@ -35,8 +32,6 @@
   poppler_gi,
   python3,
   rhubarbSrc,
-  rubberband,
-  runCommand,
   rustPlatform,
   shrimply-slang,
   shrimply-oidn,
@@ -45,56 +40,17 @@
   uv,
   vulkan-headers,
   vulkan-loader,
-  vulkan-memory-allocator,
   vte-gtk4,
   wrapGAppsHook4,
   zlib,
 }:
-let
-  cudaStubs = lib.getOutput "stubs" cudaPackages.cuda_cudart;
-  cudaToolkit = cudaPackages.cudatoolkit;
-  skiaVersion = (
-    lib.findFirst (package: package.name == "skia-bindings")
-      (throw "Cargo.lock does not contain skia-bindings")
-      (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package
-  ).version;
-  skiaSrc = fetchFromGitHub {
-    owner = "rust-skia";
-    repo = "skia";
-    tag = "m153-0.101.2";
-    hash = "sha256-xKCkvQoTAMlLvKdVzzSxTST6kER4kRUIDjvTRZ9z72o=";
-  };
-  spirvCrossSrc = fetchFromGitHub {
-    owner = "KhronosGroup";
-    repo = "SPIRV-Cross";
-    rev = "b8fcf307f1f347089e3c46eb4451d27f32ebc8d3";
-    hash = "sha256-H43M9DXfEuyKuvo6rjb5k0KEbYOSFodbPJh8ZKY4PQg=";
-  };
-  wuffsSrc = fetchFromGitHub {
-    owner = "google";
-    repo = "wuffs-mirror-release-c";
-    rev = "e3f919ccfe3ef542cfc983a82146070258fb57f8";
-    hash = "sha256-373d2F/STcgCHEq+PO+SCHrKVOo6uO1rqqwRN5eeBCw=";
-  };
-  skiaSource = runCommand "shrimply-skia-${skiaVersion}-source" { } ''
-    cp -r ${skiaSrc} "$out"
-    chmod -R u+w "$out"
-    mkdir -p "$out/third_party/externals"
-    ln -s ${spirvCrossSrc} "$out/third_party/externals/spirv-cross"
-    ln -s ${vulkan-memory-allocator.src} "$out/third_party/externals/vulkanmemoryallocator"
-    ln -s ${wuffsSrc} "$out/third_party/externals/wuffs"
-    substituteInPlace "$out/third_party/harfbuzz/BUILD.gn" \
-      --replace-fail /usr/include/harfbuzz ${lib.getDev harfbuzzFull}/include/harfbuzz
-  '';
-in
-assert lib.assertMsg (skiaVersion == "0.153.3")
-  "Update the pinned Nix Skia sources to match skia-bindings ${skiaVersion}";
 rustPlatform.buildRustPackage {
   pname = "shrimply";
-  version = "0.1.0";
+  version = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).workspace.package.version;
 
   inherit src;
   SHRIMPLY_BUILD_GIT_HASH = src.rev or src.dirtyRev or "";
+  SHRIMPLY_BUILD_SOURCE_TIME = toString (src.lastModified or "");
   cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [
@@ -112,7 +68,6 @@ rustPlatform.buildRustPackage {
   ];
 
   buildInputs = [
-    cudaToolkit
     alsa-lib
     boost
     expat
@@ -133,7 +88,6 @@ rustPlatform.buildRustPackage {
     openssl
     pipewire
     poppler_gi
-    rubberband
     shrimply-slang
     vulkan-headers
     vulkan-loader
@@ -143,25 +97,17 @@ rustPlatform.buildRustPackage {
 
   CARGO = "cargo";
   RUSTC = "rustc";
-  CUDA_HOME = cudaToolkit;
-  CUDA_HOST_CXX = "g++";
-  CUDA_TOOLKIT_PATH = cudaToolkit;
   CLANGCC = "${clang}/bin/clang";
   CLANGCXX = "${clang}/bin/clang++";
   SHRIMPLY_FFMPEG_PREFIX = ffmpeg;
   LIBCLANG_PATH = "${llvmPackages.libclang.lib}/lib";
-  NIX_LDFLAGS = "-L${cudaStubs}/lib/stubs -L${shrimply-slang}/lib -lharfbuzz-subset -lwebpdemux -lwebpmux";
+  NIX_LDFLAGS = "-L${shrimply-slang}/lib";
   PKG_CONFIG = "pkg-config";
-  SKIA_SOURCE_DIR = skiaSource;
-  SKIA_USE_SYSTEM_LIBRARIES = "1";
-  SKIA_GN_COMMAND = "${gn}/bin/gn";
-  SKIA_GN_ARGS = ''skia_system_freetype2_include_path="${lib.getDev freetype}/include/freetype2"'';
   SLANG_INCLUDE_DIR = "${shrimply-slang}/include";
   SLANG_LIBRARY_DIR = "${shrimply-slang}/lib";
 
   buildPhase = ''
     runHook preBuild
-    export OPTIX_ROOT="$PWD/external/optix-dev"
     export SHRIMPLY_POCKETSPHINX_CACHE="$PWD/.pocketsphinx-cache"
     mkdir "$SHRIMPLY_POCKETSPHINX_CACHE"
     cp ${rhubarbSrc}/rhubarb/lib/cmusphinx-en-us-5.2/{mdef,means,variances,mixture_weights,transition_matrices,feature_transform} \
@@ -172,16 +118,13 @@ rustPlatform.buildRustPackage {
     runHook postBuild
   '';
 
-  # The application tests require CUDA hardware, display services, and test fixtures.
+  # The application tests require Vulkan graphics, display services, and test fixtures.
   doCheck = false;
 
   installPhase = ''
     runHook preInstall
 
     install -Dm755 target/release/shrimply "$out/bin/shrimply"
-    install -Dm755 target/release/shrimply-editor "$out/bin/shrimply-editor"
-    install -Dm644 target/release/res/lip-sync/pocketsphinx-ci.model \
-      "$out/share/shrimply/lip-sync/pocketsphinx-ci.model"
     install -Dm644 vendor/pocketsphinx/LICENSE \
       "$out/share/licenses/shrimply/PocketSphinx-code.txt"
     install -Dm644 vendor/pocketsphinx/MODEL-LICENSE \
@@ -190,6 +133,11 @@ rustPlatform.buildRustPackage {
       "$out/share/licenses/shrimply/Rhubarb-Lip-Sync.txt"
     install -Dm644 vendor/vision/LICENSE \
       "$out/share/licenses/shrimply/OpenCV-Vision.txt"
+    install -Dm644 vendor/rubberband/COPYING \
+      "$out/share/licenses/shrimply/Rubber-Band.txt"
+    install -Dm644 core/crates/panko/crates/panko-media/LICENSE-FunDSP \
+      "$out/share/licenses/shrimply/FunDSP.txt"
+    install -m644 editor/crates/ika-icons/catalogs/*-LICENSE "$out/share/licenses/shrimply/"
 
     install -Dm644 assets/icons/dev.shrimply.Shrimply.svg \
       "$out/share/icons/hicolor/scalable/apps/dev.shrimply.Shrimply.svg"
@@ -211,6 +159,7 @@ rustPlatform.buildRustPackage {
 
   preFixup = ''
     gappsWrapperArgs+=(
+      --inherit-argv0
       --prefix PATH : ${
         lib.makeBinPath [
           ffmpeg

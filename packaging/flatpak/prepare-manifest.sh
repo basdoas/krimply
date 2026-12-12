@@ -11,8 +11,21 @@ if [[ ! $3 =~ ^[[:xdigit:]]{40}$ ]]; then
 fi
 
 source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+source_time="$(git -C "$source_root" show -s --format=%ct "$3")"
+manim_revision="$(git -C "$source_root" rev-parse "$3:external/manim")"
+source_mtime="$source_time"
+# Cargo's explicit build-script paths use mtimes even with checksum freshness.
+if [[ "${SHRIMPLY_CARGO_TARGET_HIT:-false}" != true ]]; then
+    source_mtime="$(date +%s)"
+fi
 source_archive="$(realpath -- "$2")"
 test -f "$source_archive"
+cargo_offline="${SHRIMPLY_CARGO_OFFLINE:-false}"
+cargo_verbose="${SHRIMPLY_CARGO_VERBOSE:-false}"
+dev_build="${SHRIMPLY_DEV_BUILD:-0}"
+[[ "$cargo_offline" == true || "$cargo_offline" == false ]]
+[[ "$cargo_verbose" == true || "$cargo_verbose" == false ]]
+[[ "$dev_build" == 0 || "$dev_build" == 1 ]]
 template="${FLATPAK_MANIFEST_TEMPLATE:-$source_root/dev.shrimply.Shrimply.yml}"
 grep -Fq '@SHRIMPLY_SOURCE@' "$template"
 grep -Fq '@SHRIMPLY_GIT_HASH@' "$template"
@@ -22,15 +35,8 @@ output_dir="$(dirname -- "$(realpath -m -- "$1")")"
 temporary="$(mktemp "$output_dir/manifest.XXXXXX")"
 ffmpeg_tar="$(mktemp "$output_dir/ffmpeg.XXXXXX")"
 trap 'rm -f -- "$temporary" "$ffmpeg_tar"' EXIT
-if [[ -e "$source_root/.git" ]]; then
-    revision="$(git -C "$source_root" rev-parse :external/ffmpeg)"
-    git -C "$source_root/external/ffmpeg" archive --format=tar "$revision" > "$ffmpeg_tar"
-else
-    # The Docker build context already contains the exported submodule without .git.
-    test -s "$source_root/external/ffmpeg/RELEASE"
-    tar -C "$source_root/external/ffmpeg" --sort=name --mtime=@0 --numeric-owner \
-        --owner=0 --group=0 --exclude=.git -cf "$ffmpeg_tar" .
-fi
+revision="$(git -C "$source_root" rev-parse :external/ffmpeg)"
+git -C "$source_root/external/ffmpeg" archive --format=tar "$revision" > "$ffmpeg_tar"
 ffmpeg_name="ffmpeg-$(sha256sum "$ffmpeg_tar" | cut -d' ' -f1).tar"
 mv -- "$ffmpeg_tar" "$output_dir/$ffmpeg_name"
 
@@ -40,10 +46,16 @@ source_root="$(printf '%s' "$source_root" | sed -e "s/'/''/g" -e 's/[\\&|]/\\&/g
 sed \
     -e "s|@SHRIMPLY_SOURCE@|$source_archive|g" \
     -e "s|@SHRIMPLY_GIT_HASH@|$3|g" \
-    -e "s|path: packaging/flatpak/\(.*\)|path: '$source_root/packaging/flatpak/\1'|" \
+    -e "s|@SHRIMPLY_SOURCE_TIME@|$source_time|g" \
+    -e "s|@SHRIMPLY_SOURCE_MTIME@|$source_mtime|g" \
+    -e "s|@SHRIMPLY_MANIM_REVISION@|$manim_revision|g" \
+    -e "s|@SHRIMPLY_CARGO_OFFLINE@|$cargo_offline|g" \
+    -e "s|@SHRIMPLY_CARGO_VERBOSE@|$cargo_verbose|g" \
+    -e "s|@SHRIMPLY_DEV_BUILD@|$dev_build|g" \
+    -e "s|path: packaging/\(.*\)|path: '$source_root/packaging/\1'|" \
     -e "s|@SHRIMPLY_FFMPEG@|$ffmpeg_name|g" \
     "$template" > "$temporary"
-if grep -Eq '@SHRIMPLY_(SOURCE|GIT_HASH|FFMPEG)@' "$temporary"; then
+if grep -Eq '@SHRIMPLY_(SOURCE|GIT_HASH|SOURCE_TIME|SOURCE_MTIME|MANIM_REVISION|FFMPEG|CARGO_OFFLINE|CARGO_VERBOSE|DEV_BUILD)@' "$temporary"; then
     echo "Flatpak manifest contains unresolved source metadata" >&2
     exit 1
 fi

@@ -1,0 +1,230 @@
+//! Path geometry and tessellation for 2D drawing.
+
+use lyon_path::{Winding, builder::BorderRadii, iterator::PathIterator, math::point};
+use lyon_tessellation::{
+    BuffersBuilder, FillOptions, FillTessellator, FillVertex, StrokeTessellator, StrokeVertex,
+    VertexBuffers,
+};
+use panko::Color;
+
+mod circular_arc;
+mod corners;
+mod loading_circle;
+mod path_measure;
+mod shaky;
+pub use circular_arc::{append_circular_arc, circular_arc};
+pub use corners::{Corners, box_contains, box_path};
+pub use loading_circle::LoadingCircle;
+pub use lyon_path::math::Point;
+pub use lyon_path::{FillRule, LineCap, LineJoin, Path, path::Builder as PathBuilder};
+pub use lyon_tessellation::StrokeOptions;
+pub use path_measure::{PathMeasure, bounds, contours, sample_closed, transform_path, trim};
+pub use shaky::{ResolvedShakyPath, shake};
+
+pub fn outline(segments: &[ika_fonts::TextSegment]) -> Path {
+    use ika_fonts::TextSegment::{Close, Curve, Line, Move};
+
+    let mut path = Path::builder().with_svg();
+    let position = |[x, y]: [f64; 2]| point(x as f32, y as f32);
+    for segment in segments {
+        match *segment {
+            Move(p) => {
+                path.move_to(position(p));
+            }
+            Line(p) => {
+                path.line_to(position(p));
+            }
+            Curve(a, b, c) => {
+                path.cubic_bezier_to(position(a), position(b), position(c));
+            }
+            Close => path.close(),
+        }
+    }
+    path.build()
+}
+
+pub type Rect = lyon_path::math::Box2D;
+
+#[derive(Clone, Copy)]
+pub struct RoundedRect {
+    pub bounds: Rect,
+    pub radius: f32,
+    pub color: Color,
+    pub stroke: Option<f32>,
+}
+
+pub fn rect([x0, y0, x1, y1]: [f32; 4]) -> Rect {
+    Rect::new(point(x0, y0), point(x1, y1))
+}
+
+pub fn rounded_rect(bounds: Rect, radius: f32) -> Path {
+    let mut path = Path::builder();
+    if radius > 0. {
+        path.add_rounded_rectangle(&bounds, &BorderRadii::new(radius), Winding::Positive);
+    } else {
+        path.add_rectangle(&bounds, Winding::Positive);
+    }
+    path.build()
+}
+
+pub fn ellipse(center: panko::Vec2, radius: panko::Vec2) -> Path {
+    let mut path = Path::builder();
+    path.add_ellipse(
+        center.to_array().into(),
+        radius.to_array().into(),
+        lyon_path::geom::Angle::zero(),
+        Winding::Positive,
+    );
+    path.build()
+}
+
+pub type Mesh = VertexBuffers<[f32; 2], u32>;
+
+/// The butt-capped stroke of one straight segment.
+pub fn segment_stroke(start: panko::Vec2, end: panko::Vec2, width: f32) -> Option<Mesh> {
+    let offset = (end - start).try_normalize()?.perp() * (width * 0.5);
+    let corners = [start + offset, start - offset, end - offset, end + offset];
+    if corners.iter().any(|point| !point.is_finite()) {
+        return None;
+    }
+    Some(Mesh {
+        vertices: corners.map(|point| point.to_array()).to_vec(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+    })
+}
+
+pub fn tessellate(
+    path: &Path,
+    stroke: Option<f32>,
+    fill: lyon_path::FillRule,
+    tolerance: f32,
+    work: &mut usize,
+) -> Result<Mesh, String> {
+    tessellate_path(path, stroke.map(stroke_options), fill, tolerance, work)
+}
+
+pub fn stroke_options(width: f32) -> StrokeOptions {
+    StrokeOptions::default()
+        .with_line_width(width)
+        .with_line_join(LineJoin::Round)
+}
+
+pub fn tessellate_path(
+    path: &Path,
+    stroke: Option<StrokeOptions>,
+    fill: FillRule,
+    tolerance: f32,
+    work: &mut usize,
+) -> Result<Mesh, String> {
+    tessellate_vertices(
+        path,
+        stroke,
+        fill,
+        tolerance,
+        work,
+        |vertex| vertex.position().to_array(),
+        |vertex| vertex.position().to_array(),
+    )
+}
+
+fn tessellate_vertices<T>(
+    path: &Path,
+    stroke: Option<StrokeOptions>,
+    fill: FillRule,
+    tolerance: f32,
+    work: &mut usize,
+    fill_vertex: impl Fn(FillVertex) -> T,
+    stroke_vertex: impl Fn(StrokeVertex) -> T,
+) -> Result<VertexBuffers<T, u32>, String> {
+    let mut mesh = VertexBuffers::new();
+    // Refuse unbounded subdivision before admitting a tessellated path to the frame.
+    let mut path_cost = 0;
+    for _ in path.iter().flattened(tolerance) {
+        path_cost += 1;
+        if path_cost > *work {
+            return Err("path rendering exceeds render work budget".into());
+        }
+    }
+    *work -= path_cost;
+    if let Some(stroke) = stroke {
+        StrokeTessellator::new().tessellate_path(
+            path,
+            &stroke.with_tolerance(tolerance),
+            &mut BuffersBuilder::new(&mut mesh, stroke_vertex),
+        )
+    } else {
+        FillTessellator::new().tessellate_path(
+            path,
+            &FillOptions::default()
+                .with_fill_rule(fill)
+                .with_tolerance(tolerance),
+            &mut BuffersBuilder::new(&mut mesh, fill_vertex),
+        )
+    }
+    .map_err(|error| format!("path tessellation: {error:?}"))?;
+    *work = work
+        .checked_sub(mesh.indices.len())
+        .ok_or("path triangles exceed render work budget")?;
+    Ok(mesh)
+}
+
+/// Tessellate a joined screen-space stroke, interpolating normalized depth
+/// with the path so separate parts can cross in the same WebGPU depth pass.
+pub fn depth_stroke(
+    points: &[[f32; 3]],
+    width: f32,
+    progress: f32,
+    tolerance: f32,
+    work: &mut usize,
+) -> Result<VertexBuffers<[f32; 3], u32>, String> {
+    let Some((&first, rest)) = points.split_first() else {
+        return Ok(VertexBuffers::new());
+    };
+    let measure = |a: [f32; 3], b: [f32; 3]| (b[0] - a[0]).hypot(b[1] - a[1]);
+    let mut remaining = if progress < 1. {
+        progress
+            * points
+                .windows(2)
+                .map(|pair| measure(pair[0], pair[1]))
+                .sum::<f32>()
+    } else {
+        f32::INFINITY
+    };
+    let mut path = Path::builder_with_attributes(1);
+    path.begin(point(first[0], first[1]), &[first[2]]);
+    let mut previous = first;
+    for &next in rest {
+        let length = measure(previous, next);
+        if remaining < length {
+            let amount = remaining / length;
+            let [x, y, depth] =
+                std::array::from_fn(|i| previous[i] + (next[i] - previous[i]) * amount);
+            path.line_to(point(x, y), &[depth]);
+            break;
+        }
+        path.line_to(point(next[0], next[1]), &[next[2]]);
+        remaining -= length;
+        previous = next;
+    }
+    path.end(false);
+    tessellate_vertices(
+        &path.build(),
+        Some(
+            StrokeOptions::default()
+                .with_line_width(width)
+                .with_line_join(LineJoin::Round)
+                .with_line_cap(LineCap::Round),
+        ),
+        FillRule::NonZero,
+        tolerance,
+        work,
+        |_| unreachable!("depth strokes only tessellate a stroke"),
+        |mut vertex| {
+            let position = vertex.position();
+            [position.x, position.y, vertex.interpolated_attributes()[0]]
+        },
+    )
+}
+
+#[cfg(feature = "svg")]
+pub mod svg;

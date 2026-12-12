@@ -1,0 +1,165 @@
+name: Publish documentation
+
+on:
+  push:
+    branches: [main]
+    # The browser runtime inputs also feed docs/ebi-runtime-key.ts.
+    paths: &inputs
+      - ".cargo/config.toml"
+      - ".github/actions/release-cache/**"
+      - ".github/workflows/docs.yml"
+      - ".gitmodules"
+      - "Cargo.toml"
+      - "core/Cargo.toml"
+      - "Makefile"
+      - "rust-toolchain.toml"
+      - "assets/icons/**"
+      - "editor/crates/ebi/Cargo.toml"
+      - "editor/crates/ebi/Cargo.lock"
+      - "editor/crates/ebi/Makefile"
+      - "editor/crates/ebi/web/**"
+      - "docs/**"
+      - "external/adwaita-icon-theme"
+      - "external/ffmpeg"
+      - "external/icon-development-kit"
+      - "vendor/libcodec/shrimply-video-codec/src/web.c"
+      - "editor/crates/ebi/crates/ebi-core/**"
+      - "editor/crates/ebi/crates/ebi-data/**"
+      - "editor/crates/ebi/crates/ebi-editor/**"
+      - "editor/crates/ebi/crates/ebi-lang/**"
+      - "editor/crates/ebi/crates/ebi-render/**"
+      - "editor/crates/ebi/crates/ebi-runtime/**"
+      - "editor/crates/ebi/crates/ebi-web/**"
+      - "editor/crates/gpu/slang/slang-build/**"
+      - "editor/crates/ika/Cargo.toml"
+      - "editor/crates/ika/src/**"
+      - "editor/crates/ika/build.rs"
+      - "editor/crates/ika/crates/ika-2d/**"
+      - "editor/crates/ika/crates/ika-animation/**"
+      - "editor/crates/ika/crates/ika-compositing/**"
+      - "core/crates/ika-fonts/**"
+      - "editor/crates/ika-icons/**"
+      - "editor/crates/ika/crates/ika-image/**"
+      - "editor/crates/ika/crates/ika-layout/**"
+      - "editor/crates/ika/crates/ika-video/Cargo.toml"
+      - "editor/crates/ika/crates/ika-video/Makefile"
+      - "editor/crates/ika/crates/ika-video/src/browser.rs"
+      - "editor/crates/ika/crates/ika-video/src/lib.rs"
+      - "editor/crates/ika/crates/ika-video/web/**"
+      - "editor/crates/ika/crates/ika-wgpu/**"
+      - "editor/crates/nori/**"
+      - "editor/crates/nori-theme/**"
+      - "core/crates/panko/Cargo.toml"
+      - "core/crates/panko/src/**"
+      - "core/crates/panko/build.rs"
+      - "core/crates/panko/crates/panko-core/**"
+      - "core/crates/panko/crates/panko-geometry/**"
+      - "core/crates/panko/crates/panko-interpolation/**"
+      - "core/crates/project-types/**"
+      - "core/crates/resource-pipeline/**"
+      - "vendor/libcodec/shrimply-prores/**"
+  pull_request:
+    branches: [main]
+    paths: *inputs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: documentation-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TZ: UTC
+
+jobs:
+  build:
+    if: github.repository == 'soirihiroka/shrimply' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      CC_wasm32_unknown_unknown: clang-18
+      EMSDK_VERSION: "4.0.23"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check out documentation inputs
+        run: git submodule update --init --depth 1 external/adwaita-icon-theme external/icon-development-kit external/ffmpeg
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: docs/package.json
+
+      - name: Fingerprint the Ebi runtime
+        id: runtime
+        run: |
+          key=$(bun docs/ebi-runtime-key.ts)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the compiled Ebi runtime
+        id: wasm
+        uses: ./.github/actions/release-cache
+        with:
+          scope: docs-ebi-wasm
+          mode: ${{ github.event_name == 'pull_request' && 'restore' || 'cache' }}
+          root: editor/crates/ebi/target/docs-web/pkg
+          paths: |
+            runtime-key
+            ebi_web.js
+            ebi_web_bg.wasm
+            ebi_web_bg.wasm.gz
+            ebi_web_local.js
+            ika-video-worker.js
+            ika-ffmpeg.js
+            ika-ffmpeg.wasm
+          key: ${{ steps.runtime.outputs.key }}
+
+      - name: Check the Wasm toolchain
+        if: steps.wasm.outputs.cache-hit != 'true'
+        run: |
+          clang-18 --version
+          rustup toolchain install --no-self-update
+
+      - uses: emscripten-core/setup-emsdk@v15
+        if: steps.wasm.outputs.cache-hit != 'true'
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+
+      - name: Prerender documentation
+        run: make docs
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: documentation
+          path: docs/build/
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: documentation
+          path: docs/build
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Upload to Cloudflare Pages
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          bunx wrangler@4.169.1 pages deploy docs/build \
+            --project-name=shrimply --branch=main --commit-hash="$GITHUB_SHA"

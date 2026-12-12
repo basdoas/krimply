@@ -1,0 +1,369 @@
+//! One operator contract used by both the type checker and preparation evaluator.
+use super::linear;
+use crate::{Fraction, Number, Type, Unit, Value};
+
+pub fn scalar_unit(ty: &Type) -> Option<Unit> {
+    match ty {
+        Type::Numeric(unit) => Some(*unit),
+        Type::RefinedNumeric(domain) => Some(domain.unit),
+        Type::Fraction => Some(Unit::Number),
+        Type::BoundedVariable(_, bound) => match bound.as_ref() {
+            crate::TypeBound::Numeric => Some(Unit::Number),
+            crate::TypeBound::Type(ty) => scalar_unit(ty),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn binary_type(op: &str, a: &Type, b: &Type) -> Result<Type, String> {
+    if op == "concat" {
+        return a.concatenate(b);
+    }
+    if let Type::Signal(inner) = a {
+        return binary_type(op, inner, b);
+    }
+    if let Type::Signal(inner) = b {
+        return binary_type(op, a, inner);
+    }
+    if matches!(a, Type::Series(_)) || matches!(b, Type::Series(_)) {
+        let a = if let Type::Series(inner) = a {
+            inner.as_ref()
+        } else {
+            a
+        };
+        let b = if let Type::Series(inner) = b {
+            inner.as_ref()
+        } else {
+            b
+        };
+        return crate::dataframe::binary_type(op, a, b).map(|ty| Type::Series(Box::new(ty)));
+    }
+    if matches!(op, "and" | "or") && *a == Type::Bool && *b == Type::Bool {
+        return Ok(Type::Bool);
+    }
+    let same_scale = scalar_unit(a)
+        .zip(scalar_unit(b))
+        .is_some_and(|(a, b)| a.comparable(b));
+    if matches!(op, "==" | "!=")
+        && (a.accepts(b)
+            || b.accepts(a)
+            || matches!((a,b),(Type::List(x,_),Type::List(y,_)) if **x==Type::Unknown || **y==Type::Unknown || x.accepts(y) || y.accepts(x))
+            || Type::String.accepts(a) && Type::String.accepts(b)
+            || same_scale)
+    {
+        return Ok(Type::Bool);
+    }
+    if matches!(op, "<" | ">" | "<=" | ">=")
+        && ((Type::String.accepts(a) && Type::String.accepts(b)) || same_scale)
+    {
+        return Ok(Type::Bool);
+    }
+    if matches!(op, "+" | "-" | "*" | "/" | "%" | "**") {
+        let variable = if matches!(a, Type::BoundedVariable(..)) {
+            Some((a, b))
+        } else if matches!(b, Type::BoundedVariable(..)) {
+            Some((b, a))
+        } else {
+            None
+        };
+        if let Some((variable, other)) = variable
+            && scalar_unit(variable) == Some(Unit::Number)
+            && scalar_unit(other) == Some(Unit::Number)
+        {
+            if matches!(variable,Type::BoundedVariable(_,bound) if matches!(bound.as_ref(),crate::TypeBound::Type(ty) if matches!(ty.as_ref(),Type::RefinedNumeric(_))))
+            {
+                return Ok(Type::Numeric(Unit::Number));
+            }
+            if other == variable || matches!(other, Type::Numeric(Unit::Number)) {
+                return Ok(variable.clone());
+            }
+            return Err("arithmetic across distinct generic numeric types is ambiguous; use the same type parameter for both operands".into());
+        }
+    }
+
+    if let (Some(x), Some(y)) = (scalar_unit(a), scalar_unit(b)) {
+        let unit = Number::binary_unit(op, x, y)?;
+        return Ok(
+            if unit == Unit::Number && (*a == Type::Fraction || *b == Type::Fraction) {
+                Type::Fraction
+            } else {
+                Type::Numeric(unit)
+            },
+        );
+    }
+    if matches!(op, "+" | "/") && Type::String.accepts(a) && Type::String.accepts(b) {
+        return Ok(Type::String);
+    }
+    if op == "*"
+        && matches!(b, Type::List(..))
+        && let Some(result) = linear::matrix::product_type(a, b)
+    {
+        return result;
+    }
+    if let (Type::List(x, lx), Type::List(y, ly)) = (a, b)
+        && matches!(op, "+" | "-" | "*" | "/" | "%" | "**")
+    {
+        let length = match (*lx, *ly) {
+            (crate::ListLength::Exact(x), crate::ListLength::Exact(y)) if x != y => {
+                return Err(format!(
+                    "pointwise List arithmetic requires matching lengths, found {x} and {y}; use concat(a,b) to concatenate"
+                ));
+            }
+            (crate::ListLength::Exact(length), _) | (_, crate::ListLength::Exact(length)) => {
+                crate::ListLength::Exact(length)
+            }
+            _ => crate::ListLength::Unknown,
+        };
+        if unary_type("+", x).is_err() || unary_type("+", y).is_err() {
+            return Err("List arithmetic requires numeric elements; concatenate lists explicitly with concat(a,b)".into());
+        }
+        return Ok(Type::List(Box::new(binary_type(op, x, y)?), length));
+    }
+    if matches!(op, "*" | "/")
+        && let Type::List(inner, length) = a
+        && scalar_unit(b).is_some()
+    {
+        return Ok(Type::List(Box::new(binary_type(op, inner, b)?), *length));
+    }
+    if op == "*"
+        && let Type::List(inner, length) = b
+        && scalar_unit(a).is_some()
+    {
+        return Ok(Type::List(Box::new(binary_type(op, a, inner)?), *length));
+    }
+    Err(format!(
+        "operator '{op}' requires compatible operands; found {a} and {b}"
+    ))
+}
+
+pub fn unary_type(op: &str, ty: &Type) -> Result<Type, String> {
+    if let Type::Signal(inner) = ty {
+        return unary_type(op, inner);
+    }
+    if let Type::Series(inner) = ty {
+        return crate::dataframe::unary_type(op, inner).map(|ty| Type::Series(Box::new(ty)));
+    }
+    if matches!(op, "not" | "!") && *ty == Type::Bool {
+        return Ok(Type::Bool);
+    }
+    if matches!(op, "+" | "-")
+        && (scalar_unit(ty).is_some()
+            || matches!(ty, Type::List(inner,_) if unary_type(op,inner).is_ok()))
+    {
+        if matches!(ty,Type::BoundedVariable(_,bound) if matches!(bound.as_ref(),crate::TypeBound::Type(ty) if matches!(ty.as_ref(),Type::RefinedNumeric(_))))
+        {
+            return Ok(Type::Numeric(Unit::Number));
+        }
+        return Ok(if let Type::RefinedNumeric(domain) = ty {
+            Type::Numeric(domain.unit)
+        } else {
+            ty.clone()
+        });
+    }
+    Err(format!("operator '{op}' is not defined for {ty}"))
+}
+
+fn map_list(
+    list: crate::List,
+    inner: Box<Type>,
+    mut apply: impl FnMut(usize, &Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let mut values = list.values.clone();
+    for (index, original) in list.values.iter().enumerate() {
+        let value = apply(index, original)?;
+        if value != *original {
+            values.set(index, value);
+        }
+    }
+    let inner = if inner.as_ref() == list.element_type.as_ref() {
+        list.element_type.clone()
+    } else {
+        inner.into()
+    };
+    Ok(Value::List(crate::List::from_values(inner, values)))
+}
+
+pub fn unary(op: &str, value: Value) -> Result<Value, String> {
+    match value {
+        Value::Series(series) => series
+            .unary(op)
+            .map(|series| Value::Series(std::sync::Arc::new(series))),
+        Value::Bool(v) if matches!(op, "not" | "!") => Ok(Value::Bool(!v)),
+        Value::Number(mut n) if op == "-" => {
+            n.value = -n.value;
+            Ok(Value::Number(n))
+        }
+        Value::Fraction(v) if op == "-" => Ok(Value::Fraction(-v)),
+        Value::Number(_) | Value::Fraction(_) if op == "+" => Ok(value),
+        _ => {
+            let ty = unary_type(op, &value.ty())?;
+            if op == "+" {
+                return Ok(value);
+            }
+            if let (Value::List(list), Type::List(inner, _)) = (value, ty) {
+                return map_list(list, inner, |_, value| unary(op, value.clone()));
+            }
+            Err("unsupported unary operand".into())
+        }
+    }
+}
+
+fn identity_list<'a>(op: &str, a: &'a Value, b: &'a Value) -> Option<&'a Value> {
+    let (list, value) = match (a, b) {
+        (Value::List(list), Value::Number(number))
+            if matches!(op, "*" | "/")
+                && number.unit == Unit::Number
+                && number.value == Fraction::from(1) =>
+        {
+            (list, a)
+        }
+        (Value::Number(number), Value::List(list))
+            if op == "*" && number.unit == Unit::Number && number.value == Fraction::from(1) =>
+        {
+            (list, b)
+        }
+        _ => return None,
+    };
+    unary_type("+", list.element_type.as_ref())
+        .is_ok()
+        .then_some(value)
+}
+/// The interpreter and performance diagnostics charge work after no-op proofs.
+pub fn binary_work(op: &str, a: &Value, b: &Value) -> usize {
+    if !matches!((a, b), (Value::List(_), _) | (_, Value::List(_)))
+        || !matches!(op, "+" | "-" | "*" | "/" | "%" | "**")
+        || identity_list(op, a, b).is_some()
+    {
+        return 0;
+    }
+    match (a, b) {
+        (Value::List(a), Value::List(b))
+            if op == "*" && linear::matrix::shape(&Value::List(a.clone()).ty()).is_some() =>
+        {
+            let columns = a
+                .values
+                .front()
+                .and_then(|value| value.list().ok())
+                .map_or(0, |row| row.len());
+            let output_columns = b
+                .values
+                .front()
+                .and_then(|value| value.list().ok())
+                .map_or(1, |row| row.len());
+            a.len()
+                .saturating_mul(columns)
+                .saturating_mul(output_columns)
+                .saturating_mul(2)
+        }
+        (Value::List(a), Value::List(b)) => a.len().max(b.len()),
+        (Value::List(values), _) | (_, Value::List(values)) => values.len(),
+        _ => 0,
+    }
+}
+pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
+    if let (Some(x), Some(y)) = (a.as_number(), b.as_number()) {
+        if matches!(op, "+" | "-" | "*" | "/" | "%" | "**") {
+            let result = x.binary(op, y)?;
+            return Ok(
+                if result.unit == Unit::Number
+                    && (matches!(a, Value::Fraction(_)) || matches!(b, Value::Fraction(_)))
+                {
+                    Value::Fraction(result.value)
+                } else {
+                    Value::Number(result)
+                },
+            );
+        }
+        if x.unit.comparable(y.unit) && matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=") {
+            return Ok(compare(op, x.value.cmp(&y.value)));
+        }
+    }
+    if matches!(a, Value::Series(_)) || matches!(b, Value::Series(_)) {
+        return crate::dataframe::Series::binary(op, a, b)
+            .map(|series| Value::Series(std::sync::Arc::new(series)));
+    }
+    let ty = match binary_type(op, &a.ty(), &b.ty()) {
+        Ok(ty) => ty,
+        // The checker proves union comparability. Different concrete alternatives
+        // compare unequal rather than losing that proof during value evaluation.
+        Err(_) if matches!(op, "==" | "!=") => return Ok(Value::Bool(op == "!=")),
+        Err(message) => return Err(message),
+    };
+    if let Some(value) = identity_list(op, &a, &b) {
+        return Ok(value.clone());
+    }
+    if matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=") {
+        if matches!(op, "==" | "!=") {
+            return Ok(Value::Bool(if op == "==" { a == b } else { a != b }));
+        }
+        return Ok(compare(op, a.string()?.cmp(b.string()?)));
+    }
+    if matches!(op, "and" | "or") {
+        return Ok(b);
+    }
+    match (a, b) {
+        (Value::String(a), Value::String(b)) if op == "/" => std::path::Path::new(a.as_ref())
+            .join(b.as_ref())
+            .into_os_string()
+            .into_string()
+            .map(|path| Value::String(path.into()))
+            .map_err(|_| "joined path is not valid UTF-8".into()),
+        (Value::String(a), Value::String(b)) => Ok(Value::String(format!("{a}{b}").into())),
+        (Value::List(a), Value::List(b)) => {
+            if op == "*" && linear::matrix::shape(&Value::List(a.clone()).ty()).is_some() {
+                return linear::matrix::product(&a, &b);
+            }
+            if op == "concat" {
+                let Type::List(inner, _) = ty else {
+                    unreachable!("checked List concatenation")
+                };
+                let mut values = a.values;
+                values.append(b.values);
+                return Ok(Value::List(crate::List::from_values(inner.into(), values)));
+            }
+            if a.len() != b.len() {
+                return Err(format!(
+                    "pointwise List arithmetic requires matching lengths, found {} and {}",
+                    a.len(),
+                    b.len()
+                ));
+            }
+            let Type::List(element_type, _) = ty else {
+                unreachable!("checked List result")
+            };
+            map_list(a, element_type, |index, left| {
+                binary(op, left.clone(), b[index].clone())
+            })
+        }
+        (Value::List(list), scalar) => {
+            let Type::List(inner, _) = ty else {
+                unreachable!("checked List result")
+            };
+            map_list(list, inner, |_, value| {
+                binary(op, value.clone(), scalar.clone())
+            })
+        }
+        (scalar, Value::List(list)) => {
+            let Type::List(inner, _) = ty else {
+                unreachable!("checked List result")
+            };
+            map_list(list, inner, |_, value| {
+                binary(op, scalar.clone(), value.clone())
+            })
+        }
+        _ => Err("unsupported arithmetic operands".into()),
+    }
+}
+
+fn compare(op: &str, ordering: std::cmp::Ordering) -> Value {
+    Value::Bool(match op {
+        "==" => ordering.is_eq(),
+        "!=" => !ordering.is_eq(),
+        "<" => ordering.is_lt(),
+        ">" => ordering.is_gt(),
+        "<=" => ordering.is_le(),
+        ">=" => ordering.is_ge(),
+        _ => unreachable!("comparison operator"),
+    })
+}

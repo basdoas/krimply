@@ -20,7 +20,7 @@
       flake = false;
     };
     rust-overlay = {
-      url = "github:oxalica/rust-overlay/ca7f624be3935a5bc46d2c240515491ab8675503";
+      url = "github:oxalica/rust-overlay/8771c4aba509d6efb8bf376fd8cb657cce52b013";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -41,6 +41,7 @@
         if
           builtins.pathExists (self + "/external/ffmpeg/RELEASE")
           && builtins.pathExists (self + "/external/adwaita-icon-theme/index.theme")
+          && builtins.pathExists (self + "/external/icon-development-kit/icons")
         then
           self
         else if self.sourceInfo ? submodules || !(self ? rev) then
@@ -68,12 +69,12 @@
               source = builtins.path { path = src + "/external/ffmpeg"; name = "ffmpeg"; };
               codec = (prev.ffmpeg.override {
                 inherit source;
-                withUnfree = true;
-                withFdkAac = true;
+                withVpx = true;
                 version = final.lib.removeSuffix "\n" (builtins.readFile (source + "/RELEASE"));
               }).overrideAttrs (old: {
                 # The pinned nixpkgs recipe still configures the removed OpenGL output.
                 configureFlags = builtins.filter (flag: flag != "--disable-opengl") old.configureFlags;
+                patches = (old.patches or []) ++ [ ./packaging/ffmpeg-nvenc-alpha.patch ];
                 postPatch = (old.postPatch or "") + "\ncp RELEASE FF_VERSION\n";
               });
             in final.symlinkJoin {
@@ -97,6 +98,10 @@
         config.allowUnfree = true;
       };
       rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      devShell = pkgs.callPackage ./pkgs/dev-shell.nix {
+        rustToolchain = rustToolchain.override { targets = [ "wasm32-unknown-unknown" ]; };
+        ffmpeg = pkgs.shrimply-ffmpeg;
+      };
     in
     {
       overlays.default = overlay;
@@ -104,9 +109,9 @@
         shrimply = pkgs.shrimply;
         default = pkgs.shrimply;
       };
-      devShells.${system}.default = pkgs.callPackage ./pkgs/dev-shell.nix {
-        inherit rustToolchain;
-        ffmpeg = pkgs.shrimply-ffmpeg;
+      devShells.${system} = {
+        default = devShell;
+        gtk = devShell;
       };
     };
 }

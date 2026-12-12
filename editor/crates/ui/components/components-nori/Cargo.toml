@@ -1,0 +1,17 @@
+[package]
+name = "shrimply-components-nori"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ika = { workspace = true, features = ["draw", "scene", "icon-draw", "portable-text"] }
+nori = { workspace = true, features = ["surface"] }
+ika-fonts = { workspace = true, features = ["catalog"] }
+nori-ui.workspace = true
+nori-theme.workspace = true
+shrimply-cross-ui-theme = { workspace = true }
+hashbrown.workspace = true
+async-channel.workspace = true
+cached.workspace = true
+panko.workspace = true
+panko-geometry.workspace = true

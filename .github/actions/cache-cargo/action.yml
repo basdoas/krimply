@@ -1,0 +1,41 @@
+name: Cache Rust builds
+description: Reuse Cargo downloads and compiler outputs through the CI draft release.
+inputs:
+  scope:
+    description: Build environment that owns the cache.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@v0.0.11
+
+    - name: Configure Rust caches
+      shell: bash
+      run: |
+        {
+          echo "CARGO_INCREMENTAL=0"
+          echo "RUSTC_WRAPPER=sccache"
+          echo "SCCACHE_DIR=$GITHUB_WORKSPACE/.ci/sccache"
+          echo "SCCACHE_CACHE_SIZE=2G"
+        } >> "$GITHUB_ENV"
+
+    - name: Cache Cargo downloads
+      uses: ./.github/actions/release-cache
+      with:
+        scope: ${{ inputs.scope == 'zed-ext' && 'zed-ext-cargo' || format('cargo-{0}', inputs.scope) }}-${{ runner.os }}-${{ runner.arch }}
+        root: ${{ env.CARGO_HOME || '~/.cargo' }}
+        paths: |
+          registry/cache
+          registry/index
+          git/db
+        key: ${{ hashFiles('Cargo.lock', 'core/Cargo.lock', 'project-server/Cargo.lock', 'editor/crates/ebi/Cargo.lock', 'editor/crates/ebi/editors/zed/Cargo.lock') }}
+        restore-prefix: '*'
+
+    - name: Cache Rust compiler outputs
+      uses: ./.github/actions/release-cache
+      with:
+        scope: ${{ inputs.scope == 'zed-ext' && 'zed-ext-sccache' || format('sccache-{0}', inputs.scope) }}-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}
+        paths: .ci/sccache
+        key: ${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Makefile') }}-${{ github.sha }}
+        restore-prefix: ${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Makefile') }}-

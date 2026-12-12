@@ -1,0 +1,221 @@
+syntax = "proto3";
+package shrimply.project.v4;
+
+import "waveform.proto";
+
+service ProjectSignIn {
+  rpc SignIn(Empty) returns (Session);
+}
+
+service ProjectService {
+  rpc Catalog(Empty) returns (CatalogReply);
+  rpc StorageInfo(Empty) returns (StorageInfoReply);
+  rpc Create(CreateRequest) returns (Document);
+  rpc Get(ProjectId) returns (Document);
+  rpc Delete(ProjectId) returns (Empty);
+  rpc Publish(PublishRequest) returns (Revision);
+  rpc OperationReceipt(Operation) returns (Revision);
+  rpc ListRevisions(RevisionListRequest) returns (RevisionList);
+  rpc GetRevision(RevisionId) returns (Document);
+  rpc NameRevision(RevisionName) returns (RevisionInfo);
+  rpc RestoreRevision(RevisionRestore) returns (Revision);
+  rpc Sync(ProjectValue) returns (Value);
+  rpc RegisterNode(ProjectValue) returns (Empty);
+  rpc UnregisterNode(Node) returns (Empty);
+  rpc AnnounceLive(LiveAnnouncement) returns (Control);
+  rpc CloseLive(LiveId) returns (Empty);
+  rpc WatchLiveControl(LiveId) returns (stream Control);
+  rpc PickScreen(LiveId) returns (Empty);
+  rpc StartClipRecording(ProjectValue) returns (Value);
+  rpc StartManualClipRecording(ProjectValue) returns (Value);
+  rpc StopClipRecording(RecordingId) returns (Empty);
+  rpc PublishLive(stream LiveUpload) returns (Empty);
+  rpc SubscribeLive(LiveId) returns (stream LiveFrame);
+  rpc StatBlob(BlobId) returns (Blob);
+  rpc BlobMetadata(BlobId) returns (Value);
+  rpc UploadProgress(BlobId) returns (UploadReceipt);
+  rpc UploadBlob(stream BlobUpload) returns (UploadReceipt);
+  rpc ReadBlob(BlobRange) returns (stream Chunk);
+  rpc ResolveHttpAsset(HttpAssetRequest) returns (HttpAsset);
+  rpc FinishHttpAsset(HttpAssetCapture) returns (HttpAsset);
+  rpc ListHttpAssets(ProjectId) returns (HttpAssets);
+  rpc GetWaveform(WaveformKey) returns (shrimply.waveform.Peaks);
+  rpc PutWaveform(WaveformUpload) returns (Empty);
+}
+
+message StorageInfoReply {
+  uint64 database_bytes = 1;
+  uint64 blob_bytes = 2;
+  uint64 disk_available_bytes = 3;
+  uint64 disk_total_bytes = 4;
+}
+
+message WaveformKey {
+  string project = 1;
+  string key = 2;
+}
+message WaveformUpload {
+  WaveformKey key = 1;
+  bytes bins = 2;
+}
+message Empty {}
+message Session { string token = 1; }
+message ProjectId { string project = 1; }
+message ProjectValue {
+  string project = 1;
+  bytes msgpack = 2;
+}
+message Value { bytes msgpack = 1; }
+message CatalogReply {
+  repeated ProjectSummary projects = 1;
+  optional string server_name = 2;
+}
+message ProjectSummary {
+  string project = 1;
+  string name = 2;
+  optional int64 opened_at = 3;
+}
+message CreateRequest {
+  string project = 1;
+  bytes document = 2;
+}
+message Document {
+  uint64 revision = 1;
+  bytes document = 2;
+}
+message PublishRequest {
+  string project = 1;
+  string operation = 2;
+  string operation_digest = 3;
+  uint64 base_revision = 4;
+  bytes document = 5;
+  repeated string media = 6;
+  string label = 7;
+  uint32 protocol = 8;
+}
+message RevisionId {
+  string project = 1;
+  uint64 revision = 2;
+}
+message RevisionListRequest {
+  string project = 1;
+  optional uint64 before = 2;
+  uint32 limit = 3;
+}
+message RevisionInfo {
+  uint64 revision = 1;
+  optional int64 created_at = 2;
+  string label = 3;
+  optional string name = 4;
+}
+message RevisionList {
+  repeated RevisionInfo revisions = 1;
+  optional uint64 next_before = 2;
+}
+message RevisionName {
+  RevisionId version = 1;
+  string name = 2;
+}
+message RevisionRestore {
+  RevisionId version = 1;
+  uint64 expected_head = 2;
+  string operation = 3;
+}
+message Operation {
+  string project = 1;
+  string operation = 2;
+}
+message Revision { uint64 revision = 1; }
+message Node {
+  string project = 1;
+  string host = 2;
+}
+message RecordingId {
+  string project = 1;
+  string recording_id = 2;
+  bool finalized = 3;
+}
+message LiveId {
+  string project = 1;
+  string item = 2;
+  string publisher = 3;
+}
+message LiveAnnouncement {
+  LiveId live = 1;
+  bytes msgpack = 2;
+}
+message Control {
+  bool streaming_needed = 1;
+  uint64 keyframe_epoch = 2;
+  uint64 pick_screen_epoch = 3;
+  uint64 session = 4;
+}
+message LiveFrame {
+  uint32 codec = 1;
+  bool keyframe = 2;
+  bool audio = 3;
+  uint64 sequence = 4;
+  uint64 pts_us = 5;
+  uint32 width = 6;
+  uint32 height = 7;
+  float peak_db = 8;
+  bytes data = 9;
+  uint32 capture_width = 10;
+  uint32 capture_height = 11;
+  // Zlib-compressed row-major 8-bit alpha at the encoded video dimensions.
+  // An empty mask leaves the decoded video pixels unchanged.
+  bytes alpha_zlib = 12;
+}
+message LiveUpload {
+  oneof packet {
+    LiveId start = 1;
+    LiveFrame frame = 2;
+  }
+}
+message BlobId {
+  string project = 1;
+  string digest = 2;
+}
+message Blob {
+  string digest = 1;
+  uint64 length = 2;
+  optional string original_filename = 3;
+  string display_name = 4;
+}
+message HttpAssetRequest {
+  string project = 1;
+  string url = 2;
+  string lease = 3;
+}
+message HttpAsset {
+  string url = 1;
+  Blob blob = 2;
+  optional string lease = 3;
+}
+message HttpAssetCapture {
+  string project = 1;
+  string url = 2;
+  string lease = 3;
+  optional string digest = 4;
+}
+message HttpAssets {
+  repeated HttpAsset assets = 1;
+}
+message BlobRange {
+  BlobId blob = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+  uint64 total = 4;
+  optional string original_filename = 5;
+}
+message Chunk { bytes data = 1; }
+message BlobUpload {
+  oneof packet {
+    BlobRange start = 1;
+    Chunk chunk = 2;
+  }
+}
+message UploadReceipt {
+  uint64 offset = 1;
+  bool complete = 2;
+}

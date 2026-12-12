@@ -1,0 +1,11 @@
+[package]
+name = "shrimply-project-types"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+panko.workspace = true
+schemars.workspace = true
+serde = { workspace = true, features = ["derive"] }
+panko-core = { workspace = true }
+panko-geometry = { workspace = true }

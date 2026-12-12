@@ -1,0 +1,63 @@
+[package]
+name = "ebi-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["native-text", "media"]
+native-text = ["dep:parley", "ika-fonts/portable"]
+media = ["dep:usvg", "ika/svg"]
+
+[dependencies]
+usvg = { workspace = true, optional = true }
+ika-fonts.workspace = true
+ika = { workspace = true, features = ["image-codecs"] }
+ebi-core.workspace = true
+imbl.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+zip.workspace = true
+serde_yaml_ng.workspace = true
+num-traits.workspace = true
+turso_core.workspace = true
+turso_parser.workspace = true
+# Turso’s branch hints need the standard-library abort implementation on nightly.
+branches = { version = "0.4.6", features = ["std"], default-features = false }
+unicode-segmentation = "1"
+
+tree-sitter = "0.27.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-json = "0.24.8"
+tree-sitter-bash = "0.25.1"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-toml-ng = "0.7.0"
+tree-sitter-yaml = "0.7.2"
+tree-sitter-sequel = "0.3.13"
+
+[dev-dependencies]
+image.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+parley = { workspace = true, optional = true, features = ["system"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+parley.workspace = true
+ika-fonts = { workspace = true, features = ["portable"] }
+
+[[test]]
+name = "fonts"
+required-features = ["native-text"]
+
+[[test]]
+name = "code_transitions"
+required-features = ["native-text"]
+
+[[test]]
+name = "media"
+required-features = ["media"]

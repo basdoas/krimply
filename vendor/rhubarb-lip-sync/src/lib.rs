@@ -15,7 +15,7 @@ use timeline::{Span, join};
 
 pub const SAMPLE_RATE_HZ: u32 = SAMPLE_RATE;
 pub const CENTISECONDS_PER_SECOND: i64 = 100;
-pub const VAD_FRAME_SAMPLES: usize = 256;
+pub const VAD_FRAME_SAMPLES: usize = earshot::FRAME_SIZE;
 pub const VAD_THRESHOLD: f32 = 0.5;
 pub const MAX_VOICE_GAP_CENTISECONDS: i64 = 10;
 pub const MIN_VOICE_SEGMENT_CENTISECONDS: i64 = 5;
@@ -66,7 +66,9 @@ pub struct Analyzer {
 
 impl Analyzer {
     pub fn new() -> Result<Self, String> {
-        Self::load(&shrimply_pocketsphinx::model_path()?)
+        Ok(Self {
+            model: Model::load_default()?,
+        })
     }
 
     pub fn load(model_path: &Path) -> Result<Self, String> {
@@ -132,10 +134,12 @@ fn detect_voice_activity(samples: &[i16], duration: i64) -> Vec<Span<()>> {
     let samples = remove_dc_offset(samples);
     let mut detector = Detector::default();
     let active = samples
-        .chunks_exact(VAD_FRAME_SAMPLES)
+        .as_chunks::<VAD_FRAME_SAMPLES>()
+        .0
+        .iter()
         .enumerate()
         .filter_map(|(index, frame)| {
-            if detector.predict_i16(frame) < VAD_THRESHOLD {
+            if detector.predict(frame.as_slice()).as_f32() < VAD_THRESHOLD {
                 return None;
             }
             let sample_start = index * VAD_FRAME_SAMPLES;
