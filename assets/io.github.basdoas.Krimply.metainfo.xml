@@ -7,8 +7,8 @@
   <project_license>GPL-3.0-or-later</project_license>
   <description>
     <p>
-      Krimply is a fork of Shrimply with a native KDE Plasma look and feel,
-      built on Qt Quick and hardware-accelerated video rendering.
+      Krimply is a fork of Shrimply with KDE Breeze styling and full Linux
+      editing features, built on GTK4/libadwaita and hardware-accelerated video rendering.
     </p>
   </description>
   <launchable type="desktop-id">io.github.basdoas.Krimply.desktop</launchable>

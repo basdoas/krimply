@@ -54,7 +54,7 @@ fn main() -> glib::ExitCode {
     #[cfg(target_os = "linux")]
     shrimply_preferences_gtk::warm_up_adapters();
     let app = adw::Application::new(
-        Some("dev.shrimply.Shrimply"),
+        Some("io.github.basdoas.Krimply"),
         gio::ApplicationFlags::NON_UNIQUE,
     );
     app.connect_activate(build_ui);
@@ -63,6 +63,7 @@ fn main() -> glib::ExitCode {
 
 fn build_ui(app: &adw::Application) {
     shrimply_components_gtk::icons::register_bundled();
+    shrimply_components_gtk::breeze::install();
 
     let search = gtk::SearchEntry::builder()
         .hexpand(true)
@@ -143,7 +144,7 @@ fn build_ui(app: &adw::Application) {
         .pixel_size(56)
         .build();
     let heading = gtk::Label::builder()
-        .label(tr!("Shrimply").as_ref())
+        .label("Krimply")
         .xalign(0.0)
         .css_classes(["title-4"])
         .build();
@@ -178,7 +179,7 @@ fn build_ui(app: &adw::Application) {
     );
     actions.append(&settings);
     let actions = adw::NavigationPage::builder()
-        .title(tr!("Shrimply").as_ref())
+        .title("Krimply")
         .child(&actions)
         .build();
     let split = adw::NavigationSplitView::builder()
@@ -190,7 +191,7 @@ fn build_ui(app: &adw::Application) {
         .build();
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title(tr!("Shrimply").as_ref())
+        .title("Krimply")
         .default_width(DEFAULT_WIDTH)
         .default_height(DEFAULT_HEIGHT)
         .content(&split)

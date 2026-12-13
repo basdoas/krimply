@@ -115,26 +115,12 @@ pub fn run(project_path: PathBuf) -> glib::ExitCode {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Shrimply started");
 
     let app = adw::Application::new(
-        Some("dev.shrimply.Shrimply"),
+        Some("io.github.basdoas.Krimply"),
         gio::ApplicationFlags::NON_UNIQUE,
     );
 
     app.connect_activate(move |app| {
-        let style = adw::StyleManager::default();
-        shrimply_cross_ui_theme::set_dark(style.is_dark());
-        shrimply_cross_ui_theme::set_accent(Some((
-            style.accent_color_rgba().into(),
-            shrimply_preview_gtk::Color::ACCENT_FG,
-        )));
-        style.connect_dark_notify(|style| {
-            shrimply_cross_ui_theme::set_dark(style.is_dark());
-        });
-        style.connect_accent_color_notify(|style| {
-            shrimply_cross_ui_theme::set_accent(Some((
-                style.accent_color_rgba().into(),
-                shrimply_preview_gtk::Color::ACCENT_FG,
-            )));
-        });
+        shrimply_components_gtk::breeze::install();
         begin_project_load(app, project_path.clone());
     });
     let status = app.run_with_args(&["shrimply"]);
@@ -643,7 +629,7 @@ fn begin_project_load(app: &adw::Application, path: PathBuf) {
     let flatpak = std::env::var_os("FLATPAK_ID").is_some();
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title(tr!("Shrimply").as_ref())
+        .title("Krimply")
         .default_width(LOADING_WINDOW_WIDTH)
         .default_height(LOADING_WINDOW_HEIGHT)
         .build();

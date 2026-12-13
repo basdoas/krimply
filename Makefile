@@ -413,6 +413,36 @@ endif
 	fi
 	@echo "Installed $(APP_NAME) under $(DESTDIR)$(PREFIX)"
 
+install-krimply: release
+	sh packaging/linux/install-manim-worker.sh "$(DESTDIR)$(PREFIX)"
+	$(INSTALL) -Dm644 $(APP_ICON) "$(DESTDIR)$(ICONDIR)/io.github.basdoas.Krimply.svg"
+	$(INSTALL) -Dm644 $(PROJECT_ICON) "$(DESTDIR)$(MIME_ICONDIR)/dev.shrimply.Shrimply-project.svg"
+	$(INSTALL) -Dm644 $(PROJECT_MIME) "$(DESTDIR)$(MIMEDIR)/packages/io.github.basdoas.Krimply.xml"
+	$(INSTALL) -Dm644 $(NORI_METAINFO_FILE) "$(DESTDIR)$(DATADIR)/metainfo/io.github.basdoas.Krimply.metainfo.xml"
+	$(INSTALL) -Dm755 $(CARGO_TARGET_DIR)/release/$(BIN_NAME) "$(DESTDIR)$(BINDIR)/$(BIN_NAME)"
+	@test "$$(readlink "$(DESTDIR)$(BINDIR)/krimply" 2>/dev/null)" = "$(BIN_NAME)" || ln -sT "$(BIN_NAME)" "$(DESTDIR)$(BINDIR)/krimply"
+	@test "$$(readlink "$(DESTDIR)$(BINDIR)/ebi" 2>/dev/null)" = "$(BIN_NAME)" || ln -sT "$(BIN_NAME)" "$(DESTDIR)$(BINDIR)/ebi"
+ifneq ($(FFMPEG_PREFIX),$(abspath $(DESTDIR)$(PREFIX)))
+	sh packaging/linux/install-ffmpeg.sh "$(FFMPEG_PREFIX)" "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(PREFIX)/lib/shrimply/ffmpeg" "$(BIN_NAME)"
+endif
+	$(INSTALL) -Dm644 vendor/pocketsphinx/LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/PocketSphinx-code.txt"
+	$(INSTALL) -Dm644 vendor/pocketsphinx/MODEL-LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/PocketSphinx-model.txt"
+	$(INSTALL) -Dm644 vendor/rhubarb-lip-sync/LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/Rhubarb-Lip-Sync.txt"
+	$(INSTALL) -Dm644 vendor/vision/LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/OpenCV-Vision.txt"
+	$(INSTALL) -Dm644 vendor/rubberband/COPYING "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/Rubber-Band.txt"
+	$(INSTALL) -Dm644 core/crates/panko/src/css/LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/GTK-Pango-Color.txt"
+	$(INSTALL) -Dm644 core/crates/panko/src/css/NOTICE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/GTK-Pango-Color-NOTICE.txt"
+	$(INSTALL) -Dm644 core/crates/panko/src/perceptual/material-LICENSE "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/Material-Color-Utilities.txt"
+	$(INSTALL) -Dm644 core/crates/panko/crates/panko-media/LICENSE-FunDSP "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/FunDSP.txt"
+	$(INSTALL) -m644 $(ICON_LICENSES) "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/"
+	sed -e 's|^Exec=.*|Exec="$(BINDIR)/krimply" %f|' -e 's|^TryExec=.*|TryExec=$(BINDIR)/krimply|' $(NORI_DESKTOP_FILE) | $(INSTALL) -Dm644 /dev/stdin "$(DESTDIR)$(APPLICATIONSDIR)/io.github.basdoas.Krimply.desktop"
+	@if test -z "$(DESTDIR)"; then \
+		update-mime-database "$(MIMEDIR)"; \
+		command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$(DATADIR)/icons/hicolor" >/dev/null || true; \
+		command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(APPLICATIONSDIR)" >/dev/null || true; \
+	fi
+	@echo "Installed Krimply under $(DESTDIR)$(PREFIX)"
+
 install-nori: nori-release
 	sh packaging/linux/install-manim-worker.sh "$(DESTDIR)$(PREFIX)"
 	$(INSTALL) -Dm644 $(APP_ICON) "$(DESTDIR)$(ICONDIR)/io.github.basdoas.Krimply.svg"

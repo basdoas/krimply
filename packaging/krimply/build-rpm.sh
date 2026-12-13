@@ -34,12 +34,12 @@ STAGE="/tmp/krimply-stage"
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}"
 
-make nori-release
-make install-nori DESTDIR="${STAGE}" PREFIX=/usr
+make release
+make install-krimply DESTDIR="${STAGE}" PREFIX=/usr
 
 # Bundle runtime libraries as in Dockerfile
 mkdir -p "${STAGE}/usr/lib/shrimply"
-ldd "${STAGE}/usr/bin/shrimply-nori" | awk '{print $3}' | grep '^/' | sort -u \
+ldd "${STAGE}/usr/bin/shrimply" | awk '{print $3}' | grep '^/' | sort -u \
   | grep -Ev '/(ld-linux[^/]*|libc|libm|libdl|libpthread|librt|libresolv)\.so' \
   | grep -Ev '/lib(GL|EGL|GLX|GLdispatch|drm|gbm|vulkan)\.so' \
   | grep -Ev '/libcuda\.so|/libnvidia-' \
@@ -66,18 +66,18 @@ if [[ -d /usr/lib64/flexiblas ]]; then
   done
 fi
 
-patchelf --set-rpath '$ORIGIN/../lib/shrimply' "${STAGE}/usr/bin/shrimply-nori"
-mv "${STAGE}/usr/bin/shrimply-nori" "${STAGE}/usr/bin/shrimply-nori.bin"
-cat > "${STAGE}/usr/bin/shrimply-nori" <<'EOF'
+patchelf --set-rpath '$ORIGIN/../lib/shrimply' "${STAGE}/usr/bin/shrimply"
+mv "${STAGE}/usr/bin/shrimply" "${STAGE}/usr/bin/shrimply.bin"
+cat > "${STAGE}/usr/bin/shrimply" <<'EOF'
 #!/bin/sh
 here="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 prefix="$(CDPATH= cd -- "$here/.." && pwd)"
 export XDG_DATA_DIRS="$prefix/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export FLEXIBLASRC="$prefix/lib/shrimply/flexiblasrc"
 export FLEXIBLAS_LIBRARY_PATH="$prefix/lib/shrimply/flexiblas"
-exec "$here/shrimply-nori.bin" "$@"
+exec "$here/shrimply.bin" "$@"
 EOF
-chmod 0755 "${STAGE}/usr/bin/shrimply-nori"
+chmod 0755 "${STAGE}/usr/bin/shrimply"
 
 version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
 commit_ts="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD)"

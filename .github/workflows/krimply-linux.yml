@@ -169,7 +169,7 @@ jobs:
         id: dependency-cache-key
         run: |
           {
-            sed '/^  - name: krimply-nori$/,$d' io.github.basdoas.Krimply.yml
+            sed '/^  - name: krimply$/,$d' io.github.basdoas.Krimply.yml
             git rev-parse :external/ffmpeg
             printf '%s\n' "${{ hashFiles('packaging/flatpak/*.patch') }}"
           } \
@@ -197,7 +197,7 @@ jobs:
             --force-clean \
             --state-dir="${FLATPAK_STATE_DIR}" \
             --install-deps-from=flathub \
-            --stop-at=krimply-nori \
+            --stop-at=krimply \
             "${FLATPAK_BUILD_DIR}" \
             "${{ steps.source.outputs.manifest }}"
 

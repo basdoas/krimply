@@ -16,8 +16,8 @@ ExclusiveArch:  x86_64
 Recommends:     breeze-icon-theme
 
 %description
-Krimply is a fork of Shrimply with a native KDE Breeze look and feel,
-built on Nori and hardware-accelerated Vulkan video rendering.
+Krimply is a fork of Shrimply with KDE Breeze styling and full Linux
+editing features, built on GTK4/libadwaita and hardware-accelerated video rendering.
 
 %install
 rm -rf %{buildroot}

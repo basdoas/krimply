@@ -10,7 +10,7 @@ pub fn show(window: &impl IsA<gtk::Widget>, version: &str) {
         .comments(about::DESCRIPTION)
         .developer_name(about::DEVELOPER)
         .license_type(gtk::License::Gpl30)
-        .title(tr!("About Shrimply").as_ref())
+        .title("About Krimply")
         .build();
     for &(heading, entries) in about::CREDIT_SECTIONS {
         dialog.add_credit_section(Some(tr!(heading).as_ref()), entries);

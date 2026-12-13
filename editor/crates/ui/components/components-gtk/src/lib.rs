@@ -5,6 +5,7 @@ pub mod canvas {
     pub use shrimply_surface_gl::TimelineRenderer;
 }
 pub mod about;
+pub mod breeze;
 pub mod cursor;
 pub mod desktop_open;
 pub mod drag_drop;

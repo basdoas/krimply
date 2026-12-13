@@ -159,7 +159,7 @@ modules:
         url: https://poppler.freedesktop.org/poppler-26.08.0.tar.xz
         sha256: dc906e68cea698109706ac6aa3d2c9d4512fcfcac42d90b8afcda486d1b9abd0
 
-  - name: krimply-nori
+  - name: krimply
     buildsystem: simple
     build-options:
       build-args:
@@ -190,7 +190,7 @@ modules:
         # Exact snapshots use the revision mtime. Other builds refresh Cargo's path watches.
         find . -exec touch -h -d "@$SHRIMPLY_SOURCE_MTIME" {} +
         # Keep dependency builds on a fixed, ZIP-compatible epoch (1980-01-01 UTC).
-        SOURCE_DATE_EPOCH=315532800 make install-nori PREFIX=/app
+        SOURCE_DATE_EPOCH=315532800 make install-krimply PREFIX=/app
         SOURCE_DATE_EPOCH=315532800 make -C vendor/nonfree-codec worker WORKER_TARGET_DIR="$CARGO_TARGET_DIR"
         install -Dm755 -t /app/libexec/shrimply/codecs \
           target/nonfree-codec/shrimply-red-worker target/nonfree-codec/shrimply-braw-worker
