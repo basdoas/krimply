@@ -1,4 +1,3 @@
-use adw::prelude::*;
 use panko::Color;
 use shrimply_cross_ui_theme::PlatformPalette;
 use std::cell::RefCell;
@@ -142,7 +141,7 @@ fn resolve_accent(style: &adw::StyleManager) -> Color {
     if let Some(kde_accent) = read_kde_accent() {
         return kde_accent;
     }
-    if style.system_supports_accent_color() {
+    if style.is_system_supports_accent_colors() {
         return style.accent_color_rgba().into();
     }
     Color::from(Color::from_rgb_u32(0x3daee9))
@@ -444,5 +443,5 @@ paned > separator {{
         accent_hex = accent_hex,
         accent_fg_hex = accent_fg_hex,
     );
-    provider.load_from_data(&css);
+    provider.load_from_string(&css);
 }
