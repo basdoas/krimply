@@ -32,7 +32,7 @@ permissions:
 
 concurrency:
   group: krimply-linux-${{ github.ref }}
-  cancel-in-progress: true
+  queue: max
 
 defaults:
   run:
@@ -375,6 +375,7 @@ jobs:
       contents: write
       pages: write
       id-token: write
+      pull-requests: read
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -412,7 +413,9 @@ jobs:
             exit 0
           fi
 
-          SHRIMPLY_RELEASE_CHANNEL=tumbleweed bash .github/scripts/publish-release.sh dist/*
+          SHRIMPLY_RELEASE_CHANNEL=tumbleweed \
+            SHRIMPLY_RELEASE_ALLOW_ASSET_REPLACEMENT=true \
+            bash .github/scripts/publish-release.sh dist/*
           latest="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
           if [[ "${GITHUB_SHA}" != "${latest}" ]]; then
             echo "::notice::Skipping superseded Krimply Pages deployment for ${GITHUB_SHA}"

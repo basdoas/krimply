@@ -89,7 +89,13 @@ for asset in "$@"; do
   name="$(basename "${asset}")"
   if grep -Fxq -- "${name}" <<< "${assets}"; then
     gh release download "${tag}" --dir "${existing_assets}" --pattern "${name}"
-    cmp "${asset}" "${existing_assets}/${name}"
+    if ! cmp -s "${asset}" "${existing_assets}/${name}"; then
+      if [[ "${SHRIMPLY_RELEASE_ALLOW_ASSET_REPLACEMENT:-}" != true ]]; then
+        echo "Release asset already exists with different contents: ${name}" >&2
+        exit 1
+      fi
+      gh release upload "${tag}" "${asset}" --clobber
+    fi
   else
     gh release upload "${tag}" "${asset}"
   fi
