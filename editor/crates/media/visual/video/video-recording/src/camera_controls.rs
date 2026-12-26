@@ -1,18 +1,19 @@
 //! Device-declared video input schemas, hardware control application, and live telemetry readback.
-use shrimply_project_types::{DeviceFeatureValue, LiveDeviceDescriptor, LiveTelemetryMap};
-
-use crate::devices::screen_device_descriptor;
+use crate::devices::{camera_device_descriptor, feature, screen_device_descriptor};
 #[cfg(target_os = "linux")]
 use crate::devices::{fps_choice_descriptor, resolution_choice_descriptor};
 #[cfg(target_os = "linux")]
 use shrimply_project_types::DeviceFeatureOption;
-use shrimply_project_types::{DeviceFeatureDescriptor, DeviceFeatureKind, LiveMediaKind};
+use shrimply_project_types::{
+    DeviceFeatureDescriptor, DeviceFeatureKind, DeviceFeatureValue, LiveDeviceDescriptor,
+    LiveMediaKind, LiveTelemetryMap,
+};
+use std::collections::BTreeSet;
 
-#[cfg(all(feature = "capture", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 mod v4l2 {
     use super::*;
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::ffi::{CStr, CString};
+    use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     const V4L2_CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
@@ -29,40 +30,51 @@ mod v4l2 {
     const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
     const V4L2_FRMIVAL_TYPE_DISCRETE: u32 = 1;
 
-    // Standard V4L2 control IDs (linux/v4l2-controls.h)
-    const V4L2_CID_BRIGHTNESS: u32 = 0x0098_0900;
-    const V4L2_CID_CONTRAST: u32 = 0x0098_0901;
-    const V4L2_CID_SATURATION: u32 = 0x0098_0902;
-    const V4L2_CID_HUE: u32 = 0x0098_0903;
-    const V4L2_CID_AUTO_WHITE_BALANCE: u32 = 0x0098_090c;
-    const V4L2_CID_GAMMA: u32 = 0x0098_0910;
-    const V4L2_CID_AUTOGAIN: u32 = 0x0098_0912;
-    const V4L2_CID_GAIN: u32 = 0x0098_0913;
-    const V4L2_CID_POWER_LINE_FREQUENCY: u32 = 0x0098_0918;
-    const V4L2_CID_WHITE_BALANCE_TEMPERATURE: u32 = 0x0098_091a;
-    const V4L2_CID_SHARPNESS: u32 = 0x0098_091b;
-    const V4L2_CID_BACKLIGHT_COMPENSATION: u32 = 0x0098_091c;
-
     const V4L2_CID_EXPOSURE_AUTO: u32 = 0x009a_0901;
-    const V4L2_CID_EXPOSURE_ABSOLUTE: u32 = 0x009a_0902;
-    const V4L2_CID_PAN_ABSOLUTE: u32 = 0x009a_0908;
-    const V4L2_CID_TILT_ABSOLUTE: u32 = 0x009a_0909;
-    const V4L2_CID_FOCUS_ABSOLUTE: u32 = 0x009a_090a;
-    const V4L2_CID_FOCUS_AUTO: u32 = 0x009a_090c;
-    const V4L2_CID_ZOOM_ABSOLUTE: u32 = 0x009a_090d;
     const V4L2_CID_PRIVACY: u32 = 0x009a_0910;
-    const V4L2_CID_IRIS_ABSOLUTE: u32 = 0x009a_0911;
-    const V4L2_CID_ISO_SENSITIVITY: u32 = 0x009a_0917;
-    const V4L2_CID_ISO_SENSITIVITY_AUTO: u32 = 0x009a_0918;
-
     const V4L2_EXPOSURE_MANUAL: i32 = 1;
+
+    const KNOWN_CIDS: &[(u32, &str, Option<&str>, Option<&str>)] = &[
+        (0x009a_0901, "exposure_mode", None, None),
+        (
+            0x009a_0902,
+            "exposure",
+            Some("exposure_mode"),
+            Some("100µs"),
+        ),
+        (0x009a_0918, "iso_mode", None, None),
+        (0x009a_0917, "iso", Some("iso_mode"), Some("ISO")),
+        (0x0098_0912, "auto_gain", None, None),
+        (0x0098_0913, "gain", Some("auto_gain"), None),
+        (0x009a_090c, "auto_focus", None, None),
+        (0x009a_090a, "focus", Some("auto_focus"), None),
+        (0x0098_090c, "auto_white_balance", None, None),
+        (
+            0x0098_091a,
+            "white_balance_temperature",
+            Some("auto_white_balance"),
+            Some("K"),
+        ),
+        (0x0098_0900, "brightness", None, None),
+        (0x0098_0901, "contrast", None, None),
+        (0x0098_0902, "saturation", None, None),
+        (0x0098_091b, "sharpness", None, None),
+        (0x0098_0903, "hue", None, None),
+        (0x0098_0910, "gamma", None, None),
+        (0x0098_091c, "backlight_compensation", None, None),
+        (0x0098_0918, "power_line_frequency", None, None),
+        (0x009a_090d, "zoom", None, None),
+        (0x009a_0908, "pan", None, None),
+        (0x009a_0909, "tilt", None, None),
+        (0x009a_0911, "iris", None, None),
+    ];
 
     const fn iowr(ty: u8, nr: u8, size: usize) -> libc::c_ulong {
         ((3_u32 << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | (nr as u32)) as libc::c_ulong
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct V4l2QueryCtrl {
         id: u32,
         ctrl_type: u32,
@@ -76,7 +88,7 @@ mod v4l2 {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct V4l2QueryMenu {
         id: u32,
         index: u32,
@@ -85,14 +97,14 @@ mod v4l2 {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct V4l2Control {
         id: u32,
         value: i32,
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct V4l2FmtDesc {
         index: u32,
         buf_type: u32,
@@ -104,7 +116,7 @@ mod v4l2 {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct V4l2FrmSizeEnum {
         index: u32,
         pixel_format: u32,
@@ -114,7 +126,7 @@ mod v4l2 {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct V4l2FrmIvalEnum {
         index: u32,
         pixel_format: u32,
@@ -125,15 +137,32 @@ mod v4l2 {
         reserved: [u32; 2],
     }
 
-    const VIDIOC_ENUM_FMT: libc::c_ulong = iowr(b'V', 2, std::mem::size_of::<V4l2FmtDesc>());
-    const VIDIOC_G_CTRL: libc::c_ulong = iowr(b'V', 27, std::mem::size_of::<V4l2Control>());
-    const VIDIOC_S_CTRL: libc::c_ulong = iowr(b'V', 28, std::mem::size_of::<V4l2Control>());
-    const VIDIOC_QUERYCTRL: libc::c_ulong = iowr(b'V', 36, std::mem::size_of::<V4l2QueryCtrl>());
-    const VIDIOC_QUERYMENU: libc::c_ulong = iowr(b'V', 37, std::mem::size_of::<V4l2QueryMenu>());
-    const VIDIOC_ENUM_FRAMESIZES: libc::c_ulong =
-        iowr(b'V', 74, std::mem::size_of::<V4l2FrmSizeEnum>());
-    const VIDIOC_ENUM_FRAMEINTERVALS: libc::c_ulong =
-        iowr(b'V', 75, std::mem::size_of::<V4l2FrmIvalEnum>());
+    const VIDIOC_ENUM_FMT: libc::c_ulong = iowr(b'V', 2, size_of::<V4l2FmtDesc>());
+    const VIDIOC_G_CTRL: libc::c_ulong = iowr(b'V', 27, size_of::<V4l2Control>());
+    const VIDIOC_S_CTRL: libc::c_ulong = iowr(b'V', 28, size_of::<V4l2Control>());
+    const VIDIOC_QUERYCTRL: libc::c_ulong = iowr(b'V', 36, size_of::<V4l2QueryCtrl>());
+    const VIDIOC_QUERYMENU: libc::c_ulong = iowr(b'V', 37, size_of::<V4l2QueryMenu>());
+    const VIDIOC_ENUM_FRAMESIZES: libc::c_ulong = iowr(b'V', 74, size_of::<V4l2FrmSizeEnum>());
+    const VIDIOC_ENUM_FRAMEINTERVALS: libc::c_ulong = iowr(b'V', 75, size_of::<V4l2FrmIvalEnum>());
+
+    fn ioctl<T>(fd: libc::c_int, req: libc::c_ulong, data: &mut T) -> bool {
+        unsafe { libc::ioctl(fd, req as _, data) == 0 }
+    }
+
+    fn enum_ioctl<T>(
+        fd: libc::c_int,
+        req: libc::c_ulong,
+        mut init: impl FnMut(u32) -> T,
+        mut visit: impl FnMut(&T),
+    ) {
+        for index in 0.. {
+            let mut item = init(index);
+            if !ioctl(fd, req, &mut item) {
+                break;
+            }
+            visit(&item);
+        }
+    }
 
     struct QueriedControl {
         query: V4l2QueryCtrl,
@@ -143,64 +172,108 @@ mod v4l2 {
         read_only: bool,
     }
 
-    fn open_device(path: &str) -> Result<OwnedFd, String> {
-        let cpath = CString::new(path).map_err(|error| error.to_string())?;
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
-        if fd < 0 {
-            return Err(format!(
-                "Could not open camera {path}: {}",
-                std::io::Error::last_os_error()
-            ));
+    pub(super) struct Handle {
+        fd: OwnedFd,
+        controls: Vec<QueriedControl>,
+    }
+
+    impl Handle {
+        pub(super) fn open(path: &str) -> Result<Self, String> {
+            let cpath = CString::new(path).map_err(|error| error.to_string())?;
+            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+            if fd < 0 {
+                return Err(format!(
+                    "Could not open camera {path}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            let controls = query_all_controls(fd.as_raw_fd());
+            Ok(Self { fd, controls })
         }
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+
+        pub(super) fn control_links(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+            self.controls
+                .iter()
+                .map(|ctrl| (ctrl.id.as_str(), ctrl.auto_feature))
+        }
+
+        pub(super) fn read_features(&self) -> LiveTelemetryMap {
+            let raw = self.fd.as_raw_fd();
+            self.controls
+                .iter()
+                .filter_map(|ctrl| Some((ctrl.id.clone(), read_control_value(raw, ctrl)?)))
+                .collect()
+        }
+
+        pub(super) fn apply(&self, updates: &LiveTelemetryMap) -> Result<(), String> {
+            if updates.is_empty() {
+                return Ok(());
+            }
+            let raw = self.fd.as_raw_fd();
+            for id in updates.keys() {
+                if let Some(auto_id) = self
+                    .controls
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .and_then(|c| c.auto_feature)
+                    && !updates.contains_key(auto_id)
+                    && let Some(auto_ctrl) = self.controls.iter().find(|c| c.id == auto_id)
+                {
+                    let manual = if auto_ctrl.query.id == V4L2_CID_EXPOSURE_AUTO {
+                        V4L2_EXPOSURE_MANUAL
+                    } else {
+                        0
+                    };
+                    set_raw(raw, &auto_ctrl.query, manual)?;
+                }
+            }
+            let mut ordered: Vec<_> = updates.iter().collect();
+            ordered.sort_by_key(|(id, _)| {
+                usize::from(
+                    !self
+                        .controls
+                        .iter()
+                        .any(|c| c.auto_feature == Some(id.as_str())),
+                )
+            });
+            for (id, value) in ordered {
+                let Some(ctrl) = self.controls.iter().find(|c| c.id == *id && !c.read_only) else {
+                    continue;
+                };
+                let raw_value = if ctrl.query.ctrl_type == V4L2_CTRL_TYPE_INTEGER_MENU {
+                    (ctrl.query.minimum..=ctrl.query.maximum).find(|&index| {
+                        menu_value(raw, ctrl.query.id, index, true)
+                            .is_some_and(|option| Some(option.value.as_str()) == value.as_str())
+                    })
+                } else {
+                    value.as_i64().and_then(|v| i32::try_from(v).ok())
+                };
+                if let Some(raw_value) = raw_value {
+                    set_raw(raw, &ctrl.query, raw_value)?;
+                }
+            }
+            Ok(())
+        }
     }
 
     fn cid_metadata(id: u32, name: &str) -> (String, Option<&'static str>, Option<&'static str>) {
-        match id {
-            V4L2_CID_EXPOSURE_AUTO => ("exposure_mode".into(), None, None),
-            V4L2_CID_EXPOSURE_ABSOLUTE => ("exposure".into(), Some("exposure_mode"), Some("100µs")),
-            V4L2_CID_ISO_SENSITIVITY_AUTO => ("iso_mode".into(), None, None),
-            V4L2_CID_ISO_SENSITIVITY => ("iso".into(), Some("iso_mode"), Some("ISO")),
-            V4L2_CID_AUTOGAIN => ("auto_gain".into(), None, None),
-            V4L2_CID_GAIN => ("gain".into(), Some("auto_gain"), None),
-            V4L2_CID_FOCUS_AUTO => ("auto_focus".into(), None, None),
-            V4L2_CID_FOCUS_ABSOLUTE => ("focus".into(), Some("auto_focus"), None),
-            V4L2_CID_AUTO_WHITE_BALANCE => ("auto_white_balance".into(), None, None),
-            V4L2_CID_WHITE_BALANCE_TEMPERATURE => (
-                "white_balance_temperature".into(),
-                Some("auto_white_balance"),
-                Some("K"),
-            ),
-            V4L2_CID_BRIGHTNESS => ("brightness".into(), None, None),
-            V4L2_CID_CONTRAST => ("contrast".into(), None, None),
-            V4L2_CID_SATURATION => ("saturation".into(), None, None),
-            V4L2_CID_SHARPNESS => ("sharpness".into(), None, None),
-            V4L2_CID_HUE => ("hue".into(), None, None),
-            V4L2_CID_GAMMA => ("gamma".into(), None, None),
-            V4L2_CID_BACKLIGHT_COMPENSATION => ("backlight_compensation".into(), None, None),
-            V4L2_CID_POWER_LINE_FREQUENCY => ("power_line_frequency".into(), None, None),
-            V4L2_CID_ZOOM_ABSOLUTE => ("zoom".into(), None, None),
-            V4L2_CID_PAN_ABSOLUTE => ("pan".into(), None, None),
-            V4L2_CID_TILT_ABSOLUTE => ("tilt".into(), None, None),
-            V4L2_CID_IRIS_ABSOLUTE => ("iris".into(), None, None),
-            _ => {
-                let slug: String = name
-                    .to_ascii_lowercase()
-                    .chars()
-                    .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-                    .collect();
-                (format!("v4l2_{id:08x}_{slug}"), None, None)
-            }
+        if let Some(&(_, slug, auto, unit)) = KNOWN_CIDS.iter().find(|&&(cid, ..)| cid == id) {
+            return (slug.into(), auto, unit);
         }
+        let slug: String = name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+            .collect();
+        (format!("v4l2_{id:08x}_{slug}"), None, None)
     }
 
     fn cstr_name(bytes: &[u8; 32]) -> String {
         let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        CStr::from_bytes_until_nul(&bytes[..len.min(31) + usize::from(len < 32)])
-            .ok()
-            .and_then(|s| s.to_str().ok())
-            .map(str::trim)
+        std::str::from_utf8(&bytes[..len])
             .unwrap_or("")
+            .trim()
             .to_owned()
     }
 
@@ -208,16 +281,9 @@ mod v4l2 {
         let mut results = Vec::new();
         let mut query = V4l2QueryCtrl {
             id: V4L2_CTRL_FLAG_NEXT_CTRL,
-            ctrl_type: 0,
-            name: [0; 32],
-            minimum: 0,
-            maximum: 0,
-            step: 0,
-            default_value: 0,
-            flags: 0,
-            reserved: [0; 2],
+            ..Default::default()
         };
-        while unsafe { libc::ioctl(fd, VIDIOC_QUERYCTRL as _, &mut query) } == 0 {
+        while ioctl(fd, VIDIOC_QUERYCTRL, &mut query) {
             let cid = query.id;
             if query.flags & (V4L2_CTRL_FLAG_DISABLED | V4L2_CTRL_FLAG_WRITE_ONLY) == 0
                 && matches!(
@@ -228,8 +294,7 @@ mod v4l2 {
                         | V4L2_CTRL_TYPE_INTEGER_MENU
                 )
             {
-                let name = cstr_name(&query.name);
-                let (id, auto_feature, unit) = cid_metadata(cid, &name);
+                let (id, auto_feature, unit) = cid_metadata(cid, &cstr_name(&query.name));
                 results.push(QueriedControl {
                     query,
                     id,
@@ -241,13 +306,11 @@ mod v4l2 {
             }
             query.id = cid | V4L2_CTRL_FLAG_NEXT_CTRL;
         }
-        // Only link auto_feature_id when the device actually exposes that auto control.
-        let present: BTreeSet<String> = results.iter().map(|c| c.id.clone()).collect();
-        for ctrl in &mut results {
-            if let Some(auto_id) = ctrl.auto_feature
-                && !present.contains(auto_id)
+        for i in 0..results.len() {
+            if let Some(auto_id) = results[i].auto_feature
+                && !results.iter().any(|c| c.id == auto_id)
             {
-                ctrl.auto_feature = None;
+                results[i].auto_feature = None;
             }
         }
         results
@@ -262,10 +325,9 @@ mod v4l2 {
         let mut menu = V4l2QueryMenu {
             id,
             index: u32::try_from(index).ok()?,
-            name_or_value: [0; 32],
-            reserved: 0,
+            ..Default::default()
         };
-        if unsafe { libc::ioctl(fd, VIDIOC_QUERYMENU as _, &mut menu) } != 0 {
+        if !ioctl(fd, VIDIOC_QUERYMENU, &mut menu) {
             return None;
         }
         Some(if numeric {
@@ -286,7 +348,7 @@ mod v4l2 {
             id: ctrl.query.id,
             value: ctrl.query.default_value,
         };
-        if unsafe { libc::ioctl(fd, VIDIOC_G_CTRL as _, &mut raw) } != 0 {
+        if !ioctl(fd, VIDIOC_G_CTRL, &mut raw) {
             return None;
         }
         Some(match ctrl.query.ctrl_type {
@@ -299,95 +361,100 @@ mod v4l2 {
         })
     }
 
-    pub fn probe_device(device_id: &str, name: &str) -> Result<LiveDeviceDescriptor, String> {
-        let fd = open_device(device_id)?;
-        let raw = fd.as_raw_fd();
-
-        // Enumerate discrete formats & frame rates
-        let mut sizes: BTreeMap<(u32, u32), Vec<(u32, u32)>> = BTreeMap::new();
-        let mut all_fps: Vec<(u32, u32)> = Vec::new();
-        let mut fmt_index = 0_u32;
-        loop {
-            let mut fmt = V4l2FmtDesc {
-                index: fmt_index,
-                buf_type: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-                flags: 0,
-                description: [0; 32],
-                pixelformat: 0,
-                mbus_code: 0,
-                reserved: [0; 3],
-            };
-            if unsafe { libc::ioctl(raw, VIDIOC_ENUM_FMT as _, &mut fmt) } != 0 {
-                break;
-            }
-            fmt_index += 1;
-
-            let mut size_index = 0_u32;
-            loop {
-                let mut fsize = V4l2FrmSizeEnum {
-                    index: size_index,
-                    pixel_format: fmt.pixelformat,
-                    size_type: 0,
-                    discrete_or_stepwise: [0; 6],
-                    reserved: [0; 2],
-                };
-                if unsafe { libc::ioctl(raw, VIDIOC_ENUM_FRAMESIZES as _, &mut fsize) } != 0 {
-                    break;
-                }
-                size_index += 1;
-                if fsize.size_type != V4L2_FRMSIZE_TYPE_DISCRETE {
-                    continue;
-                }
-                let width = fsize.discrete_or_stepwise[0];
-                let height = fsize.discrete_or_stepwise[1];
-                let entry = sizes.entry((width, height)).or_default();
-
-                let mut ival_index = 0_u32;
-                loop {
-                    let mut fival = V4l2FrmIvalEnum {
-                        index: ival_index,
-                        pixel_format: fmt.pixelformat,
-                        width,
-                        height,
-                        ival_type: 0,
-                        discrete_or_stepwise: [0; 6],
-                        reserved: [0; 2],
-                    };
-                    if unsafe { libc::ioctl(raw, VIDIOC_ENUM_FRAMEINTERVALS as _, &mut fival) } != 0
-                    {
-                        break;
-                    }
-                    ival_index += 1;
-                    if fival.ival_type == V4L2_FRMIVAL_TYPE_DISCRETE {
-                        let num = fival.discrete_or_stepwise[1];
-                        let den = fival.discrete_or_stepwise[0];
-                        if num > 0 && den > 0 {
-                            if !entry.contains(&(num, den)) {
-                                entry.push((num, den));
-                            }
-                            if !all_fps.contains(&(num, den)) {
-                                all_fps.push((num, den));
-                            }
-                        }
-                    }
-                }
-            }
+    fn set_raw(fd: libc::c_int, query: &V4l2QueryCtrl, raw_val: i32) -> Result<(), String> {
+        let mut ctrl = V4l2Control {
+            id: query.id,
+            value: raw_val.clamp(query.minimum, query.maximum),
+        };
+        if !ioctl(fd, VIDIOC_S_CTRL, &mut ctrl) {
+            return Err(format!(
+                "{}: {}",
+                cstr_name(&query.name),
+                std::io::Error::last_os_error()
+            ));
         }
-        let mut sorted_sizes: Vec<(u32, u32)> = sizes.into_keys().collect();
-        sorted_sizes.sort_by_key(|&(width, height)| {
-            std::cmp::Reverse(u64::from(width) * u64::from(height))
+        Ok(())
+    }
+
+    pub(super) fn probe_features(
+        device_id: &str,
+    ) -> Result<Option<Vec<DeviceFeatureDescriptor>>, String> {
+        let handle = Handle::open(device_id)?;
+        let raw = handle.fd.as_raw_fd();
+        let mut captures_video = false;
+        let mut sizes = BTreeSet::new();
+        let mut fps_set = BTreeSet::new();
+        enum_ioctl(
+            raw,
+            VIDIOC_ENUM_FMT,
+            |index| V4l2FmtDesc {
+                index,
+                buf_type: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+                ..Default::default()
+            },
+            |fmt| {
+                captures_video = true;
+                enum_ioctl(
+                    raw,
+                    VIDIOC_ENUM_FRAMESIZES,
+                    |index| V4l2FrmSizeEnum {
+                        index,
+                        pixel_format: fmt.pixelformat,
+                        ..Default::default()
+                    },
+                    |fsize| {
+                        if fsize.size_type != V4L2_FRMSIZE_TYPE_DISCRETE {
+                            return;
+                        }
+                        let [width, height] =
+                            [fsize.discrete_or_stepwise[0], fsize.discrete_or_stepwise[1]];
+                        if width > 0 && height > 0 {
+                            sizes.insert((width, height));
+                        }
+                        enum_ioctl(
+                            raw,
+                            VIDIOC_ENUM_FRAMEINTERVALS,
+                            |index| V4l2FrmIvalEnum {
+                                index,
+                                pixel_format: fmt.pixelformat,
+                                width,
+                                height,
+                                ..Default::default()
+                            },
+                            |fival| {
+                                if fival.ival_type == V4L2_FRMIVAL_TYPE_DISCRETE {
+                                    let (num, den) = (
+                                        fival.discrete_or_stepwise[1],
+                                        fival.discrete_or_stepwise[0],
+                                    );
+                                    if num > 0 && den > 0 {
+                                        fps_set.insert((num, den));
+                                    }
+                                }
+                            },
+                        );
+                    },
+                );
+            },
+        );
+        // UVC metadata nodes can share the camera's name and controls.
+        if !captures_video {
+            return Ok(None);
+        }
+        let mut all_fps: Vec<_> = fps_set.into_iter().collect();
+        all_fps.sort_by(|a, b| {
+            (u64::from(b.0) * u64::from(a.1)).cmp(&(u64::from(a.0) * u64::from(b.1)))
         });
-        all_fps.sort_by(|a, b| (b.0 as u64 * a.1 as u64).cmp(&(a.0 as u64 * b.1 as u64)));
 
         let mut features = Vec::new();
-        if !sorted_sizes.is_empty() {
-            features.push(resolution_choice_descriptor(&sorted_sizes));
+        if !sizes.is_empty() {
+            features.push(resolution_choice_descriptor(sizes));
         }
         if !all_fps.is_empty() {
             features.push(fps_choice_descriptor(&all_fps));
         }
 
-        for ctrl in query_all_controls(raw) {
+        for ctrl in handle.controls {
             let current = read_control_value(raw, &ctrl);
             let label = cstr_name(&ctrl.query.name);
             let (kind, keyframeable) = match ctrl.query.ctrl_type {
@@ -428,118 +495,24 @@ mod v4l2 {
                 }
                 _ => continue,
             };
-            features.push(DeviceFeatureDescriptor {
-                id: ctrl.id,
-                label: if label.is_empty() {
-                    format!("Control {:x}", ctrl.query.id)
-                } else {
-                    label
-                },
-                kind,
-                current,
-                keyframeable,
-                auto_feature_id: ctrl.auto_feature.map(str::to_owned),
-                read_only: ctrl.read_only,
-            });
-        }
-
-        Ok(LiveDeviceDescriptor {
-            id: device_id.to_owned(),
-            name: name.to_owned(),
-            media: LiveMediaKind::Video,
-            device_type: "v4l2_camera".into(),
-            features,
-        })
-    }
-
-    pub fn read_features(device_id: &str) -> Result<LiveTelemetryMap, String> {
-        let fd = open_device(device_id)?;
-        let raw = fd.as_raw_fd();
-        let mut telemetry = LiveTelemetryMap::new();
-        for ctrl in query_all_controls(raw) {
-            if let Some(value) = read_control_value(raw, &ctrl) {
-                telemetry.insert(ctrl.id, value);
-            }
-        }
-        Ok(telemetry)
-    }
-
-    fn set_raw(fd: libc::c_int, query: &V4l2QueryCtrl, raw_val: i32) -> Result<(), String> {
-        let mut ctrl = V4l2Control {
-            id: query.id,
-            value: raw_val.clamp(query.minimum, query.maximum),
-        };
-        if unsafe { libc::ioctl(fd, VIDIOC_S_CTRL as _, &mut ctrl) } != 0 {
-            return Err(format!(
-                "{}: {}",
-                cstr_name(&query.name),
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(())
-    }
-
-    fn manual_mode_value(auto_ctrl: &QueriedControl) -> i32 {
-        match auto_ctrl.query.id {
-            V4L2_CID_EXPOSURE_AUTO => V4L2_EXPOSURE_MANUAL,
-            V4L2_CID_ISO_SENSITIVITY_AUTO => 0,
-            _ => 0,
-        }
-    }
-
-    pub fn apply(device_id: &str, updates: &[(String, DeviceFeatureValue)]) -> Result<(), String> {
-        if updates.is_empty() {
-            return Ok(());
-        }
-        let fd = open_device(device_id)?;
-        let raw = fd.as_raw_fd();
-        let known = query_all_controls(raw);
-
-        // If a manual control with an auto_feature_id is being driven, ensure its auto control is
-        // switched to manual mode first unless explicitly included in `updates`.
-        let explicit: BTreeSet<&str> = updates.iter().map(|(id, _)| id.as_str()).collect();
-        for (id, _) in updates {
-            if let Some(ctrl) = known.iter().find(|c| c.id == *id)
-                && let Some(auto_id) = ctrl.auto_feature
-                && !explicit.contains(auto_id)
-                && let Some(auto_ctrl) = known.iter().find(|c| c.id == auto_id)
-            {
-                set_raw(raw, &auto_ctrl.query, manual_mode_value(auto_ctrl))?;
-            }
-        }
-
-        // Apply auto/mode toggles before dependent manual controls.
-        let mut ordered: Vec<&(String, DeviceFeatureValue)> = updates.iter().collect();
-        ordered.sort_by_key(|(id, _)| {
-            let is_auto = known.iter().any(|c| c.auto_feature == Some(id.as_str()));
-            usize::from(!is_auto)
-        });
-
-        for (id, value) in ordered {
-            let Some(ctrl) = known.iter().find(|c| c.id == *id) else {
-                continue;
-            };
-            if ctrl.read_only {
-                continue;
-            }
-            let raw_value = if ctrl.query.ctrl_type == V4L2_CTRL_TYPE_INTEGER_MENU {
-                (ctrl.query.minimum..=ctrl.query.maximum).find(|&index| {
-                    menu_value(raw, ctrl.query.id, index, true)
-                        .is_some_and(|option| Some(option.value.as_str()) == value.as_str())
-                })
+            let label = if label.is_empty() {
+                format!("Control {:x}", ctrl.query.id)
             } else {
-                value.as_i64().and_then(|value| i32::try_from(value).ok())
+                label
             };
-            if let Some(raw_value) = raw_value {
-                set_raw(raw, &ctrl.query, raw_value)?;
-            }
+            let mut desc = feature(ctrl.id, label, kind, current);
+            desc.keyframeable = keyframeable;
+            desc.auto_feature_id = ctrl.auto_feature.map(str::to_owned);
+            desc.read_only = ctrl.read_only;
+            features.push(desc);
         }
-        Ok(())
+
+        Ok(Some(features))
     }
 }
 
-#[cfg(all(feature = "capture", windows))]
-mod dshow {
+#[cfg(windows)]
+pub(crate) mod dshow {
     use super::*;
     use windows::Win32::{
         Foundation::RPC_E_CHANGED_MODE,
@@ -555,60 +528,93 @@ mod dshow {
             },
             MediaFoundation::{CLSID_SystemDeviceEnum, CLSID_VideoInputDeviceCategory},
         },
-        System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            CoTaskMemFree, CoUninitialize, CreateBindCtx,
+        System::{
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize, CreateBindCtx, IBindCtx, IMoniker,
+                StructuredStorage::IPropertyBag,
+            },
+            Variant::VARIANT,
         },
     };
-    use windows::core::Interface;
+    use windows::core::{BSTR, Interface, Result as WinResult, w};
 
-    fn with_camera_filter<T>(
-        device_id: &str,
-        work: impl FnOnce(&IBaseFilter) -> Result<T, String>,
-    ) -> Result<T, String> {
-        unsafe {
-            let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            if initialized != RPC_E_CHANGED_MODE {
-                initialized.ok().map_err(|error| error.to_string())?;
+    struct ComGuard(bool);
+
+    impl ComGuard {
+        fn init() -> Result<Self, String> {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if hr != RPC_E_CHANGED_MODE {
+                hr.ok().map_err(|error| error.to_string())?;
             }
-            let result = (|| {
-                let devices: ICreateDevEnum =
-                    CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER)
-                        .map_err(|e| e.to_string())?;
-                let mut cameras = None;
-                devices
-                    .CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut cameras, 0)
-                    .map_err(|e| e.to_string())?;
-                let cameras = cameras.ok_or("No DirectShow cameras found")?;
-                let context = CreateBindCtx(0).map_err(|e| e.to_string())?;
-                loop {
-                    let mut next = [None];
-                    if cameras.Next(&mut next, None).is_err() {
-                        break;
-                    }
-                    let [Some(camera)] = next else { break };
-                    let Ok(display) = camera.GetDisplayName(&context, None) else {
-                        continue;
-                    };
-                    let name = display.to_string();
-                    CoTaskMemFree(Some(display.0.cast()));
-                    if name.ok().map(|n| n.replace(':', "_")).as_deref() == Some(device_id) {
-                        let filter: IBaseFilter = camera
-                            .BindToObject(&context, None)
-                            .map_err(|e| e.to_string())?;
-                        return work(&filter);
-                    }
-                }
-                Err(format!("Camera {device_id} not found"))
-            })();
-            if initialized.is_ok() {
-                CoUninitialize();
-            }
-            result
+            Ok(Self(hr.is_ok()))
         }
     }
 
-    type ControlDescription = (
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn for_each_camera<T>(
+        mut visit: impl FnMut(String, &IMoniker, &IBindCtx) -> Result<Option<T>, String>,
+    ) -> Result<Option<T>, String> {
+        let _com = ComGuard::init()?;
+        unsafe {
+            let devices: ICreateDevEnum =
+                CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| e.to_string())?;
+            let mut cameras = None;
+            devices
+                .CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut cameras, 0)
+                .map_err(|e| e.to_string())?;
+            let Some(cameras) = cameras else {
+                return Ok(None);
+            };
+            let context = CreateBindCtx(0).map_err(|e| e.to_string())?;
+            loop {
+                let mut next = [None];
+                if cameras.Next(&mut next, None).is_err() {
+                    break;
+                }
+                let [Some(camera)] = next else { break };
+                let Ok(display) = camera.GetDisplayName(&context, None) else {
+                    continue;
+                };
+                let name = display.to_string();
+                CoTaskMemFree(Some(display.0.cast()));
+                if let Ok(name) = name
+                    && let Some(found) = visit(name.replace(':', "_"), &camera, &context)?
+                {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn enumerate() -> Result<Vec<(String, String)>, String> {
+        let mut rows = Vec::new();
+        for_each_camera(|name, camera, context| {
+            let label = unsafe {
+                (|| {
+                    let properties: IPropertyBag = camera.BindToStorage(context, None).ok()?;
+                    let mut value = VARIANT::default();
+                    properties.Read(w!("FriendlyName"), &mut value, None).ok()?;
+                    Some(BSTR::try_from(&value).ok()?.display().to_string())
+                })()
+            }
+            .unwrap_or_else(|| name.clone());
+            rows.push((name, label));
+            Ok(None::<()>)
+        })?;
+        Ok(rows)
+    }
+
+    type ControlSpec = (
         i32,
         &'static str,
         &'static str,
@@ -616,7 +622,11 @@ mod dshow {
         Option<&'static str>,
     );
 
-    const CAM_PROPS: &[ControlDescription] = &[
+    const fn p(prop: i32, id: &'static str, label: &'static str) -> ControlSpec {
+        (prop, id, label, None, None)
+    }
+
+    const CAM_PROPS: &[ControlSpec] = &[
         (
             CameraControl_Exposure.0,
             "exposure",
@@ -631,37 +641,19 @@ mod dshow {
             Some("auto_focus"),
             None,
         ),
-        (CameraControl_Zoom.0, "zoom", "Zoom", None, None),
-        (CameraControl_Iris.0, "iris", "Iris", None, None),
-        (CameraControl_Pan.0, "pan", "Pan", None, None),
-        (CameraControl_Tilt.0, "tilt", "Tilt", None, None),
+        p(CameraControl_Zoom.0, "zoom", "Zoom"),
+        p(CameraControl_Iris.0, "iris", "Iris"),
+        p(CameraControl_Pan.0, "pan", "Pan"),
+        p(CameraControl_Tilt.0, "tilt", "Tilt"),
     ];
 
-    const AMP_PROPS: &[ControlDescription] = &[
-        (
-            VideoProcAmp_Brightness.0,
-            "brightness",
-            "Brightness",
-            None,
-            None,
-        ),
-        (VideoProcAmp_Contrast.0, "contrast", "Contrast", None, None),
-        (VideoProcAmp_Hue.0, "hue", "Hue", None, None),
-        (
-            VideoProcAmp_Saturation.0,
-            "saturation",
-            "Saturation",
-            None,
-            None,
-        ),
-        (
-            VideoProcAmp_Sharpness.0,
-            "sharpness",
-            "Sharpness",
-            None,
-            None,
-        ),
-        (VideoProcAmp_Gamma.0, "gamma", "Gamma", None, None),
+    const AMP_PROPS: &[ControlSpec] = &[
+        p(VideoProcAmp_Brightness.0, "brightness", "Brightness"),
+        p(VideoProcAmp_Contrast.0, "contrast", "Contrast"),
+        p(VideoProcAmp_Hue.0, "hue", "Hue"),
+        p(VideoProcAmp_Saturation.0, "saturation", "Saturation"),
+        p(VideoProcAmp_Sharpness.0, "sharpness", "Sharpness"),
+        p(VideoProcAmp_Gamma.0, "gamma", "Gamma"),
         (
             VideoProcAmp_WhiteBalance.0,
             "white_balance_temperature",
@@ -669,159 +661,205 @@ mod dshow {
             Some("auto_white_balance"),
             Some("K"),
         ),
-        (
+        p(
             VideoProcAmp_BacklightCompensation.0,
             "backlight_compensation",
             "Backlight Compensation",
-            None,
-            None,
         ),
-        (VideoProcAmp_Gain.0, "gain", "Gain", None, None),
+        p(VideoProcAmp_Gain.0, "gain", "Gain"),
     ];
 
-    pub fn probe_device(device_id: &str, name: &str) -> Result<LiveDeviceDescriptor, String> {
-        with_camera_filter(device_id, |filter| unsafe {
-            let mut features = Vec::new();
-            if let Ok(cam) = filter.cast::<IAMCameraControl>() {
-                for &(prop, id, label, auto_id, unit) in CAM_PROPS {
-                    let (mut min, mut max, mut step, mut default, mut caps) = (0, 0, 0, 0, 0);
-                    if cam
-                        .GetRange(prop, &mut min, &mut max, &mut step, &mut default, &mut caps)
-                        .is_ok()
-                    {
-                        let (mut val, mut flags) = (default, 0);
-                        let _ = cam.Get(prop, &mut val, &mut flags);
-                        let has_auto =
-                            auto_id.is_some() && (caps & CameraControl_Flags_Auto.0) != 0;
-                        if let Some(auto_id) = auto_id
-                            && has_auto
-                        {
-                            features.push(DeviceFeatureDescriptor {
-                                id: auto_id.into(),
-                                label: format!("Auto {label}"),
-                                kind: DeviceFeatureKind::Bool { default: true },
-                                current: Some(DeviceFeatureValue::Bool(
-                                    (flags & CameraControl_Flags_Auto.0) != 0,
-                                )),
-                                keyframeable: false,
-                                auto_feature_id: None,
-                                read_only: false,
-                            });
-                        }
-                        features.push(DeviceFeatureDescriptor {
-                            id: id.into(),
-                            label: label.into(),
-                            kind: DeviceFeatureKind::Int {
-                                min: i64::from(min),
-                                max: i64::from(max),
-                                step: i64::from(step.max(1)),
-                                default: i64::from(default),
-                                unit: unit.map(str::to_owned),
-                            },
-                            current: Some(DeviceFeatureValue::Int(i64::from(val))),
-                            keyframeable: true,
-                            auto_feature_id: has_auto.then(|| auto_id.unwrap().to_owned()),
-                            read_only: false,
-                        });
-                    }
-                }
-            }
-            if let Ok(amp) = filter.cast::<IAMVideoProcAmp>() {
-                for &(prop, id, label, auto_id, unit) in AMP_PROPS {
-                    let (mut min, mut max, mut step, mut default, mut caps) = (0, 0, 0, 0, 0);
-                    if amp
-                        .GetRange(prop, &mut min, &mut max, &mut step, &mut default, &mut caps)
-                        .is_ok()
-                    {
-                        let (mut val, mut flags) = (default, 0);
-                        let _ = amp.Get(prop, &mut val, &mut flags);
-                        let has_auto = auto_id.is_some() && (caps & VideoProcAmp_Flags_Auto.0) != 0;
-                        if let Some(auto_id) = auto_id
-                            && has_auto
-                        {
-                            features.push(DeviceFeatureDescriptor {
-                                id: auto_id.into(),
-                                label: format!("Auto {label}"),
-                                kind: DeviceFeatureKind::Bool { default: true },
-                                current: Some(DeviceFeatureValue::Bool(
-                                    (flags & VideoProcAmp_Flags_Auto.0) != 0,
-                                )),
-                                keyframeable: false,
-                                auto_feature_id: None,
-                                read_only: false,
-                            });
-                        }
-                        features.push(DeviceFeatureDescriptor {
-                            id: id.into(),
-                            label: label.into(),
-                            kind: DeviceFeatureKind::Int {
-                                min: i64::from(min),
-                                max: i64::from(max),
-                                step: i64::from(step.max(1)),
-                                default: i64::from(default),
-                                unit: unit.map(str::to_owned),
-                            },
-                            current: Some(DeviceFeatureValue::Int(i64::from(val))),
-                            keyframeable: true,
-                            auto_feature_id: has_auto.then(|| auto_id.unwrap().to_owned()),
-                            read_only: false,
-                        });
-                    }
-                }
-            }
-            Ok(LiveDeviceDescriptor {
-                id: device_id.to_owned(),
-                name: name.to_owned(),
-                media: LiveMediaKind::Video,
-                device_type: "dshow_camera".into(),
-                features,
-            })
-        })
+    trait ControlSet: Interface {
+        const AUTO: i32;
+        const MANUAL: i32;
+        const PROPS: &'static [ControlSpec];
+        unsafe fn get_range(&self, prop: i32) -> WinResult<(i32, i32, i32, i32, i32)>;
+        unsafe fn get(&self, prop: i32) -> WinResult<(i32, i32)>;
+        unsafe fn set(&self, prop: i32, val: i32, flags: i32) -> WinResult<()>;
     }
 
-    pub fn read_features(device_id: &str) -> Result<LiveTelemetryMap, String> {
-        with_camera_filter(device_id, |filter| unsafe {
-            let mut telemetry = LiveTelemetryMap::new();
-            if let Ok(cam) = filter.cast::<IAMCameraControl>() {
-                for &(prop, id, _, auto_id, _) in CAM_PROPS {
+    macro_rules! impl_control_set {
+        ($ty:ty, $auto:expr, $manual:expr, $props:expr) => {
+            impl ControlSet for $ty {
+                const AUTO: i32 = $auto;
+                const MANUAL: i32 = $manual;
+                const PROPS: &'static [ControlSpec] = $props;
+                unsafe fn get_range(&self, prop: i32) -> WinResult<(i32, i32, i32, i32, i32)> {
+                    let (mut min, mut max, mut step, mut default, mut caps) = (0, 0, 0, 0, 0);
+                    unsafe {
+                        self.GetRange(prop, &mut min, &mut max, &mut step, &mut default, &mut caps)?
+                    };
+                    Ok((min, max, step, default, caps))
+                }
+                unsafe fn get(&self, prop: i32) -> WinResult<(i32, i32)> {
                     let (mut val, mut flags) = (0, 0);
-                    if cam.Get(prop, &mut val, &mut flags).is_ok() {
-                        telemetry.insert(id.into(), DeviceFeatureValue::Int(i64::from(val)));
-                        if let Some(auto_id) = auto_id {
-                            telemetry.insert(
-                                auto_id.into(),
-                                DeviceFeatureValue::Bool((flags & CameraControl_Flags_Auto.0) != 0),
-                            );
-                        }
-                    }
+                    unsafe { self.Get(prop, &mut val, &mut flags)? };
+                    Ok((val, flags))
+                }
+                unsafe fn set(&self, prop: i32, val: i32, flags: i32) -> WinResult<()> {
+                    unsafe { self.Set(prop, val, flags) }
                 }
             }
-            if let Ok(amp) = filter.cast::<IAMVideoProcAmp>() {
-                for &(prop, id, _, auto_id, _) in AMP_PROPS {
-                    let (mut val, mut flags) = (0, 0);
-                    if amp.Get(prop, &mut val, &mut flags).is_ok() {
-                        telemetry.insert(id.into(), DeviceFeatureValue::Int(i64::from(val)));
-                        if let Some(auto_id) = auto_id {
-                            telemetry.insert(
-                                auto_id.into(),
-                                DeviceFeatureValue::Bool((flags & VideoProcAmp_Flags_Auto.0) != 0),
-                            );
-                        }
-                    }
-                }
-            }
-            Ok(telemetry)
-        })
+        };
     }
 
-    pub fn apply(device_id: &str, updates: &[(String, DeviceFeatureValue)]) -> Result<(), String> {
-        if updates.is_empty() {
-            return Ok(());
+    impl_control_set!(
+        IAMCameraControl,
+        CameraControl_Flags_Auto.0,
+        CameraControl_Flags_Manual.0,
+        CAM_PROPS
+    );
+    impl_control_set!(
+        IAMVideoProcAmp,
+        VideoProcAmp_Flags_Auto.0,
+        VideoProcAmp_Flags_Manual.0,
+        AMP_PROPS
+    );
+
+    fn for_each_supported<C: ControlSet>(
+        ctrl: Option<&C>,
+        mut visit: impl FnMut(&C, ControlSpec, (i32, i32, i32, i32), Option<&'static str>),
+    ) {
+        let Some(ctrl) = ctrl else { return };
+        for &spec in C::PROPS {
+            let Ok((min, max, step, default, caps)) = (unsafe { ctrl.get_range(spec.0) }) else {
+                continue;
+            };
+            let auto = spec.3.filter(|_| (caps & C::AUTO) != 0);
+            visit(ctrl, spec, (min, max, step, default), auto);
         }
-        with_camera_filter(device_id, |filter| unsafe {
-            let cam = filter.cast::<IAMCameraControl>().ok();
-            let amp = filter.cast::<IAMVideoProcAmp>().ok();
-            let mut ordered = updates.iter().collect::<Vec<_>>();
+    }
+
+    fn probe_set<C: ControlSet>(ctrl: Option<&C>, features: &mut Vec<DeviceFeatureDescriptor>) {
+        for_each_supported(
+            ctrl,
+            |ctrl, (prop, id, label, _, unit), (min, max, step, default), auto| {
+                let (val, flags) = unsafe { ctrl.get(prop) }.unwrap_or((default, 0));
+                if let Some(auto_id) = auto {
+                    features.push(feature(
+                        auto_id,
+                        format!("Auto {label}"),
+                        DeviceFeatureKind::Bool { default: true },
+                        Some(DeviceFeatureValue::Bool((flags & C::AUTO) != 0)),
+                    ));
+                }
+                let mut desc = feature(
+                    id,
+                    label,
+                    DeviceFeatureKind::Int {
+                        min: i64::from(min),
+                        max: i64::from(max),
+                        step: i64::from(step.max(1)),
+                        default: i64::from(default),
+                        unit: unit.map(str::to_owned),
+                    },
+                    Some(DeviceFeatureValue::Int(i64::from(val))),
+                );
+                desc.keyframeable = true;
+                desc.auto_feature_id = auto.map(str::to_owned);
+                features.push(desc);
+            },
+        );
+    }
+
+    fn collect_links<C: ControlSet>(
+        ctrl: Option<&C>,
+        links: &mut Vec<(&'static str, Option<&'static str>)>,
+    ) {
+        for_each_supported(ctrl, |_, (_, id, ..), _, auto| {
+            if let Some(auto_id) = auto {
+                links.push((auto_id, None));
+            }
+            links.push((id, auto));
+        });
+    }
+
+    fn read_set<C: ControlSet>(ctrl: Option<&C>, telemetry: &mut LiveTelemetryMap) {
+        let Some(ctrl) = ctrl else { return };
+        for &(prop, id, _, auto_id, _) in C::PROPS {
+            if let Ok((val, flags)) = unsafe { ctrl.get(prop) } {
+                telemetry.insert(id.into(), DeviceFeatureValue::Int(i64::from(val)));
+                if let Some(auto_id) = auto_id {
+                    telemetry.insert(
+                        auto_id.into(),
+                        DeviceFeatureValue::Bool((flags & C::AUTO) != 0),
+                    );
+                }
+            }
+        }
+    }
+
+    fn apply_set<C: ControlSet>(ctrl: Option<&C>, id: &str, int_val: i32) -> Result<(), String> {
+        let Some(ctrl) = ctrl else { return Ok(()) };
+        for &(prop, key, _, auto_id, _) in C::PROPS {
+            if id == key {
+                unsafe { ctrl.set(prop, int_val, C::MANUAL) }.map_err(|e| e.to_string())?;
+            } else if auto_id == Some(id) {
+                let flag = if int_val != 0 { C::AUTO } else { C::MANUAL };
+                let (cur, _) = unsafe { ctrl.get(prop) }.map_err(|e| e.to_string())?;
+                unsafe { ctrl.set(prop, cur, flag) }.map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_controls(
+        device_id: &str,
+    ) -> Result<(ComGuard, Option<IAMCameraControl>, Option<IAMVideoProcAmp>), String> {
+        let com = ComGuard::init()?;
+        let (cam, amp) = for_each_camera(|name, camera, context| {
+            if name != device_id {
+                return Ok(None);
+            }
+            let filter: IBaseFilter =
+                unsafe { camera.BindToObject(context, None) }.map_err(|e| e.to_string())?;
+            Ok(Some((
+                filter.cast::<IAMCameraControl>().ok(),
+                filter.cast::<IAMVideoProcAmp>().ok(),
+            )))
+        })?
+        .ok_or_else(|| format!("Camera {device_id} not found"))?;
+        Ok((com, cam, amp))
+    }
+
+    pub(super) struct Handle {
+        // Released before `_com` drops and calls `CoUninitialize`.
+        cam: Option<IAMCameraControl>,
+        amp: Option<IAMVideoProcAmp>,
+        links: Vec<(&'static str, Option<&'static str>)>,
+        _com: ComGuard,
+    }
+
+    impl Handle {
+        pub(super) fn open(device_id: &str) -> Result<Self, String> {
+            let (com, cam, amp) = bind_controls(device_id)?;
+            let mut links = Vec::new();
+            collect_links(cam.as_ref(), &mut links);
+            collect_links(amp.as_ref(), &mut links);
+            Ok(Self {
+                cam,
+                amp,
+                links,
+                _com: com,
+            })
+        }
+
+        pub(super) fn control_links(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+            self.links.iter().copied()
+        }
+
+        pub(super) fn read_features(&self) -> LiveTelemetryMap {
+            let mut telemetry = LiveTelemetryMap::new();
+            read_set(self.cam.as_ref(), &mut telemetry);
+            read_set(self.amp.as_ref(), &mut telemetry);
+            telemetry
+        }
+
+        pub(super) fn apply(&self, updates: &LiveTelemetryMap) -> Result<(), String> {
+            if updates.is_empty() {
+                return Ok(());
+            }
+            let mut ordered: Vec<_> = updates.iter().collect();
             ordered.sort_by_key(|(id, _)| {
                 CAM_PROPS
                     .iter()
@@ -829,158 +867,108 @@ mod dshow {
                     .any(|prop| prop.3 == Some(id.as_str()))
             });
             for (id, value) in ordered {
-                let Some(int_val) = value.as_i64().map(|v| v as i32) else {
-                    continue;
-                };
-                if let Some(cam) = &cam {
-                    for &(prop, key, _, auto_id, _) in CAM_PROPS {
-                        if id == key {
-                            cam.Set(prop, int_val, CameraControl_Flags_Manual.0)
-                                .map_err(|error| error.to_string())?;
-                        } else if auto_id == Some(id.as_str()) {
-                            let flag = if int_val != 0 {
-                                CameraControl_Flags_Auto.0
-                            } else {
-                                CameraControl_Flags_Manual.0
-                            };
-                            let (mut cur, mut _f) = (0, 0);
-                            cam.Get(prop, &mut cur, &mut _f)
-                                .map_err(|error| error.to_string())?;
-                            cam.Set(prop, cur, flag)
-                                .map_err(|error| error.to_string())?;
-                        }
-                    }
-                }
-                if let Some(amp) = &amp {
-                    for &(prop, key, _, auto_id, _) in AMP_PROPS {
-                        if id == key {
-                            amp.Set(prop, int_val, VideoProcAmp_Flags_Manual.0)
-                                .map_err(|error| error.to_string())?;
-                        } else if auto_id == Some(id.as_str()) {
-                            let flag = if int_val != 0 {
-                                VideoProcAmp_Flags_Auto.0
-                            } else {
-                                VideoProcAmp_Flags_Manual.0
-                            };
-                            let (mut cur, mut _f) = (0, 0);
-                            amp.Get(prop, &mut cur, &mut _f)
-                                .map_err(|error| error.to_string())?;
-                            amp.Set(prop, cur, flag)
-                                .map_err(|error| error.to_string())?;
-                        }
-                    }
+                if let Some(int_val) = value.as_i64().map(|v| v as i32) {
+                    apply_set(self.cam.as_ref(), id, int_val)?;
+                    apply_set(self.amp.as_ref(), id, int_val)?;
                 }
             }
             Ok(())
-        })
+        }
+    }
+
+    pub(super) fn probe_features(
+        device_id: &str,
+    ) -> Result<Option<Vec<DeviceFeatureDescriptor>>, String> {
+        let (_com, cam, amp) = bind_controls(device_id)?;
+        let mut features = Vec::new();
+        probe_set(cam.as_ref(), &mut features);
+        probe_set(amp.as_ref(), &mut features);
+        drop((cam, amp));
+        Ok(Some(features))
     }
 }
 
-#[cfg(all(feature = "capture", any(target_os = "linux", windows)))]
+#[cfg(windows)]
+use dshow as platform;
+#[cfg(target_os = "linux")]
+use v4l2 as platform;
+
 pub fn local_video_devices(previous: &[LiveDeviceDescriptor]) -> Vec<LiveDeviceDescriptor> {
     let mut devices = vec![screen_device_descriptor()];
-    for (device_id, name) in crate::camera_devices() {
-        match probe_camera_device(&device_id, &name) {
-            Ok(descriptor) => devices.push(descriptor),
-            Err(error) => {
-                tracing::debug!(camera = %device_id, %error, "Could not probe camera features");
-                let features = previous
+    for (device_id, name) in crate::camera::devices() {
+        let Some(features) = platform::probe_features(&device_id).unwrap_or_else(|error| {
+            tracing::debug!(camera = %device_id, %error, "Could not probe camera features");
+            Some(
+                previous
                     .iter()
-                    .find(|descriptor| {
-                        descriptor.media == LiveMediaKind::Video && descriptor.id == device_id
-                    })
-                    .map(|descriptor| descriptor.features.clone())
-                    .unwrap_or_default();
-                devices.push(LiveDeviceDescriptor {
-                    id: device_id,
-                    name,
-                    media: LiveMediaKind::Video,
-                    device_type: if cfg!(windows) {
-                        "dshow_camera"
-                    } else {
-                        "v4l2_camera"
-                    }
-                    .into(),
-                    features,
-                });
-            }
-        }
+                    .find(|d| d.media == LiveMediaKind::Video && d.id == device_id)
+                    .map(|d| d.features.clone())
+                    .unwrap_or_default(),
+            )
+        }) else {
+            continue;
+        };
+        devices.push(camera_device_descriptor(device_id, name, features));
     }
     devices
 }
 
-pub(crate) fn probe_camera_device(
-    device_id: &str,
-    name: &str,
-) -> Result<LiveDeviceDescriptor, String> {
-    #[cfg(windows)]
-    use dshow as platform;
-    #[cfg(target_os = "linux")]
-    use v4l2 as platform;
-    platform::probe_device(device_id, name)
-}
-
-pub(crate) fn read_camera_features(device_id: &str) -> Result<LiveTelemetryMap, String> {
-    #[cfg(windows)]
-    use dshow as platform;
-    #[cfg(target_os = "linux")]
-    use v4l2 as platform;
-    platform::read_features(device_id)
-}
-
-pub(crate) fn apply_camera_features(
-    device_id: &str,
-    updates: &[(String, DeviceFeatureValue)],
-) -> Result<(), String> {
-    #[cfg(windows)]
-    use dshow as platform;
-    #[cfg(target_os = "linux")]
-    use v4l2 as platform;
-    platform::apply(device_id, updates)
-}
-
 pub(crate) struct CameraOverrides<'a> {
     device_id: &'a str,
-    schema: Option<LiveDeviceDescriptor>,
+    handle: Option<platform::Handle>,
     settings: LiveTelemetryMap,
     original: LiveTelemetryMap,
 }
 
-#[cfg(all(feature = "capture", any(target_os = "linux", windows)))]
 impl<'a> CameraOverrides<'a> {
     pub(crate) fn new(device_id: &'a str) -> Self {
         Self {
             device_id,
-            schema: None,
+            handle: None,
             settings: LiveTelemetryMap::new(),
             original: LiveTelemetryMap::new(),
         }
+    }
+
+    fn ensure_handle(&mut self) -> Result<&platform::Handle, String> {
+        if self.handle.is_none() {
+            self.handle = Some(platform::Handle::open(self.device_id)?);
+        }
+        Ok(self.handle.as_ref().expect("camera handle opened"))
+    }
+
+    pub(crate) fn read_features(&mut self) -> Result<LiveTelemetryMap, String> {
+        Ok(self.ensure_handle()?.read_features())
     }
 
     pub(crate) fn replace(&mut self, settings: LiveTelemetryMap) -> Result<(), String> {
         if settings == self.settings && (!settings.is_empty() || self.original.is_empty()) {
             return Ok(());
         }
-        if self.schema.is_none() {
-            self.schema = Some(probe_camera_device(self.device_id, self.device_id)?);
-        }
-        let schema = self.schema.as_ref().expect("camera schema was loaded");
-        let mut required = std::collections::BTreeSet::new();
+        self.ensure_handle()?;
+        let handle = self.handle.as_ref().expect("camera handle opened");
+        let links: Vec<_> = handle.control_links().collect();
+        let auto_of = |id: &str| {
+            links
+                .iter()
+                .find(|&&(cid, _)| cid == id)
+                .and_then(|&(_, auto)| auto)
+        };
+        let mut required = BTreeSet::new();
         for id in settings.keys() {
-            if let Some(feature) = schema.feature(id) {
+            if links.iter().any(|&(cid, _)| cid == id.as_str()) {
                 required.insert(id.as_str());
-                required.extend(feature.auto_feature_id.as_deref());
+                required.extend(auto_of(id));
                 required.extend(
-                    schema
-                        .features
+                    links
                         .iter()
-                        .filter(|other| other.auto_feature_id.as_deref() == Some(id.as_str()))
-                        .map(|other| other.id.as_str()),
+                        .filter(|&&(_, auto)| auto == Some(id.as_str()))
+                        .map(|&(cid, _)| cid),
                 );
             }
         }
         if required.iter().any(|id| !self.original.contains_key(*id)) {
-            let snapshot = read_camera_features(self.device_id)?;
+            let snapshot = handle.read_features();
             for id in &required {
                 if let Some(value) = snapshot.get(*id) {
                     self.original
@@ -989,7 +977,6 @@ impl<'a> CameraOverrides<'a> {
                 }
             }
         }
-        let previous = |id: &str| self.original.get(id).cloned();
         let mut updates: LiveTelemetryMap = self
             .original
             .iter()
@@ -997,35 +984,26 @@ impl<'a> CameraOverrides<'a> {
                 !required.contains(id.as_str())
                     || (self.settings.contains_key(*id)
                         && !settings.contains_key(*id)
-                        && !schema.features.iter().any(|feature| {
-                            feature.auto_feature_id.as_deref() == Some(id.as_str())
-                                && settings.contains_key(&feature.id)
+                        && !links.iter().any(|&(cid, auto)| {
+                            auto == Some(id.as_str()) && settings.contains_key(cid)
                         }))
             })
             .map(|(id, value)| (id.clone(), value.clone()))
             .collect();
-        // Capture format choices are consumed by the capture session. Only readable hardware
-        // controls can be temporarily overridden and restored.
         for (id, value) in &settings {
-            if previous(id).is_some()
-                && schema.feature(id).is_some_and(|feature| {
-                    feature
-                        .auto_feature_id
-                        .as_deref()
-                        .is_none_or(|mode| previous(mode).is_some())
-                })
+            if self.original.contains_key(id)
+                && auto_of(id).is_none_or(|mode| self.original.contains_key(mode))
             {
                 updates.insert(id.clone(), value.clone());
             }
         }
-        apply_camera_features(self.device_id, &updates.into_iter().collect::<Vec<_>>())?;
+        handle.apply(&updates)?;
         self.original.retain(|id, _| required.contains(id.as_str()));
         self.settings = settings;
         Ok(())
     }
 }
 
-#[cfg(all(feature = "capture", any(target_os = "linux", windows)))]
 impl Drop for CameraOverrides<'_> {
     fn drop(&mut self) {
         if let Err(error) = self.replace(LiveTelemetryMap::new()) {

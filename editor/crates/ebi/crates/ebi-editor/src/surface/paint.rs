@@ -1,106 +1,118 @@
 use super::Editor;
-use crate::{
-    CaretHighlights, DisplayText, FindControl, LintSeverity, byte_at_utf16, utf16_at_byte,
-};
+use crate::{DisplayText, FindControl, LintSeverity, context::ByteHighlights};
 use ebi_core::code::Highlight;
 use ika::{
-    draw::{self, Corners, FillRule, StrokeOptions},
+    draw::{self, Corners},
     gpu::canvas::Canvas,
+    portable_text::{PreparedParagraph, TextPaint},
 };
 use ika_fonts::{
     Font,
     portable::{self, LayoutOptions},
 };
-use nori::scrollbar::{Axis, HOVER_HIT_SIZE, Scrollbar, ScrollbarState};
-use panko::{Affine2, Color, Vec2};
+use nori::surface::ika_rect;
+use nori::{
+    scrollbar::{Axis, Scrollbar},
+    slider,
+};
+use nori_theme::{Colors as Theme, ResolvedTheme, Theme as _};
+use panko::{Color, Vec2};
 use panko_geometry::Rect;
 use parley::{
     Affinity, BoundingBox, Cluster, Layout, LayoutContext, StyleProperty,
     editing::{Cursor, Selection},
     style::OverflowWrap,
 };
-use shrimply_cross_ui_theme::{DARK, LIGHT, Theme};
 use std::{cell::RefCell, ops::Range, sync::OnceLock};
 
 const INSET: f32 = 8.0;
 const FOLD_WIDTH: f32 = 16.0;
-const FONT_SIZE: f32 = 13.0;
+
 const CARET_WIDTH: f32 = 1.25;
-const SUGGESTION_HEIGHT: f32 = 23.0;
-const MAX_VISIBLE_SUGGESTIONS: usize = 5;
+
 const ROUNDING: f32 = 6.0;
 const OUTLINE_BUDGET: usize = 8 * 1024 * 1024;
 
-fn box_rect(bounds: Rect) -> draw::Rect {
-    draw::rect([bounds.left(), bounds.top(), bounds.right(), bounds.bottom()])
+struct CanvasGuard<'a>(&'a Canvas);
+impl Drop for CanvasGuard<'_> {
+    fn drop(&mut self) {
+        self.0.restore();
+    }
+}
+fn save(
+    canvas: &Canvas,
+    clip: Option<(draw::Rect, Corners)>,
+    offset: Option<Vec2>,
+) -> CanvasGuard<'_> {
+    canvas.save();
+    if let Some((rect, corners)) = clip {
+        canvas.clip_rect(rect, corners);
+    }
+    if let Some(offset) = offset {
+        canvas.translate(offset);
+    }
+    CanvasGuard(canvas)
 }
 
-fn layout_rect(bounds: BoundingBox) -> Rect {
+fn layout_rect(b: BoundingBox) -> Rect {
     Rect::from_min_max(
-        Vec2::new(bounds.x0 as f32, bounds.y0 as f32),
-        Vec2::new(bounds.x1 as f32, bounds.y1 as f32),
+        Vec2::new(b.x0 as f32, b.y0 as f32),
+        Vec2::new(b.x1 as f32, b.y1 as f32),
     )
 }
-
 fn fill(canvas: &Canvas, bounds: Rect, color: Color) {
-    canvas.rect(box_rect(bounds), Corners::Round(0.), color);
+    canvas.rect(ika_rect(bounds), Corners::SQUARE, color);
 }
-
 fn fill_outline(canvas: &Canvas, bounds: Rect, radius: f32, color: Color) {
-    canvas.stroke(
-        &draw::rounded_rect(box_rect(bounds.expand(-0.5)), radius),
-        color,
-        StrokeOptions::default().with_line_width(1.),
-    );
+    canvas.border(ika_rect(bounds), radius, 1., color);
 }
-
+fn caret_box(layout: &Layout<Color>, byte: usize, width: f32) -> Rect {
+    layout_rect(Cursor::from_byte_index(layout, byte, Affinity::Downstream).geometry(layout, width))
+}
+fn byte_boxes(layout: &Layout<Color>, range: Range<usize>) -> impl Iterator<Item = Rect> {
+    let a = Cursor::from_byte_index(layout, range.start, Affinity::Downstream);
+    let b = Cursor::from_byte_index(layout, range.end, Affinity::Upstream);
+    Selection::new(a, b)
+        .geometry(layout)
+        .into_iter()
+        .map(|(r, _)| layout_rect(r))
+}
 fn range_boxes(
     layout: &Layout<Color>,
     display: &DisplayText,
     range: Range<usize>,
 ) -> impl Iterator<Item = Rect> {
-    let range = display.range(range);
-    let a = Cursor::from_byte_index(
-        layout,
-        byte_at_utf16(&display.text, range.start),
-        Affinity::Downstream,
-    );
-    let b = Cursor::from_byte_index(
-        layout,
-        byte_at_utf16(&display.text, range.end),
-        Affinity::Upstream,
-    );
-    Selection::new(a, b)
-        .geometry(layout)
-        .into_iter()
-        .map(|(rect, _)| layout_rect(rect))
+    byte_boxes(layout, display.range_bytes(range))
+}
+fn fill_boxes(canvas: &Canvas, boxes: impl Iterator<Item = Rect>, color: Color) {
+    for rect in boxes {
+        fill(canvas, rect, color);
+    }
 }
 
 fn draw_context(
     canvas: &Canvas,
     layout: &Layout<Color>,
     display: &DisplayText,
-    highlights: CaretHighlights<'_>,
+    highlights: ByteHighlights<'_>,
     theme: Theme,
 ) {
-    let line_at = |source, after| {
-        let offset = byte_at_utf16(&display.text, display.offset(source, after));
-        layout
-            .lines()
-            .find(|line| line.text_range().contains(&offset))
+    let line_at = |source| {
+        let byte = display.offset_bytes(source, true);
+        Cluster::from_byte_index(layout, byte).map(|c| c.line())
     };
     for (index, guide) in highlights.guides.iter().enumerate() {
-        let (Some(first), Some(last)) = (
-            line_at(guide.body.start, true),
-            line_at(guide.body.end - 1, true),
-        ) else {
+        let (Some(first), Some(last)) = (line_at(guide.body.start), line_at(guide.body.end - 1))
+        else {
             continue;
         };
         let x = range_boxes(layout, display, guide.indent.clone())
             .last()
             .map_or(0., Rect::right);
-        let top = first.metrics().block_min_coord;
-        let bottom = last.metrics().block_max_coord;
+        let (top, bottom) = (
+            first.metrics().block_min_coord,
+            last.metrics().block_max_coord,
+        );
         let alpha = if highlights.active_guide == Some(index) {
             0.42
         } else {
@@ -113,15 +125,15 @@ fn draw_context(
         );
     }
     for range in highlights.occurrences {
-        for rect in range_boxes(layout, display, range.clone()) {
-            fill(canvas, rect, theme.accent_bg.alpha_multiply(0.24));
-        }
+        fill_boxes(
+            canvas,
+            range_boxes(layout, display, range.clone()),
+            theme.accent_bg.alpha_multiply(0.24),
+        );
     }
-    if let Some(pair) = highlights.brackets {
-        for range in pair {
-            for rect in range_boxes(layout, display, range.clone()) {
-                fill_outline(canvas, rect, 0., theme.accent_bg.alpha_multiply(0.85));
-            }
+    for range in highlights.brackets.into_iter().flatten() {
+        for rect in range_boxes(layout, display, range.clone()) {
+            fill_outline(canvas, rect, 0., theme.accent_bg.alpha_multiply(0.85));
         }
     }
 }
@@ -131,7 +143,7 @@ fn code_layout(
     highlights: &[Highlight],
     width: Option<f32>,
     palette: Theme,
-    dark: bool,
+    size: f32,
 ) -> Layout<Color> {
     static FONT: OnceLock<Font> = OnceLock::new();
     thread_local! {
@@ -146,7 +158,7 @@ fn code_layout(
     });
     let text = String::from(source) + "\u{200b}";
     let options = LayoutOptions {
-        size: FONT_SIZE,
+        size,
         width,
         overflow_wrap: width.map(|_| OverflowWrap::Anywhere),
         max_bytes: text.len(),
@@ -155,20 +167,20 @@ fn code_layout(
         .with_borrow_mut(|scratch| {
             portable::layout_with(scratch, font, &text, options, |style| {
                 style.push_default(StyleProperty::Brush(palette.view_fg));
+                style.push_default(StyleProperty::LineHeight(parley::LineHeight::Absolute(
+                    (size * 1.4).round(),
+                )));
                 for span in highlights {
-                    let color = match span.kind.as_ref() {
+                    // Tree-sitter refines token kinds, e.g. function.method or type.builtin.
+                    let color = match span.kind.split('.').next().unwrap() {
                         "keyword" => palette.accent_purple_standalone,
                         "function" | "tag" => palette.accent_blue_standalone,
                         "variable" | "property" => palette.accent_teal_standalone,
-                        "type" => palette.accent_pink_standalone,
-                        "number" => palette.accent_orange_standalone,
+                        "type" | "constructor" => palette.accent_pink_standalone,
+                        "number" | "constant" | "boolean" => palette.accent_orange_standalone,
                         "string" => palette.accent_green_standalone,
-                        "comment" => palette.accent_slate_standalone,
+                        "comment" | "inlay" => palette.accent_slate_standalone,
                         "unused" => palette.view_fg.alpha_multiply(0.45),
-                        "inlay" => {
-                            let [r, g, b] = DisplayText::inlay_color(dark);
-                            Color::from_rgb8(r, g, b)
-                        }
                         _ => continue,
                     };
                     style.push(StyleProperty::Brush(color), span.start..span.end);
@@ -178,119 +190,178 @@ fn code_layout(
         .expect("shape native editor text")
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
-pub(super) struct GlyphKey {
-    font: u64,
-    face: u32,
-    id: u32,
-    size: u32,
-    color: [u32; 4],
+fn label_layout(text: &str, color: Color, palette: Theme, size: f32) -> Layout<Color> {
+    code_layout(
+        text,
+        &[],
+        None,
+        Theme {
+            view_fg: color,
+            ..palette
+        },
+        size,
+    )
 }
-
-pub(super) struct GlyphBitmap {
-    bitmap: ika::gpu::canvas::Bitmap,
-    origin: [i32; 2],
-}
-
-pub(super) type GlyphCache =
-    shrimply_resource_pipeline::cache::Cache<GlyphKey, Option<GlyphBitmap>>;
 
 fn draw_layout(
     canvas: &Canvas,
     layout: &Layout<Color>,
     visible_y: Option<[f32; 2]>,
-    cache: &mut GlyphCache,
 ) -> Result<(), String> {
-    let scale = canvas.pixel_scale().max_element().max(1.);
-    portable::visit_runs(layout, visible_y, OUTLINE_BUDGET, |color, drawing| {
-        match drawing {
-            portable::GlyphDrawing::Outline(outline) => {
-                canvas.fill(&draw::outline(outline), *color, FillRule::NonZero);
-            }
-            portable::GlyphDrawing::Raster(glyph) => {
-                let key = GlyphKey {
-                    font: glyph.font.data.id(),
-                    face: glyph.font.index,
-                    id: glyph.id,
-                    size: (glyph.size * scale).to_bits(),
-                    color: color.to_array().map(f32::to_bits),
-                };
-                let saved = if let Some(saved) = cache.get(&key) {
-                    saved
-                } else {
-                    let mut bytes = 0;
-                    let raster = glyph.rasterize(scale, color.to_array())?;
-                    let saved = raster
-                        .map(|raster| {
-                            bytes = raster.pixels.len();
-                            Ok::<_, String>(GlyphBitmap {
-                                origin: raster.origin,
-                                bitmap: ika::gpu::canvas::Bitmap::from_premultiplied(
-                                    raster.size,
-                                    raster.pixels,
-                                )?,
-                            })
-                        })
-                        .transpose()?;
-                    let saved = std::sync::Arc::new(saved);
-                    cache.insert(key, saved.clone(), bytes);
-                    saved
-                };
-                if let Some(raster) = saved.as_ref() {
-                    let [x, y] = glyph.position;
-                    let [left, top] = raster.origin.map(|side| side as f32 / scale);
-                    let [width, height] = raster.bitmap.size().map(|side| side as f32 / scale);
-                    let bounds =
-                        draw::rect([x + left, y + top, x + left + width, y + top + height]);
-                    canvas.image(bounds, &raster.bitmap, 1.);
-                }
-            }
+    PreparedParagraph::draw_styled(
+        canvas,
+        layout,
+        &mut Default::default(),
+        visible_y,
+        OUTLINE_BUDGET,
+    )
+}
+
+fn draw_label(
+    canvas: &Canvas,
+    text: &str,
+    color: Color,
+    theme: Theme,
+    size: f32,
+    pos: impl FnOnce(&Layout<Color>) -> Vec2,
+) -> Result<(), String> {
+    let label = label_layout(text, color, theme, size);
+    let _g = save(canvas, None, Some(pos(&label)));
+    draw_layout(canvas, &label, None)
+}
+
+pub(super) struct LineNumber {
+    layout: Layout<Color>,
+    glyphs: RefCell<Option<PreparedParagraph>>,
+    visible: bool,
+}
+
+pub struct Signature {
+    code_len: usize,
+    text: Box<str>,
+    width: f32,
+    layout: Layout<Color>,
+}
+
+impl Signature {
+    pub fn size(&self) -> Vec2 {
+        Vec2::new(self.layout.full_width().ceil(), self.layout.height().ceil())
+    }
+    pub fn draw(&self, canvas: &Canvas, bounds: Rect) -> Result<(), String> {
+        self.draw_active(canvas, bounds, 0..0, Color::TRANSPARENT, 0.)
+    }
+
+    /// Highlight a UTF-8 byte range using the actual shaped parameter geometry.
+    pub fn draw_active(
+        &self,
+        canvas: &Canvas,
+        bounds: Rect,
+        range: Range<usize>,
+        color: Color,
+        offset: f32,
+    ) -> Result<(), String> {
+        let _guard = save(
+            canvas,
+            Some((ika_rect(bounds), Corners::SQUARE)),
+            Some(bounds.min),
+        );
+        canvas.translate(Vec2::new(0., -offset));
+        if !range.is_empty() && self.text.get(range.clone()).is_some() {
+            fill_boxes(canvas, byte_boxes(&self.layout, range), color);
         }
-        Ok(())
-    })
+        draw_layout(
+            canvas,
+            &self.layout,
+            Some([offset, offset + bounds.height()]),
+        )
+    }
 }
 
 impl Editor {
-    fn palette(&self) -> Theme {
-        if self.dark { DARK } else { LIGHT }
-    }
-
-    fn code_inset(&self) -> f32 {
-        if self.is_script() { 0.0 } else { INSET }
-    }
-
-    fn code_origin(&self) -> Vec2 {
-        Vec2::new(self.gutter_width + self.code_inset(), self.code_inset())
-            - Vec2::from_array(self.scroll)
-    }
-
-    pub fn viewport(&mut self, width: f32, height: f32, dark: bool) {
-        self.surface_height = height;
-        let height = (height - self.find_panel_height()).max(0.);
-        let resized = self.width != width || self.height != height;
-        if self.width != width || self.dark != dark || (resized && self.is_script()) {
-            self.width = width;
-            self.dark = dark;
-            self.layout = None;
+    /// Reuse the document grammar and current type metrics without editing the buffer.
+    pub fn signature(&mut self, text: &str, code_len: usize, width: f32) -> &Signature {
+        // A signature, completion documentation and a hover may all be visible.
+        if let Some(i) = self
+            .signatures
+            .iter()
+            .position(|s| s.text.as_ref() == text && s.width == width && s.code_len == code_len)
+        {
+            self.signatures[i..].rotate_left(1);
+        } else {
+            if self.signatures.len() == 3 {
+                self.signatures.remove(0);
+            }
+            let syntax = self.buffer.syntax(&text[..code_len], "signature");
+            let theme = Theme {
+                view_fg: self.theme.dropdown_style().foreground,
+                ..self.theme.colors
+            };
+            let layout = code_layout(text, &syntax.highlights, Some(width), theme, self.font_size);
+            self.signatures.push(Signature {
+                code_len,
+                text: text.into(),
+                width,
+                layout,
+            });
         }
-        self.height = height;
+        self.signatures.last().unwrap()
+    }
+
+    fn vbar_width(&self, overflows: bool) -> f32 {
+        if !self.is_script() || overflows {
+            slider::hit_size(self.theme.scrollbar_layout())
+        } else {
+            0.0
+        }
+    }
+    pub(super) fn code_origin(&self) -> Vec2 {
+        Vec2::new(self.gutter_width + INSET, INSET)
+            - Vec2::from_array(
+                self.scroll_axes
+                    .each_ref()
+                    .map(|a| a.displaced_offset(self.theme.scroll_behavior())),
+            )
+    }
+
+    pub fn themed_viewport(
+        &mut self,
+        width: f32,
+        height: f32,
+        theme: ResolvedTheme,
+        font_size: f32,
+    ) {
+        if self.theme.style != theme.style {
+            for axis in &mut self.scroll_axes {
+                let offset = axis.offset;
+                axis.reset();
+                axis.offset = offset;
+            }
+        }
+        let height = height.max(0.);
+        let resized = self.width != width || self.height != height;
+        let epoch = portable::epoch();
+        let restyle = self.theme.colors != theme.colors
+            || self.font_size != font_size
+            || self.font_epoch != epoch;
+        let reflow = self.word_wrap()
+            && (self.width != width
+                || (self.is_script() && self.height != height)
+                || self.theme.style != theme.style);
+        (self.width, self.height, self.theme, self.font_size) = (width, height, theme, font_size);
+        if restyle {
+            self.font_epoch = epoch;
+            self.line_numbers.clear();
+            self.signatures.clear();
+            self.layout = None;
+        } else if reflow && self.layout.is_some() && self.layout_revision == self.buffer.revision()
+        {
+            self.reflow();
+        }
         if resized && self.focused() && width > 0.0 && height > 0.0 {
             self.reveal_caret();
         } else {
             self.scroll(0.0, 0.0);
         }
-    }
-
-    pub fn prepare_canvas(&mut self, size: [u32; 2], scale: f32, dark: bool) -> Canvas {
-        let [width, height] = size;
-        self.viewport(width as f32 / scale, height as f32 / scale, dark);
-        let canvas = Canvas::new(size);
-        canvas.transform(Affine2::from_scale(Vec2::splat(scale)));
-        canvas
-    }
-
-    pub fn draw(&mut self, canvas: &Canvas) -> Result<(), String> {
-        self.draw_with_inline(canvas, None)
     }
 
     pub fn inline_visible(&mut self, text: &str) -> bool {
@@ -301,243 +372,330 @@ impl Editor {
         let [width, height] = self.scroll_extents().0;
         let caret = self.code_caret_rect();
         let first = text.lines().next().unwrap_or_default();
-        let indent = first
+        let indent: usize = first
             .chars()
-            .take_while(|ch| ch.is_whitespace())
-            .map(|ch| if ch == '\t' { 4 } else { 1 })
-            .sum::<usize>();
+            .take_while(|c| c.is_whitespace())
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum();
         !first.trim().is_empty()
             && caret.left() >= 0.
-            && caret.left() + (indent + 1) as f32 * FONT_SIZE <= width
+            && caret.left() + (indent + 1) as f32 * self.font_size <= width
             && caret.top() >= 0.
             && caret.bottom() <= height
     }
 
-    pub fn draw_with_inline(&mut self, canvas: &Canvas, ghost: Option<&str>) -> Result<(), String> {
-        canvas.save();
-        canvas.translate(Vec2::new(0., self.find_panel_height()));
-        let result = self.draw_code(canvas, ghost);
-        canvas.restore();
-        result?;
-        if self.buffer.find_visible() {
-            self.draw_find(canvas)?;
+    pub fn draw(
+        &mut self,
+        canvas: &Canvas,
+        ghost: Option<&str>,
+        caret_alpha: f32,
+        underlap: f32,
+    ) -> Result<bool, String> {
+        let animating = self.draw_content(canvas, ghost, caret_alpha, underlap)?;
+        if let Some(bounds) = self.find_bounds() {
+            let style = self.theme.dropdown_style();
+            let corners = Corners::Round(style.radius);
+            canvas.rect(ika_rect(bounds), corners, style.surface);
+            for &(y, spread, blur, alpha) in style.shadows {
+                canvas.offset_shadow(
+                    ika_rect(bounds),
+                    corners,
+                    Vec2::new(0., y),
+                    spread,
+                    blur,
+                    Color::<f32>::BLACK.alpha_multiply(alpha),
+                );
+            }
+            fill_outline(canvas, bounds, style.radius, style.border);
+            self.draw_find(canvas, caret_alpha, |bounds, text, color, size| {
+                draw_label(canvas, text, color, self.theme.colors, size, |l| {
+                    bounds.center() - 0.5 * Vec2::new(l.full_width(), l.height())
+                })
+            })?;
         }
-        Ok(())
+        Ok(animating)
     }
 
-    fn draw_code(&mut self, canvas: &Canvas, ghost: Option<&str>) -> Result<(), String> {
-        let theme = self.palette();
-        let inset = self.code_inset();
-        if inset > 0.0 {
+    /// Hosts that apply scroll stretch draw only the document in that layer.
+    pub fn draw_content(
+        &mut self,
+        canvas: &Canvas,
+        ghost: Option<&str>,
+        caret_alpha: f32,
+        underlap: f32,
+    ) -> Result<bool, String> {
+        let animating = self.tick();
+        self.draw_code(canvas, ghost, caret_alpha, underlap)?;
+        Ok(animating)
+    }
+
+    fn draw_code(
+        &mut self,
+        canvas: &Canvas,
+        ghost: Option<&str>,
+        caret_alpha: f32,
+        underlap: f32,
+    ) -> Result<(), String> {
+        let theme = self.theme.colors;
+        if !self.is_script() {
             fill(
                 canvas,
                 Rect::from_xywh(0., 0., self.width, self.height),
                 theme.view_bg,
             );
         }
-        let selection = self.buffer.selection_utf16();
-        let composition = self.buffer.composition_utf16();
+        let composition = self
+            .buffer
+            .core
+            .composition
+            .as_ref()
+            .map(|c| c.range.clone());
         let (viewport, _) = self.scroll_extents();
         let origin = self.code_origin();
         let caret = (self.focused() && !self.find_focus).then(|| self.code_caret_rect());
         let definition = self
             .hover_pointer
-            .filter(|pointer| pointer.modifiers.control)
-            .and_then(|pointer| self.display_glyph_offset_at_utf16(pointer.x, pointer.y))
-            .and_then(|offset| self.buffer.definition_link(offset));
-        canvas.save();
-        canvas.clip_rect(
-            draw::rect([0., 0., viewport[0], viewport[1]]),
-            Corners::Round(0.),
+            .filter(|p| p.modifiers.primary())
+            .and_then(|p| self.display_glyph_byte_at(p.sample.position.x, p.sample.position.y))
+            .and_then(|byte| self.buffer.definition_source_range(byte));
+        let vp_guard = save(
+            canvas,
+            Some((
+                draw::rect([0., -underlap, viewport[0], viewport[1]]),
+                Corners::SQUARE,
+            )),
+            None,
         );
         if let Some(caret) = caret {
             fill(
                 canvas,
                 Rect::from_xywh(0., caret.top(), viewport[0], caret.height()),
-                theme.view_fg.alpha_multiply(0.045),
+                theme
+                    .accent_bg
+                    .alpha_multiply(if theme.dark { 0.13 } else { 0.065 }),
             );
         }
-        canvas.save();
-        canvas.clip_rect(
-            draw::rect([
-                self.gutter_width.min(viewport[0]),
-                0.,
-                viewport[0],
-                viewport[1],
-            ]),
-            Corners::Round(0.),
+        if self.gutter_width > 0. {
+            fill(
+                canvas,
+                Rect::from_xywh(0., -underlap, self.gutter_width, viewport[1] + underlap),
+                theme.view_fg.alpha_multiply(0.032),
+            );
+        }
+        let code_clip = Rect::from_min_max(
+            Vec2::new(self.gutter_width.min(viewport[0]), -underlap),
+            Vec2::from_array(viewport),
         );
-        canvas.save();
-        canvas.translate(origin);
-        let marks = self
-            .buffer
-            .presentation()
-            .2
-            .filter_map(|mark| {
-                let color = match mark.severity {
-                    LintSeverity::Error => theme.error,
-                    LintSeverity::Warning => theme.warning,
-                    LintSeverity::Unused => return None,
-                };
-                Some((mark.range.clone(), color))
-            })
-            .collect::<Vec<_>>();
+        let code_guard = save(canvas, Some((ika_rect(code_clip), Corners::SQUARE)), None);
+        let origin_guard = save(canvas, None, Some(origin));
+        self.buffer.context();
+        self.buffer.display();
+        let buffer = &self.buffer;
+        let display = buffer.display.as_ref().expect("editor display");
         let layout = self.layout.as_ref().expect("editor layout");
-        let matches = if self.buffer.find_visible() {
-            let display = self.buffer.display();
-            let mut lines = layout.lines().filter(|line| {
-                line.metrics().block_max_coord + origin.y >= 0.
-                    && line.metrics().block_min_coord + origin.y <= viewport[1]
-            });
-            let visible = lines.next().map(|first| {
-                let range =
-                    first.text_range().start..lines.next_back().unwrap_or(first).text_range().end;
-                let source =
-                    |byte: usize| display.source_offset(utf16_at_byte(&display.text, byte));
-                source(range.start)..source(range.end)
-            });
-            visible.map_or_else(Vec::new, |range| self.buffer.find_marks(range).collect())
+        draw_context(canvas, layout, display, buffer.resolve_highlights(), theme);
+        let visible = if buffer.find_visible() {
+            let mut lines =
+                portable::visible_lines(layout, Some([-origin.y, viewport[1] - origin.y]));
+            lines.next().map(|first| {
+                let (last, len) = (lines.last().unwrap_or(first), display.text.len());
+                display.source_byte(first.text_range().start.min(len))
+                    ..display.source_byte(last.text_range().end.min(len))
+            })
         } else {
-            Vec::new()
+            None
         };
-        let (display, highlights) = self.buffer.display_context();
-        draw_context(canvas, layout, display, highlights, theme);
-        if !matches
-            .iter()
-            .any(|(range, active)| *active && range == &selection)
-        {
-            for rect in range_boxes(layout, display, selection) {
-                fill(canvas, rect, theme.accent_bg.alpha_multiply(0.32));
+        let matches = visible
+            .into_iter()
+            .flat_map(|range| buffer.find_marks_bytes(range));
+        for cursor in buffer.core.selections() {
+            let selection = cursor.range();
+            if selection.is_empty() || matches.clone().any(|(r, active)| active && r == selection) {
+                continue;
             }
+            fill_boxes(
+                canvas,
+                range_boxes(layout, display, selection),
+                theme
+                    .accent_bg
+                    .alpha_multiply(if self.focused() { 0.28 } else { 0.14 }),
+            );
         }
         for (range, active) in matches {
-            let alpha = if active { 0.55 } else { 0.26 };
-            let color = theme.accent_orange_standalone.alpha_multiply(alpha);
+            let color =
+                theme
+                    .accent_orange_standalone
+                    .alpha_multiply(if active { 0.55 } else { 0.26 });
             if range.is_empty() {
-                let byte = byte_at_utf16(&display.text, display.offset(range.start, false));
-                let caret = Cursor::from_byte_index(layout, byte, Affinity::Downstream);
-                fill(canvas, layout_rect(caret.geometry(layout, 2.)), color);
+                fill(
+                    canvas,
+                    caret_box(layout, display.offset_bytes(range.start, false), 2.),
+                    color,
+                );
             } else {
                 for rect in range_boxes(layout, display, range) {
-                    fill(canvas, rect, color);
+                    canvas.rect(ika_rect(rect), Corners::Round(2.), color);
+                    if active {
+                        fill_outline(canvas, rect, 2., theme.accent_orange_standalone);
+                    }
                 }
             }
         }
-        let drawn = draw_layout(
+        PreparedParagraph::draw_styled(
             canvas,
             layout,
-            Some([-origin.y, viewport[1] - origin.y]),
             &mut self.glyphs,
-        );
-        let underlines = marks
-            .into_iter()
-            .chain(definition.map(|range| (range, theme.accent_blue_standalone)))
-            .chain(composition.map(|range| (range, theme.accent_blue_standalone)));
-        for (range, color) in underlines {
+            Some([-origin.y - underlap, viewport[1] - origin.y]),
+            OUTLINE_BUDGET,
+        )?;
+        let visible_code = code_clip.translated(-origin);
+        for mark in buffer.cached_diagnostics() {
+            let color = match mark.severity {
+                LintSeverity::Error => theme.error,
+                LintSeverity::Warning => theme.warning,
+                LintSeverity::Unused => continue,
+            };
+            for rect in range_boxes(layout, display, mark.bytes.clone()) {
+                if let Some((clip, path)) = super::math::squiggle(rect, visible_code) {
+                    let _guard = save(canvas, Some((ika_rect(clip), Corners::SQUARE)), None);
+                    canvas.stroke(&path, color, draw::StrokeOptions::default());
+                }
+            }
+        }
+        for range in definition.into_iter().chain(composition) {
             for rect in range_boxes(layout, display, range) {
                 fill(
                     canvas,
                     Rect::from_xywh(rect.left(), rect.bottom() - 1., rect.width().max(2.), 1.),
-                    color,
+                    theme.accent_blue_standalone,
                 );
             }
         }
-        canvas.restore();
-        let mut inline_drawn = Ok(());
+        if caret.is_some() {
+            for cursor in &buffer.core.secondary {
+                let byte = display.offset_bytes(cursor.caret, false);
+                fill(
+                    canvas,
+                    caret_box(layout, byte, CARET_WIDTH),
+                    theme.accent_bg.alpha_multiply(caret_alpha),
+                );
+            }
+        }
+        drop(origin_guard);
         if let Some(caret) = caret {
             if let Some(ghost) = ghost {
                 let (first, rest) = ghost.split_once('\n').unwrap_or((ghost, ""));
-                let theme = Theme {
-                    view_fg: theme.view_fg.alpha_multiply(0.45),
-                    ..theme
-                };
+                let color = theme.view_fg.alpha_multiply(0.45);
                 for (text, offset) in [
                     (first, Vec2::new(caret.left(), caret.top())),
                     (rest, Vec2::new(origin.x, caret.bottom())),
                 ] {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let label = code_layout(text, &[], None, theme, self.dark);
-                    canvas.save();
-                    canvas.translate(offset);
-                    inline_drawn = draw_layout(
-                        canvas,
-                        &label,
-                        Some([-offset.y, viewport[1] - offset.y]),
-                        &mut self.glyphs,
-                    );
-                    canvas.restore();
-                    if inline_drawn.is_err() {
-                        break;
+                    if !text.is_empty() {
+                        let _g = save(canvas, None, Some(offset));
+                        draw_layout(
+                            canvas,
+                            &label_layout(text, color, theme, self.font_size),
+                            Some([-offset.y, viewport[1] - offset.y]),
+                        )?;
                     }
                 }
             }
-            fill(canvas, caret, theme.view_fg);
+            fill(canvas, caret, theme.accent_bg.alpha_multiply(caret_alpha));
         }
-        canvas.restore();
-        let gutter_drawn = self.draw_gutter(
+        drop(code_guard);
+        self.draw_gutter(
             canvas,
             origin.y,
-            viewport[1],
+            -underlap..viewport[1],
             theme,
-            caret.map(|rect| rect.center().y),
-        );
-        canvas.restore();
-        drawn?;
-        inline_drawn?;
-        gutter_drawn?;
-        for (bar, indicator) in self.scrollbars().into_iter().zip(&self.indicators) {
-            if let Some(bar) = bar {
-                nori::scrollbar::draw_indicator(bar, indicator, |shape| canvas.rounded_rect(shape));
+            caret.map(|r| r.center().y),
+        )?;
+        drop(vp_guard);
+        Ok(())
+    }
+
+    pub fn draw_indicators(
+        &mut self,
+        canvas: &Canvas,
+        mut redraw_at: impl FnMut(nori::animation::Instant),
+    ) -> bool {
+        let pointer = self.hover_pointer.map(|p| p.sample.position);
+        let mut animating = false;
+        for (bar, indicator) in self.scrollbars().into_iter().zip(&mut self.indicators) {
+            let frame = indicator.frame(bar, pointer);
+            animating |= frame.animating;
+            frame.paint(canvas, &self.theme);
+            if let Some(at) = indicator.fade_deadline() {
+                redraw_at(at);
             }
         }
-        if self.focused()
-            && let Some((popup, first, count)) = self.completion_layout()
-            && let Some((candidates, selected)) = self.buffer.completion()
+        animating
+    }
+
+    pub fn popup_room(&self, caret: Rect, width: f32) -> Rect {
+        let mut room = Rect::from_xywh(0., 0., self.width, self.height);
+        if let Some(panel) = self.find_bounds()
+            && caret.left() + width > panel.left()
         {
-            let corners = Corners::Round(ROUNDING);
-            let bounds = box_rect(popup);
-            canvas.rect(bounds, corners, theme.popover_bg);
-            fill_outline(canvas, popup, ROUNDING, theme.sidebar_border);
-            canvas.save();
-            canvas.clip_rect(bounds, corners);
-            for (row, candidate) in candidates[first..first + count].iter().enumerate() {
-                let top = popup.top() + row as f32 * SUGGESTION_HEIGHT;
-                let foreground = if first + row == selected {
-                    fill(
-                        canvas,
-                        Rect::from_xywh(popup.left(), top, popup.width(), SUGGESTION_HEIGHT),
-                        theme.accent_bg,
-                    );
-                    theme.accent_fg
-                } else {
-                    theme.popover_fg
-                };
-                let label = code_layout(
-                    &candidate.name,
-                    &[],
-                    None,
-                    Theme {
-                        view_fg: foreground,
-                        ..theme
-                    },
-                    self.dark,
-                );
-                canvas.save();
-                canvas.translate(Vec2::new(
-                    popup.left() + INSET,
-                    top + (SUGGESTION_HEIGHT - label.height()) / 2.,
-                ));
-                let result = draw_layout(canvas, &label, None, &mut self.glyphs);
-                canvas.restore();
-                if let Err(error) = result {
-                    canvas.restore();
-                    return Err(error);
-                }
+            if self.find_bottom {
+                room.max.y = panel.top() - 4.;
+            } else {
+                room.min.y = panel.bottom() + 4.;
             }
-            canvas.restore();
         }
+        room
+    }
+
+    /// Standalone canvas hosts lack the component tree that draws Nori's menu.
+    pub fn draw_completion(&mut self, canvas: &Canvas) -> Result<(), String> {
+        let previous = self.completion_popup.take();
+        if !self.focused() || self.find_focus || self.buffer.completion().is_none() {
+            return Ok(());
+        }
+        let caret = self.caret_rect();
+        const WIDTH: f32 = 240.;
+        let mut room = self.popup_room(caret, WIDTH);
+        room.min.x = self.gutter_width;
+        let (items, selected) = self.buffer.completion().unwrap();
+        let row = self.theme.dropdown_style().row_height;
+        let layout = super::MenuLayout {
+            width: WIDTH,
+            row_height: row,
+            padding: 0.,
+            header: 0.,
+            max_rows: 5,
+        };
+        let Some(menu) = layout
+            .place(room, caret, previous, selected, items.len())
+            .filter(|_| self.text_bounds().contains(caret.center()))
+        else {
+            self.buffer.dismiss_completion();
+            return Ok(());
+        };
+        let popup = menu.bounds;
+        let theme = self.theme.colors;
+        let corners = Corners::Round(ROUNDING);
+        let bounds = ika_rect(popup);
+        canvas.rect(bounds, corners, theme.popover_bg);
+        fill_outline(canvas, popup, ROUNDING, theme.sidebar_border);
+        let _guard = save(canvas, Some((bounds, corners)), None);
+        for (i, item) in items[menu.visible()].iter().enumerate() {
+            let top = popup.top() + i as f32 * row;
+            let fg = if menu.first + i == selected {
+                fill(
+                    canvas,
+                    Rect::from_xywh(popup.left(), top, popup.width(), row),
+                    theme.accent_bg,
+                );
+                theme.accent_fg
+            } else {
+                theme.popover_fg
+            };
+            draw_label(canvas, &item.name, fg, theme, self.font_size, |l| {
+                Vec2::new(popup.left() + INSET, top + (row - l.height()) / 2.)
+            })?;
+        }
+        self.completion_popup = Some(menu);
         Ok(())
     }
 
@@ -545,139 +703,134 @@ impl Editor {
         &mut self,
         canvas: &Canvas,
         origin_y: f32,
-        height: f32,
+        visible: Range<f32>,
         theme: Theme,
         caret_y: Option<f32>,
     ) -> Result<(), String> {
         if self.gutter_width == 0. {
             return Ok(());
         }
-        let fold_width = if self.gutter.fold_controls {
-            FOLD_WIDTH
-        } else {
-            0.
-        };
-        let label_right = self.gutter_width - fold_width - INSET;
+        let label_right = self.gutter_width - FOLD_WIDTH - INSET;
         let layout = self.layout.as_ref().expect("editor layout");
         let rows = self.buffer.gutter_lines();
-        for line in layout.lines() {
-            let metrics = line.metrics();
-            let top = metrics.block_min_coord + origin_y;
-            let bottom = metrics.block_max_coord + origin_y;
-            if bottom <= 0. {
+        for line in portable::visible_lines(
+            layout,
+            Some([visible.start - origin_y, visible.end - origin_y]),
+        ) {
+            let m = line.metrics();
+            let (top, bottom) = (m.block_min_coord + origin_y, m.block_max_coord + origin_y);
+            if bottom <= visible.start {
                 continue;
             }
-            if top >= height {
+            if top >= visible.end {
                 break;
             }
-            let Ok(index) =
-                rows.binary_search_by_key(&line.text_range().start, |row| row.display_byte)
+            let Ok(index) = rows.binary_search_by_key(&line.text_range().start, |r| r.display_byte)
             else {
                 continue;
             };
             let row = rows[index];
-            if self.gutter.line_numbers {
-                let label = code_layout(
-                    &row.number.to_string(),
-                    &[],
-                    None,
-                    Theme {
-                        view_fg: theme.view_fg.alpha_multiply(
-                            if caret_y.is_some_and(|y| (top..bottom).contains(&y)) {
-                                0.8
-                            } else {
-                                0.48
-                            },
-                        ),
-                        ..theme
-                    },
-                    self.dark,
-                );
-                canvas.save();
-                canvas.translate(Vec2::new(
-                    label_right - label.full_width(),
-                    metrics.baseline + origin_y
-                        - label
-                            .lines()
-                            .next()
-                            .expect("line number layout")
-                            .metrics()
-                            .baseline,
-                ));
-                let result = draw_layout(canvas, &label, None, &mut self.glyphs);
-                canvas.restore();
-                result?;
-            }
-            if self.gutter.fold_controls
-                && let Some(folded) = row.folded
+            let color = if caret_y.is_some_and(|y| (top..bottom).contains(&y)) {
+                theme.view_fg
+            } else {
+                theme
+                    .view_fg
+                    .alpha_multiply(self.theme.palette().dim_opacity)
+            };
+            let label = self
+                .line_numbers
+                .entry(row.number)
+                .or_insert_with(|| LineNumber {
+                    layout: code_layout(&row.number.to_string(), &[], None, theme, self.font_size),
+                    glyphs: RefCell::default(),
+                    visible: false,
+                });
+            label.visible = true;
+            let baseline = label
+                .layout
+                .get(0)
+                .expect("line number layout")
+                .metrics()
+                .baseline;
+            let offset = Vec2::new(
+                label_right - label.layout.full_width(),
+                m.baseline + origin_y - baseline,
+            );
             {
-                let center = Vec2::new(self.gutter_width - fold_width / 2., (top + bottom) / 2.);
+                let _guard = save(canvas, None, Some(offset));
+                PreparedParagraph::draw(
+                    &label.layout,
+                    &label.glyphs,
+                    canvas,
+                    color,
+                    TextPaint::All,
+                    OUTLINE_BUDGET,
+                )?;
+            }
+            if let Some(folded) = row.folded {
+                let center = Vec2::new(self.gutter_width - FOLD_WIDTH / 2., (top + bottom) / 2.);
                 let offsets = if folded {
                     [[-2., -3.], [1., 0.], [-2., 3.]]
                 } else {
                     [[-3., -1.5], [0., 1.5], [3., -1.5]]
                 };
-                let [first, middle, last] =
-                    offsets.map(|offset| (center + Vec2::from_array(offset)).to_array().into());
-                let mut path = draw::Path::builder();
-                path.begin(first);
-                path.line_to(middle);
-                path.line_to(last);
-                path.end(false);
                 canvas.stroke(
-                    &path.build(),
+                    &draw::polyline(&offsets.map(|o| center + Vec2::from_array(o)), false),
                     theme.view_fg.alpha_multiply(0.6),
-                    StrokeOptions::default().with_line_width(1.25),
+                    draw::stroke_options(1.25),
                 );
             }
         }
+        self.line_numbers
+            .retain(|_, label| std::mem::take(&mut label.visible));
         Ok(())
     }
 
     pub(super) fn gutter_fold_at(&mut self, x: f32, y: f32) -> Option<(usize, bool)> {
         self.layout();
-        if !self.gutter.fold_controls
-            || !(self.gutter_width - FOLD_WIDTH..self.gutter_width).contains(&x)
+        if !(self.gutter_width - FOLD_WIDTH..self.gutter_width).contains(&x)
             || !(0.0..self.height).contains(&y)
         {
             return None;
         }
         let y = y - self.code_origin().y;
-        let layout = self.layout.as_ref().expect("editor layout");
-        let start = layout
-            .lines()
-            .find(|line| {
-                let metrics = line.metrics();
-                (metrics.block_min_coord..metrics.block_max_coord).contains(&y)
-            })?
+        let start = portable::visible_lines(self.layout.as_ref()?, Some([y, y]))
+            .find(|line| y < line.metrics().block_max_coord)?
             .text_range()
             .start;
         let rows = self.buffer.gutter_lines();
-        let row = rows[rows
-            .binary_search_by_key(&start, |row| row.display_byte)
-            .ok()?];
+        let row = rows[rows.binary_search_by_key(&start, |r| r.display_byte).ok()?];
         Some((row.number, row.folded?))
     }
 
-    fn find_query_bounds(&self) -> Rect {
-        let (_, [x, y, w, h]) = self
-            .buffer
-            .find_panel(self.width.into())
-            .first()
-            .copied()
-            .unwrap_or((FindControl::Query, [0., 0., 0., 0.]));
-        Rect::from_xywh(x as f32, y as f32, w as f32, h as f32)
+    fn find_fields(&self) -> impl Iterator<Item = (bool, Rect)> {
+        self.find_panel()
+            .into_iter()
+            .flat_map(|panel| panel.controls())
+            .filter_map(|(c, bounds)| {
+                matches!(c, FindControl::Query | FindControl::Replacement)
+                    .then_some((c == FindControl::Replacement, bounds))
+            })
     }
 
-    fn query_layout(&self, bounds: Rect) -> (Layout<Color>, Vec2) {
-        let field = self.buffer.find_input();
-        let query = field.map_or("", |field| field.source());
-        let caret = field.map_or(0, |field| field.caret_byte());
-        let layout = code_layout(query, &[], None, self.palette(), self.dark);
-        let caret = Cursor::from_byte_index(&layout, caret, Affinity::Downstream);
-        let scroll = (layout_rect(caret.geometry(&layout, CARET_WIDTH)).right()
-            - (bounds.width() - 10.))
-            .max(0.);
+    fn active_query_layout(&self) -> (Layout<Color>, Vec2) {
+        let bounds = self
+            .find_fields()
+            .find(|(r, _)| *r == self.buffer.find.replace_focus)
+            .map_or(Rect::from_xywh(0., 0., 0., 0.), |(_, bounds)| bounds);
+        self.query_layout(bounds, self.buffer.find_field())
+    }
+
+    fn query_layout(&self, bounds: Rect, field: &crate::TextCore) -> (Layout<Color>, Vec2) {
+        let layout = code_layout(
+            &field.source,
+            &[],
+            None,
+            self.theme.colors,
+            self.font_size.min(bounds.height() * 0.5).max(1.),
+        );
+        let scroll =
+            (caret_box(&layout, field.caret, CARET_WIDTH).right() - (bounds.width() - 10.)).max(0.);
         let origin = Vec2::new(
             bounds.left() + 5. - scroll,
             bounds.top() + (bounds.height() - layout.height()) / 2.,
@@ -685,179 +838,251 @@ impl Editor {
         (layout, origin)
     }
 
-    pub(super) fn find_offset(&self, x: f32) -> usize {
-        let (layout, origin) = self.query_layout(self.find_query_bounds());
-        let byte =
-            Cursor::from_point(&layout, (x - origin.x).max(0.), layout.height() / 2.).index();
-        utf16_at_byte(
-            self.buffer.find_input().map_or("", |field| field.source()),
-            byte,
-        )
+    pub(super) fn find_offset_byte(&self, x: f32) -> usize {
+        let (layout, origin) = self.active_query_layout();
+        Cursor::from_point(&layout, (x - origin.x).max(0.), layout.height() / 2.)
+            .index()
+            .min(self.buffer.find_field().source.len())
     }
 
-    fn draw_find(&mut self, canvas: &Canvas) -> Result<(), String> {
-        let theme = self.palette();
+    /// Draw controls on the host-provided popover surface, outside scroll effects.
+    pub fn draw_find(
+        &self,
+        canvas: &Canvas,
+        caret_alpha: f32,
+        label: impl Fn(Rect, &str, Color, f32) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(panel) = self.find_panel() else {
+            return Ok(());
+        };
+        let theme = self.theme.colors;
+        let style = self.theme.dropdown_style();
         let state = self.buffer.find_state();
-        fill(
+        let scale = panel.scale;
+        let radius = style.row_radius.min(ROUNDING) * scale;
+        let rounded = Corners::Round(radius);
+        let hover = self
+            .hover_pointer
+            .and_then(|p| panel.hit(p.sample.position));
+        let _clip = save(
             canvas,
-            Rect::from_xywh(0., 0., self.width, self.find_panel_height()),
-            theme.popover_bg,
+            Some((ika_rect(panel.bounds), Corners::Round(style.radius))),
+            None,
         );
-        for (control, [x, y, w, h]) in self.buffer.find_panel(self.width.into()) {
-            let bounds = Rect::from_xywh(x as f32, y as f32, w as f32, h as f32);
-            let rounded = Corners::Round(ROUNDING);
-            if matches!(control, FindControl::Query) {
-                canvas.rect(box_rect(bounds), rounded, theme.view_bg);
-                let (layout, origin) = self.query_layout(bounds);
-                canvas.save();
-                canvas.clip_rect(box_rect(bounds), rounded);
-                canvas.translate(origin);
-                if self.find_focus && self.focused() {
-                    if let Some(field) = self.buffer.find_input() {
-                        let anchor = Cursor::from_byte_index(
-                            &layout,
-                            byte_at_utf16(field.source(), field.anchor_utf16()),
-                            Affinity::Downstream,
-                        );
-                        let caret = Cursor::from_byte_index(
-                            &layout,
-                            field.caret_byte(),
-                            Affinity::Downstream,
-                        );
-                        for (rect, _) in Selection::new(anchor, caret).geometry(&layout) {
-                            fill(
-                                canvas,
-                                layout_rect(rect),
-                                theme.accent_bg.alpha_multiply(0.38),
-                            );
-                        }
-                        fill(
+        for (control, bounds) in panel.controls() {
+            let hovered = hover == Some(control) && control.enabled(&state);
+            if matches!(control, FindControl::Query | FindControl::Replacement) {
+                let replacement = matches!(control, FindControl::Replacement);
+                let focused = self.find_focus
+                    && self.focused()
+                    && self.buffer.find.replace_focus == replacement;
+                let invalid = !replacement && state.invalid_pattern;
+                let field = if replacement {
+                    &self.buffer.find.replacement
+                } else {
+                    &self.buffer.find.field
+                };
+                canvas.rect(
+                    ika_rect(bounds),
+                    rounded,
+                    theme.view_bg.alpha_multiply(0.88),
+                );
+                let (layout, origin) = self.query_layout(bounds, field);
+                let guard = save(canvas, Some((ika_rect(bounds), rounded)), Some(origin));
+                if focused {
+                    let sel = field.selection();
+                    if !sel.is_empty() {
+                        fill_boxes(
                             canvas,
-                            layout_rect(caret.geometry(&layout, CARET_WIDTH)),
-                            theme.view_fg,
+                            byte_boxes(&layout, sel),
+                            theme.accent_bg.alpha_multiply(0.38),
                         );
                     }
-                }
-                let result = if state.query.is_empty() {
-                    let label = code_layout(
-                        control.label(),
-                        &[],
-                        None,
-                        Theme {
-                            view_fg: theme.view_fg.alpha_multiply(0.55),
-                            ..theme
-                        },
-                        self.dark,
-                    );
-                    draw_layout(canvas, &label, None, &mut self.glyphs)
-                } else {
-                    draw_layout(canvas, &layout, None, &mut self.glyphs)
-                };
-                canvas.restore();
-                result?;
-                if state.invalid_pattern || self.find_focus && self.focused() {
-                    fill_outline(
+                    fill(
                         canvas,
-                        bounds,
-                        ROUNDING,
-                        if state.invalid_pattern {
-                            theme.error
-                        } else {
-                            theme.accent_bg
-                        },
+                        caret_box(&layout, field.caret, CARET_WIDTH),
+                        theme.view_fg.alpha_multiply(caret_alpha),
                     );
                 }
+                if field.source.is_empty() {
+                    draw_layout(
+                        canvas,
+                        &label_layout(
+                            control.label(),
+                            theme.view_fg.alpha_multiply(0.55),
+                            theme,
+                            self.font_size.min(13. * scale),
+                        ),
+                        None,
+                    )?;
+                } else {
+                    draw_layout(canvas, &layout, None)?;
+                }
+                drop(guard);
+                let border = if invalid {
+                    theme.error
+                } else if focused {
+                    theme.accent_bg
+                } else {
+                    style
+                        .foreground
+                        .alpha_multiply(if hovered { 0.32 } else { 0.15 })
+                };
+                canvas.border(
+                    ika_rect(bounds),
+                    radius,
+                    if focused { 1.5 } else { 1. },
+                    border,
+                );
                 continue;
             }
-            if control.pressed(&state) == Some(true) {
-                canvas.rect(
-                    box_rect(bounds),
-                    rounded,
-                    theme.accent_bg.alpha_multiply(0.24),
-                );
-            }
-            let enabled = control.enabled(&state);
-            let (text, color) = if matches!(control, FindControl::Status) {
-                (
-                    state.status.as_str(),
-                    if state.invalid_pattern {
-                        theme.error
+            use FindControl::*;
+            let selected = control.pressed(&state) == Some(true) && control != ToggleReplace;
+            let pressed = self.find_press.is_some_and(|(c, _)| c == control) && hovered;
+            if control != Status && (selected || hovered || matches!(control, Replace | ReplaceAll))
+            {
+                let color = if selected {
+                    theme.accent_bg.alpha_multiply(if pressed {
+                        0.44
+                    } else if hovered {
+                        0.32
                     } else {
-                        theme.view_fg.alpha_multiply(0.68)
-                    },
-                )
+                        0.21
+                    })
+                } else {
+                    style.foreground.alpha_multiply(if pressed {
+                        0.18
+                    } else if hovered {
+                        0.11
+                    } else {
+                        0.055
+                    })
+                };
+                canvas.rect(ika_rect(bounds.expand(-scale)), rounded, color);
+            }
+            let color = if control == Status && (state.invalid_pattern || state.count == 0) {
+                theme.error
+            } else if selected {
+                theme.accent_blue_standalone
             } else {
-                (
-                    control.symbol(),
-                    theme
-                        .view_fg
-                        .alpha_multiply(if enabled { 1. } else { 0.35 }),
-                )
+                style
+                    .foreground
+                    .alpha_multiply(if !control.enabled(&state) {
+                        0.33
+                    } else if control == Status {
+                        0.72
+                    } else {
+                        1.
+                    })
             };
-            let label = code_layout(
-                text,
-                &[],
-                None,
-                Theme {
-                    view_fg: color,
-                    ..theme
-                },
-                self.dark,
-            );
-            canvas.save();
-            canvas.clip_rect(box_rect(bounds), rounded);
-            canvas.translate(Vec2::new(
-                bounds.left() + ((bounds.width() - label.width()) / 2.).max(0.),
-                bounds.top() + (bounds.height() - label.height()) / 2.,
-            ));
-            let result = draw_layout(canvas, &label, None, &mut self.glyphs);
-            canvas.restore();
-            result?;
+            let center = bounds.center();
+            let stroke = |points: &[Vec2]| {
+                canvas.stroke(
+                    &draw::polyline(points, false),
+                    color,
+                    draw::stroke_options(1.5 * scale),
+                );
+            };
+            let x = Vec2::X * (4. * scale);
+            let y = Vec2::Y * (4. * scale);
+            match control {
+                ToggleReplace => {
+                    let (axis, tip) = if state.replace_visible {
+                        (x, y * 0.5)
+                    } else {
+                        (y, x * 0.5)
+                    };
+                    stroke(&[center - axis - tip, center + tip, center + axis - tip]);
+                }
+                Previous | Next => {
+                    let y = if control == Previous { -y } else { y };
+                    let end = center + 1.4 * y;
+                    stroke(&[center - 1.4 * y, end]);
+                    stroke(&[end - x - y, end, end + x - y]);
+                }
+                Close => {
+                    stroke(&[center - x - y, center + x + y]);
+                    stroke(&[center + x - y, center - x + y]);
+                }
+                _ => {
+                    let counter;
+                    let (text, size) = match control {
+                        Status if state.status.len() > 11 && state.count > 0 => {
+                            counter = format!("{}/{}", state.current.unwrap_or(0), state.count);
+                            (counter.as_str(), 11_f32.min(120. / counter.len() as f32))
+                        }
+                        Status => (state.short_status(), 11.),
+                        ReplaceAll if panel.stacked => ("All", 12.),
+                        Replace | ReplaceAll => (control.label(), 12.),
+                        _ => (control.symbol(), 13.),
+                    };
+                    let _clip = save(canvas, Some((ika_rect(bounds), rounded)), None);
+                    label(bounds, text, color, size * scale)?;
+                    if control == WholeWord {
+                        let start = center + 2. * y;
+                        stroke(&[start - 2. * x, start + 2. * x]);
+                    }
+                }
+            }
         }
         Ok(())
     }
 
+    pub fn glyph_at(&mut self, x: f32, y: f32) -> Option<usize> {
+        self.display_glyph_offset_at_utf16(x, y)
+    }
+
+    pub fn input_rect(&mut self, utf16: usize) -> Rect {
+        self.input_box(crate::byte_at_utf16(self.input_text(), utf16))
+    }
+
     pub fn caret_rect(&mut self) -> Rect {
+        self.input_box(self.active_core().caret)
+    }
+
+    fn input_box(&mut self, byte: usize) -> Rect {
         if self.find_focus {
-            let (layout, origin) = self.query_layout(self.find_query_bounds());
-            let caret =
-                Cursor::from_byte_index(&layout, self.input().caret_byte(), Affinity::Downstream);
-            layout_rect(caret.geometry(&layout, CARET_WIDTH)).translated(origin)
+            let (layout, origin) = self.active_query_layout();
+            caret_box(&layout, byte, CARET_WIDTH).translated(origin)
         } else {
-            self.code_caret_rect()
-                .translated(Vec2::new(0., self.find_panel_height()))
+            self.code_box(byte)
         }
     }
 
     pub(super) fn code_caret_rect(&mut self) -> Rect {
-        self.layout();
-        let index = self.buffer.caret_utf16();
-        let display = self.buffer.display();
-        let byte = byte_at_utf16(&display.text, display.offset(index, false));
-        let layout = self.layout.as_ref().expect("editor layout");
-        let caret = Cursor::from_byte_index(layout, byte, Affinity::Downstream);
-        layout_rect(caret.geometry(layout, CARET_WIDTH)).translated(self.code_origin())
+        self.code_box(self.buffer.core.caret)
     }
 
-    pub fn offset_at_utf16(&mut self, x: f32, y: f32) -> usize {
-        if self.find_focus {
-            return self.find_offset(x);
-        }
-        self.code_offset_at_utf16(x, y - self.find_panel_height())
+    fn code_box(&mut self, caret: usize) -> Rect {
+        self.layout();
+        let byte = self.buffer.display().offset_bytes(caret, false);
+        caret_box(
+            self.layout.as_ref().expect("editor layout"),
+            byte,
+            CARET_WIDTH,
+        )
+        .translated(self.code_origin())
     }
 
     pub(super) fn code_offset_at_utf16(&mut self, x: f32, y: f32) -> usize {
         self.layout();
         let point = Vec2::new(x.max(self.gutter_width), y) - self.code_origin();
-        let byte = Cursor::from_point(self.layout(), point.x.max(0.), point.y.max(0.)).index();
+        let byte = Cursor::from_point(
+            self.layout.as_ref().expect("editor layout"),
+            point.x.max(0.),
+            point.y.max(0.),
+        )
+        .index();
         let display = self.buffer.display();
-        let offset = display.source_offset(utf16_at_byte(&display.text, byte));
-        self.buffer.clamp_utf16(offset)
+        display
+            .source_utf16
+            .utf16_at_byte(display.source_byte(byte.min(display.text.len())))
     }
 
-    pub(super) fn display_glyph_offset_at_utf16(&mut self, x: f32, y: f32) -> Option<usize> {
+    fn display_glyph_byte_at(&mut self, x: f32, y: f32) -> Option<usize> {
         let (viewport, _) = self.scroll_extents();
         if x < self.gutter_width
+            || self.over_find(Vec2::new(x, y))
             || !Rect::from_min_size(Vec2::ZERO, Vec2::from_array(viewport))
                 .contains(Vec2::new(x, y))
         {
@@ -865,184 +1090,188 @@ impl Editor {
         }
         let point = Vec2::new(x, y) - self.code_origin();
         let (cluster, _) = Cluster::from_point_exact(self.layout.as_ref()?, point.x, point.y)?;
-        let byte = cluster.text_range().start;
-        Some(utf16_at_byte(&self.buffer.display().text, byte))
+        Some(cluster.text_range().start)
     }
 
-    pub fn hover_text(&mut self, x: f32, y: f32) -> Option<String> {
-        if y >= 0. && y < self.find_panel_height() {
-            return self
-                .find_hit(x, y)
-                .map(|control| match control {
-                    FindControl::Status => self.buffer.find_state().status,
-                    _ => control.label().into(),
-                })
-                .filter(|text| !text.is_empty());
-        }
-        if let Some((_, folded)) = self.gutter_fold_at(x, y - self.find_panel_height()) {
-            return Some(if folded { "Unfold" } else { "Fold" }.into());
-        }
-        let offset = self.display_glyph_offset_at_utf16(x, y - self.find_panel_height())?;
-        self.buffer
-            .hover_display_utf16(offset)
-            .map(|hover| hover.text())
+    pub(super) fn display_glyph_offset_at_utf16(&mut self, x: f32, y: f32) -> Option<usize> {
+        let byte = self.display_glyph_byte_at(x, y)?;
+        Some(self.buffer.display().display_utf16.utf16_at_byte(byte))
     }
 
     pub(super) fn layout(&mut self) -> &Layout<Color> {
         let revision = self.buffer.revision();
         if self.layout.is_none() || self.layout_revision != revision {
-            let palette = self.palette();
-            let inset = (2.0 * self.code_inset()).max(CARET_WIDTH);
-            let script = self.is_script();
-            let wrap = self.word_wrap();
-            let fold_width = if self.gutter.fold_controls {
-                FOLD_WIDTH
-            } else {
-                0.
-            };
-            self.gutter_width = fold_width;
-            if self.gutter.line_numbers {
-                let last = self
-                    .buffer
-                    .gutter_lines()
-                    .last()
-                    .expect("source line")
-                    .number;
-                let digits = "0".repeat(last.ilog10() as usize + 1);
-                self.gutter_width +=
-                    code_layout(&digits, &[], None, palette, self.dark).full_width() + INSET * 2.;
-            }
-            let width = self.width - self.gutter_width;
+            let palette = self.theme.colors;
+            let last = self
+                .buffer
+                .gutter_lines()
+                .last()
+                .expect("source line")
+                .number;
+            let digits = "0".repeat(last.ilog10() as usize + 1);
+            self.gutter_width = self.marker_width
+                + FOLD_WIDTH
+                + code_layout(&digits, &[], None, palette, self.font_size).full_width()
+                + INSET * 2.;
+            let width = self.word_wrap().then(|| self.wrap_width(false));
             let display = self.buffer.display();
-            let layout = |gutter: f32| {
-                let width = wrap.then(|| (width - gutter - inset).max(1.0));
-                code_layout(
-                    &display.text,
-                    &display.highlights,
-                    width,
-                    palette,
-                    self.dark,
-                )
-            };
-            self.layout = Some(if script {
-                let full_width = layout(0.0);
-                if wrap && full_width.height().ceil() > self.height {
-                    layout(HOVER_HIT_SIZE)
-                } else {
-                    full_width
-                }
-            } else {
-                layout(HOVER_HIT_SIZE)
-            });
+            self.layout = Some(code_layout(
+                &display.text,
+                &display.highlights,
+                width,
+                palette,
+                self.font_size,
+            ));
+            self.fit_scrollbar();
             self.layout_revision = revision;
         }
         self.layout.as_ref().expect("editor layout")
     }
 
-    pub(super) fn scroll_extents(&mut self) -> ([f32; 2], [f32; 2]) {
-        let width = self.width;
-        let height = self.height;
-        let script = self.is_script();
-        let wrap = self.word_wrap();
-        let inset = 2.0 * self.code_inset();
+    fn wrap_width(&self, overflow: bool) -> f32 {
+        (self.width - self.gutter_width - self.vbar_width(overflow) - 2. * INSET).max(1.)
+    }
+
+    fn reflow(&mut self) {
+        let width = self.wrap_width(false);
+        self.layout
+            .as_mut()
+            .expect("editor layout")
+            .break_all_lines(Some(width));
+        self.fit_scrollbar();
+    }
+
+    fn fit_scrollbar(&mut self) {
+        self.glyphs = Default::default();
+        if self.is_script() && self.word_wrap() {
+            let width = self.wrap_width(true);
+            let layout = self.layout.as_mut().expect("editor layout");
+            if layout.height().ceil() + 2. * INSET > self.height {
+                layout.break_all_lines(Some(width));
+            }
+        }
+    }
+
+    pub fn scroll_extents(&mut self) -> ([f32; 2], [f32; 2]) {
+        let (width, height, wrap, inset) = (self.width, self.height, self.word_wrap(), 2.0 * INSET);
         let paragraph = self.layout();
-        let content_height = if script {
-            paragraph.height().ceil()
-        } else {
-            paragraph.height() + inset
-        };
-        let content_width = paragraph.full_width() + inset.max(CARET_WIDTH) + self.gutter_width;
-        let height_with_horizontal_bar = (height - HOVER_HIT_SIZE).max(0.0);
-        let height_without_vertical_bar = if !wrap && content_width > width {
-            height_with_horizontal_bar
+        let content_height = paragraph.height().ceil() + inset;
+        let content_width = paragraph.full_width() + inset + self.gutter_width;
+        let h_with_bar = (height - slider::hit_size(self.theme.scrollbar_layout())).max(0.0);
+        let h_no_vbar = if !wrap && content_width > width {
+            h_with_bar
         } else {
             height
         };
-        let viewport_width = if !script || content_height > height_without_vertical_bar {
-            (width - HOVER_HIT_SIZE).max(0.0)
-        } else {
-            width
-        };
-        // Wrapped lines may have trailing glyph advances beyond the line-break width.
-        let content_width = if wrap { viewport_width } else { content_width };
-        let viewport_height = if content_width > viewport_width {
-            height_with_horizontal_bar
+        let vp_w = (width - self.vbar_width(content_height > h_no_vbar)).max(0.0);
+        let content_width = if wrap { vp_w } else { content_width };
+        let vp_h = if content_width > vp_w {
+            h_with_bar
         } else {
             height
         };
-        (
-            [viewport_width, viewport_height],
-            [content_width, content_height],
-        )
+        ([vp_w, vp_h], [content_width, content_height])
     }
 
     pub(super) fn scrollbars(&mut self) -> [Option<Scrollbar>; 2] {
         let (viewport, content) = self.scroll_extents();
-        let palette = self.palette();
         [Axis::Horizontal, Axis::Vertical].map(|axis| {
-            let (index, width, height) = match axis {
+            let (i, w, h) = match axis {
                 Axis::Horizontal => (0, viewport[0], self.height),
                 Axis::Vertical => (1, self.width, viewport[1]),
             };
-            let bar = Scrollbar {
+            (content[i] > viewport[i]).then(|| Scrollbar {
                 axis,
-                layout: Default::default(),
-                bounds: Rect::from_xywh(0.0, 0.0, width, height),
-                content_length: f64::from(content[index]),
-                viewport_length: f64::from(viewport[index]),
-                value: f64::from(self.scroll[index]),
-                color: palette.view_fg,
-                outline_color: palette.scrollbar_outline,
-                state: ScrollbarState {
-                    expansion: self.indicators[index].expansion(),
-                    active: self
-                        .scroll_press
-                        .is_some_and(|(owner, _, _)| owner == index),
-                },
-            };
-            (content[index] > viewport[index]).then_some(bar)
+                layout: self.theme.scrollbar_layout(),
+                bounds: Rect::from_xywh(0.0, 0.0, w, h),
+                content_length: f64::from(content[i]),
+                viewport_length: f64::from(viewport[i]),
+                value: f64::from(self.scroll_axes[i].offset),
+                state: slider::idle_state(),
+            })
         })
     }
 
-    pub(super) fn reveal_caret(&mut self) {
+    pub fn reveal_caret(&mut self) {
         if self.height <= 0.0 || self.width <= 0.0 {
             return;
         }
         let caret = self.code_caret_rect();
-        let (viewport, _) = self.scroll_extents();
-        let inset = self.code_inset();
+        let (vp, _) = self.scroll_extents();
         self.scroll(
-            (caret.right() - viewport[0] + inset).max(0.0)
-                + (caret.left() - self.gutter_width - inset).min(0.0),
-            (caret.bottom() - viewport[1] + inset).max(0.0) + (caret.top() - inset).min(0.0),
+            (caret.right() - vp[0] + INSET).max(0.0)
+                + (caret.left() - self.gutter_width - INSET).min(0.0),
+            (caret.bottom() - vp[1] + INSET).max(0.0) + (caret.top() - INSET).min(0.0),
         );
+        // Keep the selected match visible without changing text layout or
+        // translating the document on every open/close of the widget.
+        if let Some(panel) = self.find_bounds() {
+            let range = self
+                .buffer
+                .find
+                .active_match()
+                .filter(|r| *r == self.buffer.core.selection());
+            if self.find_focus && range.is_none() {
+                return;
+            }
+            let caret = self.code_caret_rect();
+            let other = panel.translated(Vec2::new(0., self.height - 2. * panel.center().y));
+            let overlaps = |bounds: Rect, rect: Rect| {
+                rect.min.cmplt(bounds.max).all() && bounds.min.cmplt(rect.max).all()
+            };
+            let mut covered = overlaps(panel, caret);
+            let mut alternate_covered = overlaps(other, caret);
+            if let Some(range) = range {
+                let origin = self.code_origin();
+                let layout = self.layout.as_ref().expect("editor layout");
+                for rect in range_boxes(layout, self.buffer.display(), range) {
+                    let rect = rect.translated(origin);
+                    covered |= overlaps(panel, rect);
+                    alternate_covered |= overlaps(other, rect);
+                }
+            }
+            // Stay put between Next/Previous clicks unless the match
+            // would be covered and the other corner is free.
+            if covered && !alternate_covered {
+                self.find_bottom = !self.find_bottom;
+            }
+        }
     }
 
-    pub(super) fn completion_at(&mut self, x: f32, y: f32) -> Option<usize> {
-        let (bounds, first, _) = self.completion_layout()?;
-        bounds
-            .contains(Vec2::new(x, y))
-            .then(|| first + ((y - bounds.top()) / SUGGESTION_HEIGHT) as usize)
+    pub fn text_cursor(&mut self, point: Vec2) -> bool {
+        if self.scroll_press.is_some() {
+            return false;
+        }
+        if self.over_find(point) {
+            return self.find_fields().any(|(_, bounds)| bounds.contains(point));
+        }
+        if self
+            .completion_popup
+            .is_some_and(|menu| menu.bounds.contains(point))
+        {
+            return false;
+        }
+        let [left, _, right, bottom] = self.selection_viewport();
+        (left..right).contains(&point.x) && point.y >= 0. && point.y < bottom
     }
 
-    fn completion_layout(&mut self) -> Option<(Rect, usize, usize)> {
-        let (items, selected) = self.buffer.completion()?;
-        let len = items.len();
-        let caret = self.code_caret_rect();
-        let above = caret.top().max(0.0);
-        let below = (self.height - caret.bottom()).max(0.0);
-        let rows = ((above.max(below) / SUGGESTION_HEIGHT) as usize)
-            .clamp(1, MAX_VISIBLE_SUGGESTIONS)
-            .min(len);
-        let first = selected.saturating_sub(rows - 1).min(len - rows);
-        let height = (rows as f32 * SUGGESTION_HEIGHT).min(self.height);
-        let width = self.width.clamp(1.0, 240.0);
-        let left = caret.left().min((self.width - width).max(0.0));
-        let top = if below >= height || below >= above {
-            caret.bottom().min((self.height - height).max(0.0))
-        } else {
-            (caret.top() - height).max(0.0)
-        };
-        Some((Rect::from_xywh(left, top, width, height), first, rows))
+    pub fn source_glyph(&mut self, point: Vec2) -> Option<usize> {
+        let byte = self.display_glyph_byte_at(point.x, point.y)?;
+        self.buffer.display().glyph_source_byte(byte)
+    }
+
+    /// Reserve a stable lane before the line numbers for host-provided markers.
+    pub fn set_marker_width(&mut self, width: f32) {
+        if self.marker_width != width {
+            self.marker_width = width;
+            self.layout = None;
+        }
+    }
+
+    pub fn text_bounds(&self) -> Rect {
+        Rect::from_min_max(
+            Vec2::new(self.gutter_width, 0.),
+            Vec2::new(self.width, self.height),
+        )
     }
 }

@@ -1,135 +1,85 @@
-use shrimply_editor_state::player_state;
-use shrimply_project_document::project::{
-    AlphaMaskShape, ItemAddress, Time, VideoItem, VisualAlphaMask, VisualAlphaMaskTarget,
-};
-use shrimply_property_model::timeline_value::{TimelineBase, TimelineValue};
+use shrimply_project_document::project::{AlphaMaskShape, VisualAlphaMask, VisualAlphaMaskTarget};
 
 use crate::{
-    ControlKind, InspectorControl, InspectorController, InspectorRuntime, InspectorSection,
-    InspectorTarget, LayeredState, NumberConstraint, NumberSpec,
+    InspectorController, InspectorRuntime, InspectorTarget, NumberSpec,
     item::{ControlPreviewFocus, PreviewFocusTarget},
+    present::{SectionBuilder, num},
 };
 
-pub const SHAPE_COMMIT: &str = "alpha-mask-shape";
-pub const INVERT_COMMIT: &str = "invert-alpha-mask";
-pub const VECTOR_COMMIT: &str = "visual-alpha-mask-vector";
-pub const SCALAR_COMMIT: &str = "visual-alpha-mask-scalar";
-pub const SHAPE_CHOICES: [(AlphaMaskShape, &str, &str); 3] = [
-    (AlphaMaskShape::Rectangle, "rectangle", "Rectangle"),
-    (AlphaMaskShape::Ellipse, "ellipse", "Ellipse"),
-    (AlphaMaskShape::Polygon, "polygon", "Polygon"),
-];
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct AlphaMaskPresentation {
-    pub active: bool,
-    pub section: InspectorSection,
-}
-
-pub fn presentation(
+pub(crate) fn attach(
+    mut item: crate::InspectorItem,
+    target: VisualAlphaMaskTarget,
     mask: Option<&VisualAlphaMask>,
     base: &str,
     owner_id: Option<uuid::Uuid>,
     preview_focus: ControlPreviewFocus,
     runtime: InspectorRuntime,
-) -> AlphaMaskPresentation {
+) -> crate::InspectorItem {
     let active = mask.is_some_and(|mask| mask.enabled);
-    let mut section = InspectorSection::default();
+    item.button_toggle = Some(crate::item::HeaderButtonToggle {
+        icon: "edit-select-all-symbolic",
+        active,
+        tooltip: "Mask",
+        activate: crate::document::InspectorToggleAction::AlphaMask(target),
+    });
     let Some(mask) = mask.filter(|mask| mask.enabled) else {
-        return AlphaMaskPresentation { active, section };
+        return item;
     };
 
-    section.add(
-        InspectorControl::new(ControlKind::Selector, format!("{base}/shape"), "Shape")
-            .value(
-                SHAPE_CHOICES
-                    .iter()
-                    .find_map(|(shape, value, _)| (*shape == mask.shape).then_some(*value))
-                    .expect("current alpha-mask shape must be a declared choice"),
-            )
-            .choices(
-                SHAPE_CHOICES
-                    .iter()
-                    .map(|(_, value, _)| (*value).to_string())
-                    .collect(),
-                SHAPE_CHOICES
-                    .iter()
-                    .map(|(_, _, label)| (*label).to_string())
-                    .collect(),
-            )
-            .immediate_commit(SHAPE_COMMIT),
+    let def = NumberSpec::default();
+    let pct = num(0.0, 100.0, 1.0, 1, "%");
+    let mut b = SectionBuilder::new(base, runtime).commits(
+        "visual-alpha-mask-scalar",
+        "visual-alpha-mask-vector",
+        "",
     );
-    section.add(
-        InspectorControl::new(ControlKind::Boolean, format!("{base}/invert"), "Invert")
-            .value(mask.invert.to_string())
-            .immediate_commit(INVERT_COMMIT),
-    );
-    section.add(vector_control(
-        format!("{base}/center"),
+    b.enum_choice(
+        "shape",
+        "Shape",
+        mask.shape,
+        &[
+            (AlphaMaskShape::Rectangle, "Rectangle"),
+            (AlphaMaskShape::Ellipse, "Ellipse"),
+            (AlphaMaskShape::Polygon, "Polygon"),
+        ],
+        "alpha-mask-shape",
+    )
+    .toggle("invert", "Invert", mask.invert, "invert-alpha-mask")
+    .vec2(
+        "center",
         "Center",
         &mask.center,
-        runtime,
-        ["X", "Y"],
-        NumberSpec {
-            drag_step: 0.01,
-            digits: 2,
-            unit: "x",
-            ..NumberSpec::default()
-        },
-    ));
-    section.add(vector_control(
-        format!("{base}/size"),
+        num(def.minimum, def.maximum, 0.01, 2, "x"),
+        false,
+    )
+    .vec2_prefixes(
+        "size",
         "Size",
         &mask.size,
-        runtime,
+        num(0.0, def.maximum, 0.01, 2, "x"),
         ["W", "H"],
-        NumberSpec {
-            minimum: 0.0,
-            drag_step: 0.01,
-            digits: 2,
-            unit: "x",
-            ..NumberSpec::default()
-        },
-    ));
-    section.add(scalar_control(
-        format!("{base}/rotation_degrees"),
+        false,
+    )
+    .f32_c(
+        "rotation_degrees",
         "Rotation",
         &mask.rotation_degrees,
-        runtime,
-        NumberSpec {
-            drag_step: 1.0,
-            digits: 1,
-            unit: "°",
-            ..NumberSpec::default()
-        },
-        1.0,
-        true,
-    ));
+        num(def.minimum, def.maximum, 1.0, 1, "°"),
+    );
     if mask.shape == AlphaMaskShape::Rectangle {
-        section.add(scalar_control(
-            format!("{base}/rounding"),
+        b.pct_f32(
+            "rounding",
             "Roundness",
             &mask.rounding,
-            runtime,
-            percent_spec(),
-            100.0,
-            false,
-        ));
+            pct,
+            Some((0.0, 1.0)),
+        );
     }
-    section.add(scalar_control(
-        format!("{base}/feather"),
-        "Feather",
-        &mask.feather,
-        runtime,
-        percent_spec(),
-        100.0,
-        false,
-    ));
-    if let Some(owner_id) = owner_id {
-        section.set_target(owner_id);
-    }
+    b.pct_f32("feather", "Feather", &mask.feather, pct, Some((0.0, 1.0)));
+    let mut section = b.finish(owner_id);
     section.set_preview_focus(preview_focus);
-    AlphaMaskPresentation { active, section }
+    item.section.controls.extend(section.controls);
+    item
 }
 
 pub fn preview_focus(
@@ -137,21 +87,20 @@ pub fn preview_focus(
     target: VisualAlphaMaskTarget,
     mask: bool,
 ) -> ControlPreviewFocus {
+    use shrimply_project_document::project as p;
     let (card_key, owner_id, facet) = match (target, mask) {
         (VisualAlphaMaskTarget::Compositing, true) => (
-            "compositing".to_string(),
+            "compositing".into(),
             item_id,
-            shrimply_project_document::project::COMPOSITING_ALPHA_MASK_PREVIEW_FACET,
+            p::COMPOSITING_ALPHA_MASK_PREVIEW_FACET,
         ),
-        (VisualAlphaMaskTarget::Compositing, false) => (
-            "compositing".to_string(),
-            item_id,
-            shrimply_project_document::project::ITEM_PREVIEW_FACET,
-        ),
+        (VisualAlphaMaskTarget::Compositing, false) => {
+            ("compositing".into(), item_id, p::ITEM_PREVIEW_FACET)
+        }
         (VisualAlphaMaskTarget::Modifier(id), true) => (
             format!("modifier:{id}"),
             id,
-            shrimply_project_document::project::MODIFIER_ALPHA_MASK_PREVIEW_FACET,
+            p::MODIFIER_ALPHA_MASK_PREVIEW_FACET,
         ),
         (VisualAlphaMaskTarget::Modifier(id), false) => (
             format!("modifier:{id}"),
@@ -168,225 +117,38 @@ pub fn preview_focus(
 }
 
 impl InspectorController {
-    pub fn alpha_mask_presentation(
-        &self,
-        target: &InspectorTarget,
-        mask_target: VisualAlphaMaskTarget,
-    ) -> Result<AlphaMaskPresentation, String> {
-        let project = self.project.borrow();
-        let address = video_address(target)?;
-        let item = project
-            .video_item(address)
-            .ok_or_else(|| "alpha-mask item is no longer available".to_string())?;
-        let (base, owner_id) = target_path(item, mask_target)?;
-        Ok(presentation(
-            item.alpha_mask(mask_target),
-            &base,
-            owner_id,
-            preview_focus(item.id, mask_target, true),
-            crate::model::target_runtime(&project, &self.player_state, target),
-        ))
-    }
-
     pub fn set_alpha_mask_enabled(
         &self,
         target: &InspectorTarget,
         mask_target: VisualAlphaMaskTarget,
         enabled: bool,
     ) -> Result<(), String> {
-        let mut project = self.project.borrow_mut();
-        let item = project
-            .video_item_mut(video_address(target)?)
-            .ok_or_else(|| "alpha-mask item is no longer available".to_string())?;
-        target_path(item, mask_target)?;
-        if enabled {
-            if let Some(mask) = item.alpha_mask_mut(mask_target) {
-                if mask.enabled {
-                    return Ok(());
-                }
-                mask.enabled = true;
-            } else if !item.set_alpha_mask(mask_target, Some(VisualAlphaMask::default())) {
-                return Err("alpha-mask target is no longer available".to_string());
+        let commit = if enabled {
+            "add-alpha-mask"
+        } else {
+            "remove-alpha-mask"
+        };
+        self.edit_video_item(target, commit, true, |item| {
+            if let VisualAlphaMaskTarget::Modifier(id) = mask_target
+                && !item.modifiers.iter().any(|m| m.id == id)
+            {
+                return Err("alpha-mask modifier is no longer available".into());
             }
-        } else if item.alpha_mask(mask_target).is_none() {
-            return Ok(());
-        } else if !item.set_alpha_mask(mask_target, None) {
-            return Err("alpha-mask target is no longer available".to_string());
-        }
-        shrimply_project_document::project::commit_edit(
-            &project,
             if enabled {
-                "add-alpha-mask"
-            } else {
-                "remove-alpha-mask"
-            },
-        );
-        drop(project);
-        player_state::refresh_project(
-            &self.player_state,
-            crate::refresh::target_change(target, None, true),
-        );
-        Ok(())
-    }
-
-    pub fn set_alpha_mask_shape(
-        &self,
-        target: &InspectorTarget,
-        mask_target: VisualAlphaMaskTarget,
-        shape: AlphaMaskShape,
-    ) -> Result<(), String> {
-        self.edit_alpha_mask(target, mask_target, SHAPE_COMMIT, |mask| {
-            if mask.shape == shape {
-                return false;
+                if let Some(mask) = item.alpha_mask_mut(mask_target) {
+                    if mask.enabled {
+                        return Ok(false);
+                    }
+                    mask.enabled = true;
+                } else if !item.set_alpha_mask(mask_target, Some(VisualAlphaMask::default())) {
+                    return Err("alpha-mask target is no longer available".into());
+                }
+            } else if item.alpha_mask(mask_target).is_none() {
+                return Ok(false);
+            } else if !item.set_alpha_mask(mask_target, None) {
+                return Err("alpha-mask target is no longer available".into());
             }
-            mask.shape = shape;
-            true
+            Ok(true)
         })
-    }
-
-    pub fn set_alpha_mask_inverted(
-        &self,
-        target: &InspectorTarget,
-        mask_target: VisualAlphaMaskTarget,
-        invert: bool,
-    ) -> Result<(), String> {
-        self.edit_alpha_mask(target, mask_target, INVERT_COMMIT, |mask| {
-            if mask.invert == invert {
-                return false;
-            }
-            mask.invert = invert;
-            true
-        })
-    }
-
-    fn edit_alpha_mask(
-        &self,
-        target: &InspectorTarget,
-        mask_target: VisualAlphaMaskTarget,
-        commit_name: &'static str,
-        edit: impl FnOnce(&mut VisualAlphaMask) -> bool,
-    ) -> Result<(), String> {
-        let mut project = self.project.borrow_mut();
-        let item = project
-            .video_item_mut(video_address(target)?)
-            .ok_or_else(|| "alpha-mask item is no longer available".to_string())?;
-        target_path(item, mask_target)?;
-        let mask = item
-            .alpha_mask_mut(mask_target)
-            .filter(|mask| mask.enabled)
-            .ok_or_else(|| "alpha mask is no longer enabled".to_string())?;
-        if !edit(mask) {
-            return Ok(());
-        }
-        shrimply_project_document::project::commit_edit(&project, commit_name);
-        drop(project);
-        player_state::refresh_project(
-            &self.player_state,
-            crate::refresh::target_change(target, None, true),
-        );
-        Ok(())
-    }
-}
-
-fn target_path(
-    item: &VideoItem,
-    target: VisualAlphaMaskTarget,
-) -> Result<(String, Option<uuid::Uuid>), String> {
-    match target {
-        VisualAlphaMaskTarget::Compositing => Ok(("/compositing/alpha_mask".to_string(), None)),
-        VisualAlphaMaskTarget::Modifier(id) => item
-            .modifiers
-            .iter()
-            .position(|modifier| modifier.id == id)
-            .map(|index| (format!("/modifiers/{index}/alpha_mask"), Some(id)))
-            .ok_or_else(|| "alpha-mask modifier is no longer available".to_string()),
-    }
-}
-
-fn video_address(target: &InspectorTarget) -> Result<&ItemAddress, String> {
-    let InspectorTarget::Item(address @ ItemAddress::Video { .. }) = target else {
-        return Err("alpha-mask target is not a video item".to_string());
-    };
-    Ok(address)
-}
-
-fn vector_control(
-    path: String,
-    label: &'static str,
-    timeline: &TimelineValue<panko::Vec2>,
-    runtime: InspectorRuntime,
-    prefixes: [&'static str; 2],
-    number: NumberSpec,
-) -> InspectorControl {
-    let value = timeline.value_at(runtime.local_time.unwrap_or(Time::ZERO));
-    InspectorControl::new(ControlKind::LayeredVector2, path.clone(), label)
-        .components(vec![value.x.to_string(), value.y.to_string()])
-        .number(number)
-        .width_characters(7)
-        .prefixes(prefixes)
-        .layered(path, LayeredState::from(timeline))
-        .timeline(
-            timeline.id,
-            crate::transform::vector_speed_graph(timeline, runtime),
-        )
-        .live_commit(VECTOR_COMMIT)
-        .timeline_commits(VECTOR_COMMIT, VECTOR_COMMIT)
-}
-
-fn scalar_control(
-    path: String,
-    label: &'static str,
-    timeline: &TimelineValue<f32>,
-    runtime: InspectorRuntime,
-    number: NumberSpec,
-    display_multiplier: f64,
-    rotating: bool,
-) -> InspectorControl {
-    let value = f64::from(timeline.value_at(runtime.local_time.unwrap_or(Time::ZERO)));
-    let graph = matches!(timeline.base, TimelineBase::Keyframes(_)).then(|| {
-        let mut graph = crate::transform::scalar_graph(timeline, value as f32, runtime)
-            .expect("keyframed alpha-mask scalar must have a graph");
-        graph
-            .points
-            .iter_mut()
-            .for_each(|point| point.value *= display_multiplier);
-        graph.segments.iter_mut().for_each(|segment| {
-            segment.start_value *= display_multiplier;
-            segment.end_value *= display_multiplier;
-        });
-        graph
-    });
-    let defaults = NumberSpec::default();
-    let constraint = NumberConstraint {
-        minimum: (number.minimum != defaults.minimum)
-            .then_some(number.minimum / display_multiplier),
-        maximum: (number.maximum != defaults.maximum)
-            .then_some(number.maximum / display_multiplier),
-        ..NumberConstraint::default()
-    };
-    let control = InspectorControl::new(ControlKind::LayeredNumber, path.clone(), label)
-        .value((value * display_multiplier).to_string())
-        .number(number)
-        .number_constraint(constraint)
-        .store_multiplier(display_multiplier.recip())
-        .width_characters(8)
-        .layered(path, LayeredState::from(timeline))
-        .timeline(timeline.id, graph)
-        .live_commit(SCALAR_COMMIT)
-        .timeline_commits(SCALAR_COMMIT, SCALAR_COMMIT);
-    if rotating {
-        control.rotating_icon("go-up-symbolic", 0.0)
-    } else {
-        control
-    }
-}
-
-fn percent_spec() -> NumberSpec {
-    NumberSpec {
-        minimum: 0.0,
-        maximum: 100.0,
-        drag_step: 1.0,
-        digits: 1,
-        unit: "%",
     }
 }

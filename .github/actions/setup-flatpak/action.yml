@@ -4,6 +4,9 @@ inputs:
   require-cache:
     description: Require exact release cache hits and log Cargo artifact reuse.
     default: 'false'
+  release-channel:
+    description: Release channel (tumbleweed or dev).
+    default: 'dev'
 outputs:
   target-key:
     description: Key for saving the successful Flatpak Cargo target.
@@ -28,58 +31,18 @@ runs:
           echo "FLATPAK_SDK=${sdk:?}//${branch:?}"
           echo "FLATPAK_LLVM_SDK=org.freedesktop.Sdk.Extension.llvm22//26.08"
           echo "FLATPAK_USER_DIR=${RUNNER_TEMP}/shrimply-flatpak-user"
-          echo "FLATPAK_BUILD_DIR=target/flatpak-gtk/build"
+          echo "FLATPAK_BUILD_DIR=target/flatpak/build"
           echo "FLATPAK_BUILDER_OPTIONS=--user --ccache --disable-rofiles-fuse --force-clean"
-          echo "FLATPAK_STATE_DIR=target/flatpak-gtk/state"
+          echo "FLATPAK_STATE_DIR=target/flatpak/state"
         } >> "${GITHUB_ENV}"
 
     - name: Install host build dependencies
       shell: bash
       run: |
-        # Chrome is preinstalled on the runner but is not a build dependency.
-        for source in /etc/apt/sources.list.d/*; do
-          if grep -q 'dl.google.com/linux/chrome' "${source}"; then
-            sudo mv "${source}" "${source}.disabled"
-          fi
-        done
-        sudo apt-get update
-        install_host_dependencies=(sudo apt-get install --yes --no-install-recommends
-          ca-certificates
-          clang
-          curl
-          flatpak
-          flatpak-builder
-          g++
-          git
-          gnupg
-          ostree
-          libclang-dev
-          librsvg2-common
-          make
-          pkg-config
-          zstd
-        )
-        "${install_host_dependencies[@]}" || "${install_host_dependencies[@]}"
-
-        sudo apt-get clean
+        bash packaging/flatpak/install-tools.sh ca-certificates curl flatpak-builder \
+          git gnupg ostree librsvg2-common make zstd
 
         sudo install -d -o "${USER}" -g "$(id -gn)" "${RUSTUP_HOME}" "${CARGO_HOME}"
-        sudo install -d /usr/local/libclang-deps
-        for library in \
-          libbsd.so.0 \
-          libedit.so.2 \
-          libffi.so.8 \
-          libicudata.so.74 \
-          libicuuc.so.74 \
-          liblzma.so.5 \
-          libmd.so.0 \
-          libtinfo.so.6 \
-          libxml2.so.2 \
-          libz.so.1 \
-          libzstd.so.1
-        do
-          sudo ln -sf "/run/host/usr/lib/x86_64-linux-gnu/${library}" "/usr/local/libclang-deps/${library}"
-        done
 
     - name: Cache Rust toolchain
       uses: ./.github/actions/release-cache
@@ -89,7 +52,7 @@ runs:
         paths: |
           cargo/bin
           rustup
-        key: ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+        key: ubuntu-26.04-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
 
     - name: Install Rust toolchain
       shell: bash
@@ -111,7 +74,7 @@ runs:
       run: |
         refs="$(printf '%s\n' "$FLATPAK_PLATFORM" "$FLATPAK_SDK" "$FLATPAK_LLVM_SDK" |
           sha256sum | cut -d ' ' -f 1)"
-        prefix="ubuntu-24.04-$RUNNER_ARCH-v1-$refs-"
+        prefix="ubuntu-26.04-$RUNNER_ARCH-v1-$refs-"
         {
           echo "prefix=$prefix"
           echo "key=$prefix$(date -u +%Y-%m)"
@@ -195,18 +158,16 @@ runs:
         NATIVE_INPUTS: ${{ hashFiles('packaging/flatpak/*.patch') }}
         RUST_INPUTS: ${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}
         CARGO_SOURCES: ${{ hashFiles('Cargo.lock', 'vendor/nonfree-codec/worker/Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
+        RELEASE_CHANNEL: ${{ inputs.release-channel }}
       run: |
         sdk="$(flatpak info --user --show-commit "$FLATPAK_SDK")"
         sdk_llvm="$(flatpak info --user --show-commit "$FLATPAK_LLVM_SDK")"
-        host_cxx="$(/usr/bin/g++ --version)"
-        host_packages="$(dpkg-query -W 'libclang*18*' \
-          clang-18 libllvm18 libc6-dev linux-libc-dev | LC_ALL=C sort)"
         native=$(
           {
-            sed -e '/^  - name: shrimply-gtk$/,$d' \
+            sed -e '/^  - name: shrimply$/,$d' \
               -e '/^  - --env=SHRIMPLY_CODEC_\(WORKER\|PACKAGES\)=/d' dev.shrimply.Shrimply.yml
             git rev-parse :external/ffmpeg
-            printf '%s\n' "$NATIVE_INPUTS" "$sdk" "$sdk_llvm" "$host_cxx" "$host_packages"
+            printf '%s\n' "$RELEASE_CHANNEL" "$NATIVE_INPUTS" "$sdk" "$sdk_llvm"
           } | sha256sum | cut -d ' ' -f 1
         )
         {
@@ -247,8 +208,7 @@ runs:
           export CARGO_NET_OFFLINE=true
         fi
         target="$(rustc -vV | sed -n 's/^host: //p')"
-        cargo fetch --locked --target "$target"
-        make -C vendor/nonfree-codec fetch WORKER_PLATFORM="$target"
+        make flatpak-fetch WORKER_PLATFORM="$target"
 
     - name: Save Cargo sources in the draft release
       if: steps.sources.outputs.cache-hit != 'true'
@@ -286,7 +246,7 @@ runs:
         SHRIMPLY_CARGO_OFFLINE: 'true'
         SHRIMPLY_CARGO_TARGET_HIT: ${{ steps.target.outputs.cache-hit }}
         SHRIMPLY_CARGO_VERBOSE: ${{ inputs.require-cache }}
-        SHRIMPLY_DEV_BUILD: '1'
+        SHRIMPLY_RELEASE_CHANNEL: ${{ inputs.release-channel }}
       run: |
         source_archive="$RUNNER_TEMP/shrimply-source.tar"
         bash packaging/flatpak/source-archive.sh "$source_archive"
@@ -294,7 +254,7 @@ runs:
         hashed_archive="$RUNNER_TEMP/shrimply-source-${source_hash}.tar"
         mv "$source_archive" "$hashed_archive"
 
-        manifest="$RUNNER_TEMP/dev.shrimply.Shrimply.yml"
+        manifest="$RUNNER_TEMP/$FLATPAK_APP_ID.yml"
         bash packaging/flatpak/prepare-manifest.sh "$manifest" "$hashed_archive" "$GITHUB_SHA"
         echo "FLATPAK_MANIFEST=$manifest" >> "$GITHUB_ENV"
 
@@ -307,7 +267,7 @@ runs:
         test "$REQUIRE_CACHE" != true
         read -ra builder_options <<< "$FLATPAK_BUILDER_OPTIONS"
         flatpak-builder "${builder_options[@]}" --state-dir="$FLATPAK_STATE_DIR" \
-          --stop-at=shrimply-gtk "$FLATPAK_BUILD_DIR" "$FLATPAK_MANIFEST"
+          --stop-at=shrimply "$FLATPAK_BUILD_DIR" "$FLATPAK_MANIFEST"
 
     - name: Save Flatpak dependencies in the draft release
       if: steps.native.outputs.cache-hit != 'true'

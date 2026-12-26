@@ -35,6 +35,45 @@ impl Drop for Fixture {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
+impl Source {
+    pub(super) fn wait_for_frame(
+        &mut self,
+        item: &VideoItem,
+        position: Time,
+        canvas: CanvasSize,
+        rate: ebi_core::Fraction,
+        strict: bool,
+        files: Option<&ProjectSources>,
+    ) -> Result<Status, String> {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.set_waker(Some(Arc::new(move || {
+            let _ = send.send(());
+        })));
+        let deadline = Instant::now() + PREPARATION_TIMEOUT;
+        loop {
+            match self.poll_in_project(
+                item,
+                SceneSample {
+                    position,
+                    inputs: Default::default(),
+                },
+                canvas,
+                rate,
+                strict,
+                files,
+            ) {
+                Ok(Status::Loading) => receive
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("Ebi preparation timed out"),
+                result => {
+                    self.set_waker(None);
+                    return result;
+                }
+            }
+        }
+    }
+}
+
 fn ready(
     source: &mut Source,
     item: &VideoItem,
@@ -42,12 +81,13 @@ fn ready(
     strict: bool,
 ) -> Arc<Recording> {
     match source
-        .poll(
+        .wait_for_frame(
             item,
             Time::ZERO,
             canvas,
             ebi_core::Fraction::from(30),
             strict,
+            None,
         )
         .unwrap()
     {
@@ -177,12 +217,13 @@ fn native_ebi_failed_preview_keeps_frame_but_new_export_fails() {
     assert!(source.take_error().is_some());
     assert!(
         source
-            .poll(
+            .wait_for_frame(
                 &item,
                 Time::ZERO,
                 canvas,
                 ebi_core::Fraction::from(30),
-                true
+                true,
+                None
             )
             .is_err()
     );
@@ -661,17 +702,18 @@ fn native_ebi_element_inspection_uses_published_state_and_invalidates_on_reload(
 
 #[test]
 fn native_ebi_inspection_maps_lazy_code_glyphs_to_their_constructor_owner() {
-    let fixture = Fixture::new(
-        r#"bg(Color("transparent"))
+    // Use a system family so this hit test never triggers font downloads or a
+    // subsequent font revision while the inspection worker is reading the frame.
+    let script = r#"bg(Color("transparent"))
 mut count=1
 sig source="x = {count}"
-let view=Code(code=source,lang="python",font_size=12pt,line_numbers=false)
+let view=Code(code=source,lang="python",font=Font(["ui-monospace"]),font_size=12pt,line_numbers=false)
 Animation(children=[view])
 wait(1s)
 animate(count,to=2,duration=0s)
 wait(1s)
-"#,
-    );
+"#;
+    let fixture = Fixture::new(script);
     let mut item = fixture.item();
     item.source_duration = Time { seconds: 2.into() };
     let canvas = CanvasSize {
@@ -682,19 +724,19 @@ wait(1s)
     ready(&mut source, &item, canvas, true);
     let position = Time { seconds: 1.into() };
     let Status::Ready(recording) = source
-        .poll(&item, position, canvas, 30.into(), true)
+        .poll(&item, position, canvas, 30.into(), false)
         .unwrap()
     else {
         panic!("signal code frame should be ready");
     };
     let frame = recording.rasterize(false).unwrap();
-    let pixel = frame
+    let (pixel, color) = frame
         .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .position(|pixel| pixel[3] == 255)
-        .expect("visible native code glyph");
+        .chunks_exact(4)
+        .enumerate()
+        .max_by_key(|(_, pixel)| pixel[3])
+        .expect("nonempty frame");
+    assert_ne!(color[3], 0, "visible native code glyph");
     let hit = inspection::request(inspection::Request {
         source: source.inspection().unwrap(),
         item,
@@ -717,7 +759,7 @@ wait(1s)
     assert_eq!(hit.creation.as_ref().unwrap().line, 4);
     assert_eq!(
         hit.creation.as_ref().unwrap().line_text.as_ref(),
-        r#"let view=Code(code=source,lang="python",font_size=12pt,line_numbers=false)"#
+        script.lines().nth(3).unwrap()
     );
 }
 

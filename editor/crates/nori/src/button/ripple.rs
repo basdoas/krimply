@@ -1,76 +1,59 @@
-//! Bounded Material state layer with a press-origin reveal and release fade.
+//! Press lifetime for Ika's patterned ripple. AOSP RippleAnimationSession
+//! finishes entering before the linear exit, even when a scroll cancels the press.
 use super::{Color, Instant, Rect, Vec2};
-use panko_interpolation::cubic_bezier;
+use ika::gpu::scene::materials::Ripple;
 use std::time::Duration;
 
-const FADE_IN: Duration = Duration::from_millis(75);
-const EXPAND: Duration = Duration::from_millis(225);
-const FADE_OUT: Duration = Duration::from_millis(150);
-const PRESSED_ALPHA: f32 = 0.10;
+// RippleDrawable.drawPatterned allows MAX_RIPPLES exiting waves plus the current press.
+pub(super) const MAX_RIPPLES: usize = 10;
+const ENTER: Duration = Duration::from_millis(450);
+const EXIT: Duration = Duration::from_millis(375);
 
 #[derive(Clone, Copy)]
-pub(super) struct Ripple {
-    origin: Vec2,
+pub(super) struct Press {
+    offset: Vec2,
     start: Instant,
     release: Option<Instant>,
 }
 
-#[derive(Clone, Copy)]
-pub struct RippleDraw {
-    pub center: Vec2,
-    pub radius: f32,
-    pub color: Color,
-    pub(super) animating: bool,
-}
-
-impl Ripple {
-    pub(super) fn new(origin: Vec2) -> Self {
+impl Press {
+    pub(super) fn new(offset: Vec2) -> Self {
         Self {
-            origin,
+            offset,
             start: Instant::now(),
             release: None,
         }
     }
 
-    pub(super) fn held(self) -> bool {
-        self.release.is_none()
+    pub(super) fn end(&mut self, now: Instant) {
+        self.release.get_or_insert(now.max(self.start + ENTER));
     }
 
-    pub(super) fn release(&mut self, now: Instant) {
-        if self.release.is_none() {
-            self.release = Some(now);
-        }
+    pub(super) fn expired(self, now: Instant) -> bool {
+        self.release
+            .is_some_and(|at| now.saturating_duration_since(at) >= EXIT)
     }
 
-    pub(super) fn draw(self, now: Instant, bounds: Rect, color: Color) -> Option<RippleDraw> {
+    pub(super) fn animating(self, now: Instant) -> bool {
+        self.release.is_some() || now.saturating_duration_since(self.start) < ENTER
+    }
+
+    pub(super) fn sample(self, now: Instant, bounds: Rect, color: Color) -> Ripple {
         let elapsed = now.saturating_duration_since(self.start);
-        let release = self.release.map(|release| release.max(self.start + EXPAND));
-        let fade = release.map_or(0.0, |release| {
-            fraction(now.saturating_duration_since(release), FADE_OUT)
-        });
-        if fade >= 1.0 {
-            return None;
+        let exit = self
+            .release
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        let progress = crate::math::ripple_progress(
+            elapsed.min(ENTER).div_duration_f32(ENTER),
+            exit.div_duration_f32(EXIT),
+        );
+        let origin = Vec2::splat(0.5) + self.offset / bounds.size().max(Vec2::ONE);
+        Ripple {
+            tint: color.alpha_multiply(0.10),
+            origin: origin.to_array(),
+            progress,
+            elapsed_ms: elapsed.as_millis() as f32,
+            grain: 1.,
         }
-        // A quick release still shows the expanding state layer before it fades.
-        let alpha = if self.release.is_some() {
-            1.0
-        } else {
-            fraction(elapsed, FADE_IN)
-        };
-        let progress = fraction(elapsed, EXPAND);
-        let eased = cubic_bezier(progress, 0.4, 0.0, 0.2, 1.0);
-        let size = bounds.size();
-        let minimum = size.max_element() * 0.3;
-        let maximum = size.length() * 0.5 + 10.0;
-        Some(RippleDraw {
-            center: self.origin.lerp(bounds.center(), progress),
-            radius: minimum + (maximum - minimum) * eased,
-            color: color.alpha_multiply(PRESSED_ALPHA * alpha * (1.0 - fade)),
-            animating: elapsed < EXPAND || self.release.is_some(),
-        })
     }
-}
-
-fn fraction(elapsed: Duration, duration: Duration) -> f32 {
-    elapsed.min(duration).div_duration_f64(duration) as f32
 }

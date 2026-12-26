@@ -1,4 +1,6 @@
-import ika_types;
+import abi;
+import common;
+import transitions;
 import color;
 import pixel_effects;
 import raster;
@@ -9,28 +11,20 @@ float4 full_screen(uint index : SV_VertexID) : SV_Position {
   return float4(position * 2.0f - 1.0f, 0.0f, 1.0f);
 }
 
-[[vk::binding(0, 0)]] Texture2D<float4> foreground;
-[[vk::binding(3, 0)]] ByteAddressBuffer packed_rgba;
+struct BlitVarying {
+  float4 position : SV_Position;
+  [[vk::location(0)]] float2 uv : TEXCOORD0;
+};
+
+Texture2D<float4> foreground;
+SamplerState linear_filter;
+ByteAddressBuffer packed_rgba;
 
 struct BufferParameters {
   uint width;
 };
-[[vk::binding(4, 0)]] ConstantBuffer<BufferParameters> buffer_params;
-
-struct AlignedLayer {
-  uint width;
-  uint height;
-  uint mode;
-  float opacity;
-  uint background;
-  uint first;
-  uint left;
-  uint top;
-  uint source_width;
-  uint source_height;
-};
-[[vk::binding(5, 0)]] ConstantBuffer<AlignedLayer> aligned_layer;
-[[vk::binding(6, 0)]] RWStructuredBuffer<uint> aligned_output;
+ConstantBuffer<BufferParameters> buffer_params;
+RWStructuredBuffer<uint> aligned_output;
 enum PixelEffectKind : uint {
   ColorCorrection,
   Invert,
@@ -38,15 +32,30 @@ enum PixelEffectKind : uint {
   Duotone,
   Threshold,
   ChannelMixer,
+  Transition,
+  Mosaic,
+  Mirror,
+  LumaKey,
+  ChromaKey,
+  Vignette,
 };
 struct PixelParameters {
   PixelEffectKind mode;
   float amount;
   float4 values[3];
 };
-[[vk::binding(7, 0)]] ConstantBuffer<PixelParameters> pixel_params;
-[[vk::binding(8, 0)]] StructuredBuffer<float4> lut_buffer;
-[[vk::binding(9, 0)]] ConstantBuffer<ColorGradingSettings> grading_params;
+ConstantBuffer<PixelParameters> pixel_params;
+
+[shader("vertex")]
+BlitVarying blit_vertex(uint index : SV_VertexID) {
+  let uv = fullscreen_triangle_uv(index);
+  return {float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0), uv};
+}
+
+[shader("fragment")]
+float4 blit_linear(BlitVarying input) : SV_Target0 {
+  return foreground.Sample(linear_filter, input.uv);
+}
 
 Color straight_color(int2 pixel) {
   let sample = foreground.Load(int3(pixel, 0));
@@ -55,11 +64,50 @@ Color straight_color(int2 pixel) {
 
 [shader("fragment")]
 float4 apply_pixel_effect(float4 position : SV_Position) : SV_Target {
-  Color result = straight_color(int2(position.xy));
+  let pixel = uint2(position.xy);
+  uint width, height;
+  foreground.GetDimensions(width, height);
   let first = pixel_params.values[0];
   let second = pixel_params.values[1];
   let third = pixel_params.values[2];
+  if (pixel_params.mode == PixelEffectKind::Mirror) {
+    let src = mirror_pixel(pixel, uint2(width, height), first.x != 0.0f, first.y != 0.0f);
+    return foreground.Load(int3(src, 0));
+  }
+  if (pixel_params.mode == PixelEffectKind::Transition || pixel_params.mode == PixelEffectKind::Mosaic) {
+    if (pixel_params.mode == PixelEffectKind::Mosaic) {
+      let src = mosaic_pixel(pixel, uint2(width, height), uint2(first.xy));
+      return foreground.Load(int3(src, 0));
+    }
+    let center = second.w > 0.0f ? second.xy * float2(width, height) : second.xy;
+    VisualTransitionMaskParams params = {
+      VisualTransitionMaskKind(uint(pixel_params.amount)), first.x, first.y, first.z,
+      {center.x, center.y}, uint(first.w), second.z, {third.x, third.y}, third.z, GridShape(uint(third.w))
+    };
+    if (params.kind == VisualTransitionMaskKind::TriangularFold) {
+      let fold = triangular_fold(float(pixel.x), float(pixel.y), width, height, params.visibility,
+                                 params.angle_degrees, params.softness, params.grain_size);
+      let rgba = foreground.Load(int3(fold.pixel, 0));
+      return float4(min(rgba.rgb * fold.shade, float3(rgba.a)), rgba.a) * fold.coverage;
+    }
+    let alpha = transition_alpha(float(pixel.x), float(pixel.y), width, height, params);
+    return foreground.Load(int3(pixel, 0)) * alpha;
+  }
+  let sample = foreground.Load(int3(pixel, 0));
+  if (sample.a <= 0.0f) {
+    return float4(0.0f);
+  }
+  Color result = color_unpremultiply(color(sample.r, sample.g, sample.b, sample.a));
   switch (pixel_params.mode) {
+  case PixelEffectKind::LumaKey:
+    result = luma_key_color(result, first.x, first.y, uint(first.z));
+    break;
+  case PixelEffectKind::ChromaKey:
+    result = chroma_key_color(result, color(first.x, first.y, first.z, first.w), second.x, second.y, second.z);
+    break;
+  case PixelEffectKind::Vignette:
+    result = vignette_color(result, pixel, width, height, first.x, first.y, first.z);
+    break;
   case PixelEffectKind::ColorCorrection: {
     ColorCorrectionParams grade = {first.x, first.y, first.z, first.w,
                                    second.x, second.y, second.z, second.w, third.x};
@@ -83,37 +131,6 @@ float4 apply_pixel_effect(float4 position : SV_Position) : SV_Target {
 }
 
 [shader("fragment")]
-float4 apply_color_grading(float4 position : SV_Position) : SV_Target {
-  Color src = straight_color(int2(position.xy));
-  ColorGradingSettings s = grading_params;
-  float3 rgb = color_grade_lut_input(src, s);
-  if (s.lut_size >= 2u && s.lut_intensity > 0.0001f) {
-    float3 u = normalize_lut_domain(rgb, s);
-    float3 lut_rgb;
-    if (s.lut_is_3d != 0u) {
-      uint idx0, idx1, idx2, idx3;
-      float4 w;
-      tetrahedral_lut_coords(u, s.lut_size, idx0, idx1, idx2, idx3, w);
-      lut_rgb = lut_buffer[idx0].xyz * w.x +
-                lut_buffer[idx1].xyz * w.y +
-                lut_buffer[idx2].xyz * w.z +
-                lut_buffer[idx3].xyz * w.w;
-    } else {
-      uint3 i0, i1;
-      float3 frac;
-      lut_1d_coords(u, s.lut_size, i0, i1, frac);
-      lut_rgb = float3(
-          lerp(lut_buffer[i0.x].x, lut_buffer[i1.x].x, frac.x),
-          lerp(lut_buffer[i0.y].y, lut_buffer[i1.y].y, frac.y),
-          lerp(lut_buffer[i0.z].z, lut_buffer[i1.z].z, frac.z));
-    }
-    rgb = lerp(rgb, lut_rgb, clamp(s.lut_intensity, 0.0f, 1.0f));
-  }
-  Color graded = color_premultiply(color_grade_lut_finish(src, rgb, s));
-  return float4(graded.r, graded.g, graded.b, graded.a);
-}
-
-[shader("fragment")]
 float4 straight_alpha(float4 position : SV_Position) : SV_Target {
   let result = straight_color(int2(position.xy));
   return float4(result.r, result.g, result.b, result.a);
@@ -125,36 +142,28 @@ void pack_straight_rgba(uint3 id : SV_DispatchThreadID) {
   foreground.GetDimensions(width, height);
   if (id.x >= width || id.y >= height)
     return;
-  aligned_output[id.y * width + id.x] = color_to_rgba(straight_color(int2(id.xy)));
+  let sample = foreground.Load(int3(int2(id.xy), 0));
+  uint packed = 0u;
+  if (sample.a >= 1.0f) {
+    uint r = uint(clamp(sample.r, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint g = uint(clamp(sample.g, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint b = uint(clamp(sample.b, 0.0f, 1.0f) * 255.0f + 0.5f);
+    packed = r | (g << 8u) | (b << 16u) | 0xff000000u;
+  } else if (sample.a > 0.0f) {
+    float inv_a = 1.0f / sample.a;
+    uint r = uint(clamp(sample.r * inv_a, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint g = uint(clamp(sample.g * inv_a, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint b = uint(clamp(sample.b * inv_a, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint a = uint(clamp(sample.a, 0.0f, 1.0f) * 255.0f + 0.5f);
+    packed = r | (g << 8u) | (b << 16u) | (a << 24u);
+  }
+  aligned_output[id.y * width + id.x] = packed;
 }
 
 [shader("fragment")]
 float4 buffer_rgba(float4 position : SV_Position) : SV_Target {
   let pixel = uint2(position.xy);
-  let result = color_from_rgba(packed_rgba.Load(4u * (pixel.y * buffer_params.width + pixel.x)));
+  let result = color_premultiply(
+      color_from_rgba(packed_rgba.Load(4u * (pixel.y * buffer_params.width + pixel.x))));
   return float4(result.r, result.g, result.b, result.a);
-}
-
-[shader("compute")][numthreads(16, 16, 1)]
-void composite_aligned(uint3 id : SV_DispatchThreadID) {
-  let origin = uint2(aligned_layer.left, aligned_layer.top);
-  let extent = uint2(aligned_layer.source_width, aligned_layer.source_height);
-  bool first = aligned_layer.first != 0u;
-  let pixel = first ? id.xy : origin + id.xy;
-  if (pixel.x >= aligned_layer.width || pixel.y >= aligned_layer.height)
-    return;
-  let local = pixel - origin;
-  let index = pixel.y * aligned_layer.width + pixel.x;
-  if (any(local >= extent)) {
-    if (first)
-      aligned_output[index] = aligned_layer.background;
-    return;
-  }
-  let source_index = local.y * aligned_layer.source_width + local.x;
-  let source = color_from_rgba(packed_rgba.Load(4u * source_index));
-  uint bottom = aligned_layer.background;
-  if (!first) bottom = aligned_output[index];
-  let result = blend_over(source, color_from_rgba(bottom), LayerBlendMode(aligned_layer.mode),
-                          source.a * aligned_layer.opacity, true);
-  aligned_output[index] = color_to_rgba(result);
 }

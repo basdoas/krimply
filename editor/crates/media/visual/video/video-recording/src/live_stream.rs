@@ -1,12 +1,16 @@
 //! Stateful low-latency video streaming with hardware encoding preferred.
 pub use shrimply_project_types::LiveVideoCodec;
 
-#[cfg(feature = "stream")]
+#[cfg(all(
+    feature = "stream",
+    any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "android"
+    )
+))]
 mod alpha;
-#[cfg(all(feature = "stream", target_os = "android"))]
-mod android;
-#[cfg(feature = "stream")]
-mod scaler;
 
 pub const STREAM_MAX_LONG_EDGE: u32 = 1920;
 pub const STREAM_MAX_SHORT_EDGE: u32 = 1080;
@@ -40,15 +44,28 @@ pub fn stream_dimensions(width: u32, height: u32, max_long_edge: u32) -> (u32, u
     (scale(width), scale(height))
 }
 
-#[cfg(feature = "stream")]
+#[cfg(all(
+    feature = "stream",
+    any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "android"
+    )
+))]
 mod codec_impl {
-    #[cfg(target_os = "android")]
-    use super::android::EncoderSurface;
-    use super::scaler::{FrameScaler, PackedFrame, ScalerInput};
     use super::*;
-    use crate::live_preview::{CapturedFrame, PixelFormat, packed_rows};
+    use crate::live_preview::{
+        BYTES_PER_PIXEL, CapturedFrame, PixelFormat, copy_rows_into_plane, copy_strided_to_packed,
+        frame_layout,
+    };
+    use crate::scaler::{
+        FrameScaler, PackedFrame, ScalerInput, configure_video_encoder, dictionary, drain_frames,
+        drain_packets, ensure_frame,
+    };
     use ffmpeg::{codec, format::Pixel, frame, picture};
     use ffmpeg_next as ffmpeg;
+    use std::borrow::Cow;
 
     const DEFAULT_STREAM_FPS: i32 = 60;
     const FULL_HD_BITRATE_BPS: u64 = 5_000_000;
@@ -56,95 +73,63 @@ mod codec_impl {
     const KEYFRAME_INTERVAL_SECONDS: u32 = 1;
     const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
 
-    #[cfg(target_os = "android")]
-    static ANDROID_ENCODERS: std::sync::Mutex<Vec<(LiveVideoCodec, String, u32, u32)>> =
-        std::sync::Mutex::new(Vec::new());
+    type Opts = &'static [(&'static str, &'static str)];
 
-    #[cfg(target_os = "android")]
-    pub fn set_android_hardware_encoders(encoders: Vec<(LiveVideoCodec, String, u32, u32)>) {
-        *ANDROID_ENCODERS
-            .lock()
-            .expect("Android encoder inventory poisoned") = encoders;
-    }
-
-    struct EncoderCandidate {
-        name: &'static str,
-        codec: LiveVideoCodec,
-        pixel: Pixel,
-    }
+    const NVENC_OPTS: Opts = &[
+        ("preset", "p1"),
+        ("tune", "ull"),
+        ("rc", "cbr"),
+        ("zerolatency", "1"),
+        ("delay", "0"),
+        ("bf", "0"),
+        ("forced-idr", "1"),
+    ];
+    const VIDEOTOOLBOX_OPTS: Opts = &[
+        ("realtime", "1"),
+        ("allow_sw", "0"),
+        ("prio_speed", "1"),
+        ("constant_bit_rate", "1"),
+    ];
+    const AMF_OPTS: Opts = &[
+        ("usage", "ultralowlatency"),
+        ("quality", "speed"),
+        ("rc", "cbr"),
+        ("async_depth", "1"),
+        ("header_insertion_mode", "idr"),
+    ];
+    const QSV_OPTS: Opts = &[
+        ("preset", "veryfast"),
+        ("async_depth", "1"),
+        ("low_delay_brc", "1"),
+    ];
+    const VP9_OPTS: Opts = &[
+        ("deadline", "realtime"),
+        ("cpu-used", "8"),
+        ("lag-in-frames", "0"),
+        ("error-resilient", "1"),
+        ("row-mt", "1"),
+    ];
+    const X264_OPTS: Opts = &[
+        ("preset", "ultrafast"),
+        ("tune", "zerolatency"),
+        ("nal-hrd", "cbr"),
+        ("forced-idr", "1"),
+    ];
 
     /// Prefer hardware HEVC, then hardware AVC, then software.
-    const ENCODER_CANDIDATES: &[EncoderCandidate] = &[
-        // 1. Hardware H.265 (HEVC)
-        EncoderCandidate {
-            name: "hevc_nvenc",
-            codec: LiveVideoCodec::Hevc,
-            pixel: Pixel::YUV420P,
-        },
-        EncoderCandidate {
-            name: "hevc_videotoolbox",
-            codec: LiveVideoCodec::Hevc,
-            pixel: Pixel::NV12,
-        },
-        EncoderCandidate {
-            name: "hevc_amf",
-            codec: LiveVideoCodec::Hevc,
-            pixel: Pixel::NV12,
-        },
-        EncoderCandidate {
-            name: "hevc_qsv",
-            codec: LiveVideoCodec::Hevc,
-            pixel: Pixel::NV12,
-        },
-        EncoderCandidate {
-            name: "hevc_mediacodec",
-            codec: LiveVideoCodec::Hevc,
-            pixel: Pixel::MEDIACODEC,
-        },
-        // 2. Hardware H.264
-        EncoderCandidate {
-            name: "h264_nvenc",
-            codec: LiveVideoCodec::H264,
-            pixel: Pixel::YUV420P,
-        },
-        EncoderCandidate {
-            name: "h264_videotoolbox",
-            codec: LiveVideoCodec::H264,
-            pixel: Pixel::NV12,
-        },
-        EncoderCandidate {
-            name: "h264_amf",
-            codec: LiveVideoCodec::H264,
-            pixel: Pixel::NV12,
-        },
-        EncoderCandidate {
-            name: "h264_qsv",
-            codec: LiveVideoCodec::H264,
-            pixel: Pixel::NV12,
-        },
-        EncoderCandidate {
-            name: "h264_mediacodec",
-            codec: LiveVideoCodec::H264,
-            pixel: Pixel::MEDIACODEC,
-        },
-        // 3. VP9 fallback
-        EncoderCandidate {
-            name: "libvpx-vp9",
-            codec: LiveVideoCodec::Vp9,
-            pixel: Pixel::YUV420P,
-        },
-        EncoderCandidate {
-            name: "libx264",
-            codec: LiveVideoCodec::H264,
-            pixel: Pixel::YUV420P,
-        },
+    const HW_BACKENDS: &[(&str, Pixel, Opts)] = &[
+        ("nvenc", Pixel::YUV420P, NVENC_OPTS),
+        ("videotoolbox", Pixel::NV12, VIDEOTOOLBOX_OPTS),
+        ("amf", Pixel::NV12, AMF_OPTS),
+        ("qsv", Pixel::NV12, QSV_OPTS),
+    ];
+
+    const SW_ENCODERS: &[(&str, LiveVideoCodec, Pixel, Opts)] = &[
+        ("libvpx-vp9", LiveVideoCodec::Vp9, Pixel::YUV420P, VP9_OPTS),
+        ("libx264", LiveVideoCodec::H264, Pixel::YUV420P, X264_OPTS),
     ];
 
     pub struct LiveVideoEncoder {
-        #[cfg(target_os = "android")]
-        surface: Option<EncoderSurface>,
-        #[cfg(target_os = "android")]
-        uploader: Option<ika_video_render::Renderer>,
         codec: LiveVideoCodec,
         hardware: bool,
         encoder: codec::encoder::video::Encoder,
@@ -153,7 +138,8 @@ mod codec_impl {
         pixel: Pixel,
         input_frame: frame::Video,
         encoded_frame: frame::Video,
-        alpha_resizer: Option<alpha::Resizer>,
+        alpha_resizer: Option<(FrameScaler, frame::Video)>,
+        alpha_encoder: alpha::AlphaEncoder,
         pending_masks: alpha::PendingMasks,
         fps: u64,
         next_capture_tick: Option<u64>,
@@ -175,19 +161,16 @@ mod codec_impl {
             let opened = open_best_encoder(out_w, out_h, fps, allow_hardware)?;
             let output_dims = (opened.encoder.width(), opened.encoder.height());
             Ok(Self {
-                #[cfg(target_os = "android")]
-                surface: opened.surface,
-                #[cfg(target_os = "android")]
-                uploader: None,
                 codec: opened.codec,
                 hardware: opened.hardware,
                 encoder: opened.encoder,
-                scaler: FrameScaler::new()?,
+                scaler: FrameScaler::new(c"fast_bilinear")?,
                 output_dims,
                 pixel: opened.pixel,
                 input_frame: frame::Video::empty(),
                 encoded_frame: frame::Video::empty(),
                 alpha_resizer: None,
+                alpha_encoder: alpha::AlphaEncoder::default(),
                 pending_masks: alpha::PendingMasks::default(),
                 fps: fps as u64,
                 next_capture_tick: None,
@@ -223,98 +206,15 @@ mod codec_impl {
             if let Some(last) = self.last_pts {
                 pts = pts.max(last + 1);
             }
-            match frame {
-                CapturedFrame::Pixels {
-                    width,
-                    height,
-                    stride,
-                    format,
-                    bytes,
-                    ..
-                } => self.encode_pixels((*width, *height), *stride, *format, bytes, pts),
-                #[cfg(target_os = "android")]
-                CapturedFrame::Native {
-                    width,
-                    height,
-                    rotation,
-                    image,
-                    ..
-                } => {
-                    let image = image
-                        .clone()
-                        .downcast::<shrimply_visual_frame::android::AndroidImage>()
-                        .map_err(|_| "Invalid native Android capture frame")?;
-                    self.encode_native(&image, (*width, *height), *rotation, pts)
-                }
-            }
-        }
-
-        #[cfg(target_os = "android")]
-        fn encode_native(
-            &mut self,
-            image: &std::sync::Arc<shrimply_visual_frame::android::AndroidImage>,
-            (width, height): (u32, u32),
-            rotation: i32,
-            pts: i64,
-        ) -> Result<Vec<LiveEncodedPacket>, String> {
-            if let Some(surface) = &mut self.surface {
-                let timestamp = pts.saturating_mul(1_000_000_000) / self.fps as i64;
-                let alpha_plane = surface.present(image, rotation, timestamp.max(1))?;
-                let mut frame = shrimply_visual_frame::android::encoder_submission(
-                    self.output_dims.0,
-                    self.output_dims.1,
-                )?;
-                frame.set_pts(Some(pts));
-                self.encoder
-                    .send_frame(&frame)
-                    .map_err(|error| error.to_string())?;
-                self.pending_masks
-                    .insert(pts, alpha::compress_plane(alpha_plane)?)?;
-                self.last_pts = Some(pts);
-                self.force_keyframe = false;
-                return self.drain_packets();
-            }
-            if self.uploader.is_none() {
-                self.uploader = Some(ika_video_render::Renderer::new()?);
-            }
-            let uploader = self.uploader.as_mut().expect("Android capture renderer");
-            let (width, height) = stream_dimensions(width, height, STREAM_MAX_LONG_EDGE);
-            // The readback is ordered after the import on the same Vulkan queue.
-            let (buffer, _imported) = uploader.import_android_image(image, (width, height))?;
-            let rgba = uploader.readback(&buffer)?;
-            let format = if image.has_alpha() {
-                PixelFormat::Rgba
-            } else {
-                PixelFormat::Rgbx
-            };
-            if rotation == 0 {
-                return self.encode_pixels((width, height), width as i32 * 4, format, &rgba, pts);
-            }
-            let (width, height) = (width as usize, height as usize);
-            let (out_width, out_height) = if matches!(rotation, 90 | 270) {
-                (height, width)
-            } else {
-                (width, height)
-            };
-            let mut oriented = vec![0; rgba.len()];
-            for (index, pixel) in oriented.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (x, y) = (index % out_width, index / out_width);
-                let (sx, sy) = match rotation {
-                    90 => (y, height - x - 1),
-                    180 => (width - x - 1, height - y - 1),
-                    270 => (width - y - 1, x),
-                    _ => (x, y),
-                };
-                let offset = (sy * width + sx) * 4;
-                pixel.copy_from_slice(&rgba[offset..offset + 4]);
-            }
-            self.encode_pixels(
-                (out_width as u32, out_height as u32),
-                out_width as i32 * 4,
+            let CapturedFrame::Pixels {
+                width,
+                height,
+                stride,
                 format,
-                &oriented,
-                pts,
-            )
+                bytes,
+                ..
+            } = frame;
+            self.encode_pixels((*width, *height), *stride, *format, bytes, pts)
         }
 
         fn encode_pixels(
@@ -325,68 +225,72 @@ mod codec_impl {
             bytes: &[u8],
             pts: i64,
         ) -> Result<Vec<LiveEncodedPacket>, String> {
-            let rows =
-                packed_rows(width, height, stride, bytes).ok_or("Invalid live frame buffer")?;
-            let with_alpha = format.has_alpha()
-                && rows
-                    .clone()
-                    .any(|row| row[3..].iter().step_by(4).any(|&alpha| alpha != u8::MAX));
+            let layout = frame_layout(width, height, stride, bytes.len())
+                .ok_or("Invalid live frame buffer")?;
+            let same_size = (width, height) == self.output_dims;
+            let with_alpha = if !format.has_alpha() {
+                false
+            } else if same_size {
+                self.alpha_encoder
+                    .extract_rows(layout.rows(bytes), width as usize * height as usize)
+            } else {
+                layout.rows(bytes).any(|row| {
+                    row[3..]
+                        .iter()
+                        .step_by(BYTES_PER_PIXEL)
+                        .any(|&alpha| alpha != u8::MAX)
+                })
+            };
             let input_pixel = match (format, with_alpha) {
                 (PixelFormat::Rgba, true) => Pixel::RGBA,
                 (PixelFormat::Rgba | PixelFormat::Rgbx, false) => Pixel::RGBZ,
                 (_, true) => Pixel::BGRA,
                 (_, false) => Pixel::BGRZ,
             };
-            let input = (input_pixel, width, height);
-            let shrink_alpha = with_alpha && (width, height) != self.output_dims;
+            let shrink_alpha = with_alpha && !same_size;
             let premultiplied = format == PixelFormat::BgraPremultiplied;
-            let borrowed = if !with_alpha || (shrink_alpha && premultiplied) {
-                PackedFrame::from_padded_rows(input, stride, bytes)
-            } else {
-                None
-            };
+            let needs_alpha_convert = with_alpha && (shrink_alpha != premultiplied);
+            let borrowed = (!needs_alpha_convert)
+                .then(|| PackedFrame::from_padded_rows((input_pixel, width, height), stride, bytes))
+                .flatten();
             if borrowed.is_none() {
-                prepare_frame(&mut self.input_frame, input);
+                ensure_frame(&mut self.input_frame, input_pixel, width, height);
                 let dst_stride = self.input_frame.stride(0);
-                for (dst, src) in self
-                    .input_frame
-                    .data_mut(0)
-                    .chunks_mut(dst_stride)
-                    .zip(rows)
-                {
-                    dst[..src.len()].copy_from_slice(src);
-                }
+                copy_rows_into_plane(layout, bytes, self.input_frame.data_mut(0), dst_stride);
                 // Resize associated color together with alpha to keep edges clean.
-                if shrink_alpha && !premultiplied {
-                    alpha::premultiply(&mut self.input_frame);
-                } else if with_alpha && !shrink_alpha && premultiplied {
-                    alpha::unpremultiply(&mut self.input_frame);
+                if needs_alpha_convert {
+                    alpha::convert_alpha(&mut self.input_frame, shrink_alpha);
                 }
             }
             let input_frame = borrowed
                 .as_ref()
                 .map_or_else(|| ScalerInput::from(&self.input_frame), ScalerInput::from);
             let (source, alpha_zlib) = if shrink_alpha {
-                if self
-                    .alpha_resizer
-                    .as_ref()
-                    .is_none_or(|resizer| resizer.input != input)
-                {
-                    self.alpha_resizer = Some(alpha::Resizer::new(input, self.output_dims)?);
-                }
-                let resizer = self
-                    .alpha_resizer
-                    .as_mut()
-                    .expect("alpha resizer initialized");
-                let resized = resizer.resize(input_frame)?;
-                (resized.into(), alpha::compress(resized)?)
-            } else if with_alpha {
-                (input_frame, alpha::compress(&self.input_frame)?)
+                let (scaler, resized) = match &mut self.alpha_resizer {
+                    Some(pair) => pair,
+                    slot @ None => {
+                        slot.insert((FrameScaler::new(c"fast_bilinear")?, frame::Video::empty()))
+                    }
+                };
+                ensure_frame(resized, input_pixel, self.output_dims.0, self.output_dims.1);
+                scaler.run(input_frame, resized)?;
+                alpha::convert_alpha(resized, false);
+                let mask = self.alpha_encoder.compress_frame(resized)?;
+                (ScalerInput::from(&*resized), mask)
             } else {
-                (input_frame, Vec::new())
+                let mask = if with_alpha {
+                    self.alpha_encoder.compress_scratch()?
+                } else {
+                    Vec::new()
+                };
+                (input_frame, mask)
             };
-            let output_format = (self.pixel, self.output_dims.0, self.output_dims.1);
-            prepare_frame(&mut self.encoded_frame, output_format);
+            ensure_frame(
+                &mut self.encoded_frame,
+                self.pixel,
+                self.output_dims.0,
+                self.output_dims.1,
+            );
             self.scaler.run(source, &mut self.encoded_frame)?;
             let encoded = &mut self.encoded_frame;
             encoded.set_pts(Some(pts));
@@ -406,42 +310,28 @@ mod codec_impl {
 
         pub fn drain_packets(&mut self) -> Result<Vec<LiveEncodedPacket>, String> {
             let mut packets = Vec::new();
-            let mut packet = ffmpeg::Packet::empty();
-            loop {
-                match self.encoder.receive_packet(&mut packet) {
-                    Ok(()) => {
-                        if let Some(data) = packet.data()
-                            && !data.is_empty()
-                        {
-                            packets.push(LiveEncodedPacket {
-                                codec: self.codec,
-                                keyframe: packet.is_key(),
-                                pts_us: (packet.pts().or(self.last_pts).unwrap_or(0).max(0) as u64)
-                                    .saturating_mul(MICROSECONDS_PER_SECOND)
-                                    / self.fps,
-                                width: self.output_dims.0,
-                                height: self.output_dims.1,
-                                data: data.to_vec(),
-                                alpha_zlib: self.pending_masks.take(packet.pts())?,
-                            });
-                        }
-                    }
-                    Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
-                    Err(ffmpeg::Error::Eof) => break,
-                    Err(error) => return Err(error.to_string()),
+            let (codec, output_dims, fps, last_pts) =
+                (self.codec, self.output_dims, self.fps, self.last_pts);
+            let pending_masks = &mut self.pending_masks;
+            drain_packets(&mut self.encoder, |packet| {
+                if let Some(data) = packet.data()
+                    && !data.is_empty()
+                {
+                    packets.push(LiveEncodedPacket {
+                        codec,
+                        keyframe: packet.is_key(),
+                        pts_us: (packet.pts().or(last_pts).unwrap_or(0).max(0) as u64)
+                            .saturating_mul(MICROSECONDS_PER_SECOND)
+                            / fps,
+                        width: output_dims.0,
+                        height: output_dims.1,
+                        data: data.to_vec(),
+                        alpha_zlib: pending_masks.take(packet.pts())?,
+                    });
                 }
-            }
+                Ok(())
+            })?;
             Ok(packets)
-        }
-    }
-
-    fn prepare_frame(frame: &mut frame::Video, (pixel, width, height): (Pixel, u32, u32)) {
-        // An encoder can retain its input. Allocate a replacement instead of
-        // copying pixels we are about to overwrite into a writable buffer.
-        if (frame.format(), frame.width(), frame.height()) != (pixel, width, height)
-            || unsafe { ffmpeg::sys::av_frame_is_writable(frame.as_mut_ptr()) } == 0
-        {
-            *frame = frame::Video::new(pixel, width, height);
         }
     }
 
@@ -450,19 +340,6 @@ mod codec_impl {
         hardware: bool,
         encoder: codec::encoder::video::Encoder,
         pixel: Pixel,
-        #[cfg(target_os = "android")]
-        surface: Option<EncoderSurface>,
-    }
-
-    #[cfg(target_os = "android")]
-    fn aligned_stream_edge(edge: u32, alignment: u32, limit: u32) -> Option<u32> {
-        let alignment = alignment.max(2);
-        edge.checked_next_multiple_of(alignment)
-            .filter(|&size| size <= limit)
-            .or_else(|| {
-                let aligned = limit / alignment * alignment;
-                (aligned >= 16).then_some(aligned)
-            })
     }
 
     fn open_best_encoder(
@@ -472,163 +349,78 @@ mod codec_impl {
         allow_hardware: bool,
     ) -> Result<OpenEncoder, String> {
         let mut errors = Vec::new();
-        #[cfg(target_os = "android")]
-        let hardware = ANDROID_ENCODERS
-            .lock()
-            .expect("Android encoder inventory poisoned")
-            .clone();
-        let candidates = ENCODER_CANDIDATES.iter().flat_map(|candidate| {
-            #[cfg(target_os = "android")]
-            if candidate.name.ends_with("_mediacodec") {
-                let (max_width, max_height) = if width >= height {
-                    (STREAM_MAX_LONG_EDGE, STREAM_MAX_SHORT_EDGE)
-                } else {
-                    (STREAM_MAX_SHORT_EDGE, STREAM_MAX_LONG_EDGE)
-                };
-                return hardware
-                    .iter()
-                    .filter(|(codec, _, _, _)| *codec == candidate.codec)
-                    .filter_map(|(_, name, width_alignment, height_alignment)| {
-                        let width = aligned_stream_edge(width, *width_alignment, max_width)?;
-                        let height = aligned_stream_edge(height, *height_alignment, max_height)?;
-                        Some((candidate, Some(name.as_str()), width, height))
-                    })
-                    .collect();
-            }
-            vec![(candidate, None::<&str>, width, height)]
+        let pixel_rate = u64::from(width) * u64::from(height) * fps as u64;
+        let full_hd_rate = u64::from(STREAM_MAX_LONG_EDGE)
+            * u64::from(STREAM_MAX_SHORT_EDGE)
+            * DEFAULT_STREAM_FPS as u64;
+        let bitrate =
+            (FULL_HD_BITRATE_BPS * pixel_rate / full_hd_rate).max(MIN_BITRATE_BPS) as usize;
+        let rate = ffmpeg::Rational(fps, 1);
+        let gop = (fps as u32)
+            .saturating_mul(KEYFRAME_INTERVAL_SECONDS)
+            .max(1);
+        let hw_candidates = allow_hardware.then(|| {
+            [
+                ("hevc", LiveVideoCodec::Hevc),
+                ("h264", LiveVideoCodec::H264),
+            ]
+            .into_iter()
+            .flat_map(|(prefix, live_codec)| {
+                HW_BACKENDS.iter().map(move |&(backend, pixel, opts)| {
+                    (
+                        Cow::Owned(format!("{prefix}_{backend}")),
+                        live_codec,
+                        true,
+                        pixel,
+                        opts,
+                    )
+                })
+            })
         });
-        for (candidate, device_name, width, height) in candidates {
-            let hardware = !candidate.name.starts_with("lib");
-            if hardware && !allow_hardware {
-                continue;
-            }
-            let Some(codec) = codec::encoder::find_by_name(candidate.name) else {
+        let candidates = hw_candidates
+            .into_iter()
+            .flatten()
+            .chain(SW_ENCODERS.iter().map(|&(name, live_codec, pixel, opts)| {
+                (Cow::Borrowed(name), live_codec, false, pixel, opts)
+            }));
+
+        for (name, live_codec, hardware, pixel, extra_opts) in candidates {
+            let Some(codec) = codec::encoder::find_by_name(&name) else {
                 continue;
             };
-            let pixel = candidate.pixel;
-            let mut encoder = match codec::Context::new_with_codec(codec).encoder().video() {
-                Ok(enc) => enc,
-                Err(error) => {
-                    errors.push(format!("{}: {error}", candidate.name));
-                    continue;
-                }
-            };
-            let rate = ffmpeg::Rational(fps, 1);
-            encoder.set_width(width);
-            encoder.set_height(height);
-            encoder.set_format(pixel);
-            encoder.set_time_base(rate.invert());
-            encoder.set_frame_rate(Some(rate));
-            let pixel_rate = u64::from(width) * u64::from(height) * fps as u64;
-            let full_hd_rate = u64::from(STREAM_MAX_LONG_EDGE)
-                * u64::from(STREAM_MAX_SHORT_EDGE)
-                * DEFAULT_STREAM_FPS as u64;
-            let bitrate =
-                (FULL_HD_BITRATE_BPS * pixel_rate / full_hd_rate).max(MIN_BITRATE_BPS) as usize;
+            let mut encoder =
+                match configure_video_encoder(codec, (width, height), pixel, rate, gop) {
+                    Ok(enc) => enc,
+                    Err(error) => {
+                        errors.push(format!("{name}: {error}"));
+                        continue;
+                    }
+                };
             encoder.set_bit_rate(bitrate);
             encoder.set_max_bit_rate(bitrate);
-            encoder.set_max_b_frames(0);
-            encoder.set_gop(
-                (fps as u32)
-                    .saturating_mul(KEYFRAME_INTERVAL_SECONDS)
-                    .max(1),
-            );
 
-            let mut options = ffmpeg::Dictionary::new();
+            let mut options = dictionary(extra_opts.iter().copied());
             options.set("minrate", &bitrate.to_string());
             options.set("bufsize", &(bitrate / 4).to_string());
-            if let Some(device_name) = device_name {
-                options.set("codec_name", device_name);
-            }
-            match candidate.name {
-                "hevc_nvenc" | "h264_nvenc" => {
-                    options.set("preset", "p1");
-                    options.set("tune", "ull");
-                    options.set("rc", "cbr");
-                    options.set("zerolatency", "1");
-                    options.set("delay", "0");
-                    options.set("bf", "0");
-                    options.set("forced-idr", "1");
-                }
-                "hevc_videotoolbox" | "h264_videotoolbox" => {
-                    options.set("realtime", "1");
-                    options.set("allow_sw", "0");
-                    options.set("prio_speed", "1");
-                    options.set("constant_bit_rate", "1");
-                }
-                "hevc_amf" | "h264_amf" => {
-                    options.set("usage", "ultralowlatency");
-                    options.set("quality", "speed");
-                    options.set("rc", "cbr");
-                    options.set("async_depth", "1");
-                    options.set("header_insertion_mode", "idr");
-                }
-                "hevc_qsv" | "h264_qsv" => {
-                    options.set("preset", "veryfast");
-                    options.set("async_depth", "1");
-                    options.set("low_delay_brc", "1");
-                }
-                "hevc_mediacodec" | "h264_mediacodec" => {
-                    options.set("bitrate_mode", "cbr");
-                    options.set("ndk_codec", "1");
-                    options.set("repeat_headers", "1");
-                    options.set("operating_rate", &fps.to_string());
-                }
-                "libvpx-vp9" => {
-                    options.set("deadline", "realtime");
-                    options.set("cpu-used", "8");
-                    options.set("lag-in-frames", "0");
-                    options.set("error-resilient", "1");
-                    options.set("row-mt", "1");
-                }
-                "libx264" => {
-                    options.set("preset", "ultrafast");
-                    options.set("tune", "zerolatency");
-                    options.set("nal-hrd", "cbr");
-                    options.set("forced-idr", "1");
-                }
-                _ => {}
-            }
-            let opened = (|| {
-                #[cfg(target_os = "android")]
-                let window = (pixel == Pixel::MEDIACODEC)
-                    .then(|| shrimply_visual_frame::android::encoder_surface(&mut encoder))
-                    .transpose()?;
-                let encoder = encoder
-                    .open_as_with(codec, options)
-                    .map_err(|error| error.to_string())?;
-                #[cfg(target_os = "android")]
-                let surface = window
-                    .map(|window| unsafe {
-                        EncoderSurface::new(window.ptr().cast(), encoder.width(), encoder.height())
-                    })
-                    .transpose()?;
-                Ok::<_, String>(OpenEncoder {
-                    codec: candidate.codec,
-                    hardware,
-                    encoder,
-                    pixel,
-                    #[cfg(target_os = "android")]
-                    surface,
-                })
-            })();
-            match opened {
-                Ok(opened) => {
+            match encoder.open_as_with(codec, options) {
+                Ok(encoder) => {
                     tracing::info!(
-                        encoder = candidate.name,
-                        ?device_name,
-                        codec = ?candidate.codec,
+                        encoder = &*name,
+                        codec = ?live_codec,
                         width,
                         height,
                         fps,
                         bitrate,
                         "Opened live preview stream encoder"
                     );
-                    return Ok(opened);
+                    return Ok(OpenEncoder {
+                        codec: live_codec,
+                        hardware,
+                        encoder,
+                        pixel,
+                    });
                 }
-                Err(error) => {
-                    errors.push(format!("{}: {error}", candidate.name));
-                }
+                Err(error) => errors.push(format!("{name}: {error}")),
             }
         }
         Err(format!(
@@ -642,7 +434,9 @@ mod codec_impl {
         output_dims: (u32, u32),
         scaler: FrameScaler,
         decoded: frame::Video,
+        scratch: frame::Video,
         rgba: frame::Video,
+        alpha_decoder: alpha::AlphaDecoder,
         synced: bool,
         pending_masks: alpha::PendingMasks,
     }
@@ -667,9 +461,11 @@ mod codec_impl {
             Ok(Self {
                 decoder,
                 output_dims,
-                scaler: FrameScaler::new()?,
+                scaler: FrameScaler::new(c"fast_bilinear")?,
                 decoded: frame::Video::empty(),
+                scratch: frame::Video::empty(),
                 rgba: frame::Video::empty(),
+                alpha_decoder: alpha::AlphaDecoder::default(),
                 synced: false,
                 pending_masks: alpha::PendingMasks::default(),
             })
@@ -714,46 +510,45 @@ mod codec_impl {
                 .send_packet(&av_packet)
                 .map_err(|error| error.to_string())?;
             self.pending_masks.insert(pts, alpha_zlib.to_vec())?;
-            let mut latest = None;
-            loop {
-                match self.decoder.receive_frame(&mut self.decoded) {
-                    Ok(()) => {
-                        let w = self.decoded.width();
-                        let h = self.decoded.height();
-                        if w == 0 || h == 0 {
-                            continue;
-                        }
-                        let mask = self.pending_masks.take(self.decoded.pts())?;
-                        if !mask.is_empty() && (w, h) != self.output_dims {
-                            return Err("Live alpha dimensions do not match decoded video".into());
-                        }
-                        if (self.rgba.width(), self.rgba.height()) != (w, h) {
-                            self.rgba = frame::Video::new(Pixel::RGBA, w, h);
-                        }
-                        self.scaler.run(&self.decoded, &mut self.rgba)?;
-                        let row_bytes = w as usize * 4;
-                        let stride = self.rgba.stride(0);
-                        let src = self.rgba.data(0);
-                        let mut out = vec![0_u8; row_bytes * h as usize];
-                        for row in 0..h as usize {
-                            out[row * row_bytes..(row + 1) * row_bytes]
-                                .copy_from_slice(&src[row * stride..row * stride + row_bytes]);
-                        }
-                        alpha::apply(&mask, w, h, &mut out)?;
-                        latest = Some((w, h, out));
-                    }
-                    Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
-                    Err(ffmpeg::Error::Eof) => break,
-                    Err(error) => return Err(error.to_string()),
+            let mut mask = Vec::new();
+            let mut received = false;
+            drain_frames(&mut self.decoder, &mut self.scratch, |scratch| {
+                let next_mask = self.pending_masks.take(scratch.pts())?;
+                if scratch.width() > 0 && scratch.height() > 0 {
+                    std::mem::swap(&mut self.decoded, scratch);
+                    mask = next_mask;
+                    received = true;
                 }
+                Ok(true)
+            })?;
+            if !received {
+                return Ok(None);
             }
-            Ok(latest)
+            let (w, h) = (self.decoded.width(), self.decoded.height());
+            if !mask.is_empty() && (w, h) != self.output_dims {
+                return Err("Live alpha dimensions do not match decoded video".into());
+            }
+            ensure_frame(&mut self.rgba, Pixel::RGBA, w, h);
+            self.scaler.run(&self.decoded, &mut self.rgba)?;
+            let mut out = copy_strided_to_packed(
+                self.rgba.data(0),
+                self.rgba.stride(0),
+                w as usize * BYTES_PER_PIXEL,
+                h as usize,
+            );
+            self.alpha_decoder.apply(&mask, w, h, &mut out)?;
+            Ok(Some((w, h, out)))
         }
     }
 }
 
-#[cfg(feature = "stream")]
+#[cfg(all(
+    feature = "stream",
+    any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "android"
+    )
+))]
 pub use codec_impl::{LiveVideoDecoder, LiveVideoEncoder};
-
-#[cfg(all(feature = "stream", target_os = "android"))]
-pub use codec_impl::set_android_hardware_encoders;

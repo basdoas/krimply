@@ -1,15 +1,16 @@
 use crate::animation::{Instant, Timing, Transition, ease_out_cubic};
 use std::time::Duration;
 
-use super::{Color, Rect, rounded_rect};
-use ika::draw::RoundedRect;
+use super::{Rect, surface::ika_rect};
+use ika::{draw::Corners, gpu::canvas::Canvas};
 pub use nori_theme::ScrollbarLayout;
+use nori_theme::ScrollbarStyle;
 
 pub const HOVER_HIT_SIZE: f32 =
     ScrollbarLayout::OVERLAY.edge_inset[1] + ScrollbarLayout::OVERLAY.thickness[1];
 const SCROLLBAR_THUMB_HOVER_ALPHA: f32 = 0.40;
 const SCROLLBAR_THUMB_ACTIVE_ALPHA: f32 = 0.60;
-const SCROLL_TIMING: Timing = Timing {
+pub(crate) const SCROLL_TIMING: Timing = Timing {
     duration: Duration::from_millis(200),
     easing: ease_out_cubic,
 };
@@ -36,30 +37,17 @@ pub struct Scrollbar {
     pub content_length: f64,
     pub viewport_length: f64,
     pub value: f64,
-    pub color: Color,
-    pub outline_color: Color,
     pub state: ScrollbarState,
     pub layout: ScrollbarLayout,
 }
 
-#[derive(Clone, Copy)]
-pub enum Axis {
-    Horizontal,
-    Vertical,
-}
+pub use panko_geometry::Axis;
 
 #[derive(Clone, Copy)]
 pub struct ScrollbarMetrics {
     pub track: Rect,
     pub thumb: Rect,
     pub max_value: f64,
-}
-
-#[derive(Clone, Copy)]
-pub struct ScrollAnimation {
-    pub source: f64,
-    pub target: f64,
-    pub elapsed: Duration,
 }
 
 pub struct Indicator {
@@ -156,6 +144,17 @@ impl Indicator {
         self.fade.value() as f32
     }
 
+    pub fn style(&self, colors: &nori_theme::Colors) -> ScrollbarStyle {
+        let mut style = ScrollbarStyle::overlay(
+            colors.view_fg,
+            colors.scrollbar_outline,
+            self.expansion(),
+            false,
+        );
+        style.thumb = colors.view_fg.alpha_multiply(self.thumb.value() as f32);
+        style.alpha_multiply(self.opacity())
+    }
+
     pub fn expansion(&self) -> f32 {
         self.resize.value() as f32
     }
@@ -171,10 +170,8 @@ pub fn metrics(scrollbar: Scrollbar) -> Option<ScrollbarMetrics> {
     }
 
     let track = scrollbar_track(scrollbar);
-    let track_length = match scrollbar.axis {
-        Axis::Horizontal => track.width(),
-        Axis::Vertical => track.height(),
-    };
+    let axis = scrollbar.axis.index();
+    let track_length = track.size()[axis];
     if track_length <= 0.0 {
         return None;
     }
@@ -189,24 +186,16 @@ pub fn metrics(scrollbar: Scrollbar) -> Option<ScrollbarMetrics> {
         } else {
             0.0
         },
-        scrollbar.layout.min_thumb,
+        // Inline editors can be shorter than the theme minimum. Reserve
+        // one expanded thumb width of travel before applying that minimum.
+        scrollbar.layout.min_thumb.min(f64::from(
+            (track_length - scrollbar.layout.thickness[1]).max(0.),
+        )),
         scrollbar.layout.max_thumb_fraction,
     );
-    let thickness = scrollbar_thickness(scrollbar);
-    let thumb = match scrollbar.axis {
-        Axis::Horizontal => Rect::from_xywh(
-            track.left() + thumb_offset as f32,
-            track.top(),
-            thumb_length as f32,
-            thickness,
-        ),
-        Axis::Vertical => Rect::from_xywh(
-            track.left(),
-            track.top() + thumb_offset as f32,
-            thickness,
-            thumb_length as f32,
-        ),
-    };
+    let mut thumb = track;
+    thumb.min[axis] += thumb_offset as f32;
+    thumb.max[axis] = thumb.min[axis] + thumb_length as f32;
 
     Some(ScrollbarMetrics {
         track,
@@ -215,97 +204,35 @@ pub fn metrics(scrollbar: Scrollbar) -> Option<ScrollbarMetrics> {
     })
 }
 
-/// Shapes are ordered from the trough to the thumb outline.
-pub fn draw(scrollbar: Scrollbar, shape: impl FnMut(RoundedRect)) {
-    draw_shapes(scrollbar, scrollbar_thumb_alpha(scrollbar.state), shape);
-}
-
-pub fn draw_indicator(
-    mut scrollbar: Scrollbar,
-    indicator: &Indicator,
-    shape: impl FnMut(RoundedRect),
-) {
-    let opacity = indicator.opacity();
-    if opacity > 0. {
-        scrollbar.color = scrollbar.color.alpha_multiply(opacity);
-        scrollbar.outline_color = scrollbar.outline_color.alpha_multiply(opacity);
-        draw_shapes(scrollbar, indicator.thumb.value() as f32, shape);
+impl Scrollbar {
+    pub fn paint(self, canvas: &Canvas, style: ScrollbarStyle) {
+        let Some(metrics) = metrics(self) else {
+            return;
+        };
+        let corners = Corners::Round(self.axis.perp().coordinate(metrics.track.size()) * 0.5);
+        let thumb = ika_rect(metrics.thumb);
+        canvas.rect(ika_rect(metrics.track), corners, style.track);
+        canvas.rect(thumb, corners, style.thumb);
+        canvas.outline(thumb, corners, 1., style.outline);
     }
-}
-
-fn draw_shapes(scrollbar: Scrollbar, thumb_alpha: f32, mut shape: impl FnMut(RoundedRect)) {
-    let mut style = nori_theme::ScrollbarStyle::overlay(
-        scrollbar.color,
-        scrollbar.outline_color,
-        scrollbar.state.expansion,
-        scrollbar.state.active,
-    );
-    style.thumb = scrollbar.color.alpha_multiply(thumb_alpha);
-    draw_with_style(scrollbar, style, &mut shape);
-}
-
-pub fn draw_with_style(
-    scrollbar: Scrollbar,
-    style: nori_theme::ScrollbarStyle,
-    mut shape: impl FnMut(RoundedRect),
-) {
-    let Some(metrics) = metrics(scrollbar) else {
-        return;
-    };
-    if !style.track.is_transparent() {
-        shape(rounded_rect(
-            metrics.track,
-            style.radius.unwrap_or(scrollbar_thickness(scrollbar) / 2.0),
-            style.track,
-            None,
-        ));
-    }
-    let radius = style.radius.unwrap_or(scrollbar_thickness(scrollbar) / 2.0);
-    shape(rounded_rect(metrics.thumb, radius, style.thumb, None));
-    shape(rounded_rect(
-        metrics.thumb,
-        radius,
-        style.outline,
-        Some(1.0),
-    ));
-}
-
-pub fn animate_scroll(animation: ScrollAnimation) -> (f64, bool) {
-    SCROLL_TIMING.sample(animation.source, animation.target, animation.elapsed)
 }
 
 fn scrollbar_track(scrollbar: Scrollbar) -> Rect {
-    let thickness = scrollbar_thickness(scrollbar);
-    let [idle, expanded] = scrollbar.layout.edge_inset;
-    let edge_margin = idle + (expanded - idle) * scrollbar.state.expansion.clamp(0.0, 1.0);
-    let end = scrollbar.layout.end_inset;
-    match scrollbar.axis {
-        Axis::Horizontal => Rect::from_xywh(
-            scrollbar.bounds.left() + end,
-            scrollbar.bounds.bottom() - edge_margin - thickness,
-            (scrollbar.bounds.width() - end * 2.0).max(0.0),
-            thickness,
-        ),
-        Axis::Vertical => Rect::from_xywh(
-            scrollbar.bounds.right() - edge_margin - thickness,
-            scrollbar.bounds.top() + end,
-            thickness,
-            (scrollbar.bounds.height() - end * 2.0).max(0.0),
-        ),
-    }
-}
-
-fn scrollbar_thickness(scrollbar: Scrollbar) -> f32 {
-    let [idle, expanded] = scrollbar.layout.thickness;
-    idle + (expanded - idle) * scrollbar.state.expansion.clamp(0.0, 1.0)
-}
-
-fn scrollbar_thumb_alpha(state: ScrollbarState) -> f32 {
-    if state.active {
-        SCROLLBAR_THUMB_ACTIVE_ALPHA
-    } else {
-        super::overlay::THUMB_ALPHA
-            + (SCROLLBAR_THUMB_HOVER_ALPHA - super::overlay::THUMB_ALPHA)
-                * state.expansion.clamp(0.0, 1.0)
-    }
+    let expansion = scrollbar.state.expansion.clamp(0.0, 1.0);
+    let interpolate = |[idle, expanded]: [f32; 2]| idle + (expanded - idle) * expansion;
+    let thickness = interpolate(scrollbar.layout.thickness);
+    let edge_margin = interpolate(scrollbar.layout.edge_inset);
+    let axis = scrollbar.axis.index();
+    let cross = scrollbar.axis.perp().index();
+    let extent = scrollbar.bounds.size()[axis];
+    let end = scrollbar.layout.end_inset.min(extent / 4.);
+    let mut origin = scrollbar.bounds.min;
+    origin[axis] += end;
+    origin[cross] = scrollbar.bounds.max[cross] - edge_margin - thickness;
+    Rect::from_min_size(
+        origin,
+        scrollbar
+            .axis
+            .vector((extent - end * 2.0).max(0.0), thickness),
+    )
 }

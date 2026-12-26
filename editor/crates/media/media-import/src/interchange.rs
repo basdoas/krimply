@@ -2,10 +2,113 @@
 use super::av::{check_cancellation, remux_to};
 use super::*;
 use percent_encoding::percent_decode_str;
-use shrimply_project_document::project::{InterchangeDocument, VisualSource};
+use shrimply_project_document::project::{
+    AudioSource, AudioTrack, AudioTransition, InterchangeDocument, SequenceReference,
+    TransitionSide, VisualSource, VisualTrack, VisualTransition, scaled_time_delta,
+};
 use shrimply_resource_pipeline::CancelToken;
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read};
 use std::ops::Range;
+use uuid::Uuid;
+
+pub mod math;
+
+pub mod xml {
+    use std::fs;
+    use std::path::Path;
+
+    use roxmltree::{Document, Node, ParsingOptions};
+
+    pub type Element<'a> = Node<'a, 'a>;
+
+    pub fn read_file(path: &Path) -> Result<String, String> {
+        fs::read_to_string(path)
+            .map_err(|error| format!("Could not read {}: {error}", path.display()))
+    }
+
+    pub fn parse_str(xml: &str) -> Result<Document<'_>, roxmltree::Error> {
+        Document::parse_with_options(
+            xml,
+            ParsingOptions {
+                allow_dtd: true,
+                ..ParsingOptions::default()
+            },
+        )
+    }
+
+    pub fn children<'a, 'input>(
+        node: Node<'a, 'input>,
+        name: &'static str,
+    ) -> impl Iterator<Item = Node<'a, 'input>> {
+        node.children()
+            .filter(move |child| child.has_tag_name(name))
+    }
+
+    pub fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
+        node.children().find(|child| child.has_tag_name(name))
+    }
+
+    pub fn at<'a, 'input>(node: Node<'a, 'input>, path: &[&str]) -> Option<Node<'a, 'input>> {
+        path.iter().try_fold(node, |node, name| child(node, name))
+    }
+
+    pub fn text<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
+        child(node, name)?
+            .text()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    }
+
+    pub fn number<T: std::str::FromStr>(node: Node<'_, '_>, name: &str) -> Option<T> {
+        text(node, name)?.parse().ok()
+    }
+
+    pub fn attr<T: std::str::FromStr>(node: Node<'_, '_>, name: &str) -> Option<T> {
+        node.attribute(name)?.parse().ok()
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum MediaTrackKind {
+    Video,
+    Audio,
+}
+
+pub fn sequence_reference(sequence_id: Uuid) -> SequenceReference {
+    SequenceReference {
+        sequence_id,
+        instance_id: Uuid::new_v4(),
+    }
+}
+
+pub struct NestedClip {
+    pub sequence_id: Uuid,
+    pub range: Range<Time>,
+    pub source_offset: Time,
+    pub source_duration: Time,
+}
+
+impl NestedClip {
+    pub fn video(&self, canvas_size: CanvasSize) -> VideoItem {
+        let mut item = VideoItem::background_item(canvas_size, self.range.start, self.range.end);
+        item.content = VisualSource::FoldedSequence(sequence_reference(self.sequence_id));
+        item.time_offset = self.source_offset;
+        item.source_duration = self.source_duration;
+        item
+    }
+
+    pub fn audio(&self) -> AudioItem {
+        AudioItem::builder(self.range.start, self.range.end)
+            .gain_db(0.0)
+            .source(AudioSource::FoldedSequence(sequence_reference(
+                self.sequence_id,
+            )))
+            .time_offset(self.source_offset)
+            .source_duration(self.source_duration)
+            .build()
+    }
+}
 
 pub struct MediaClip {
     pub path: PathBuf,
@@ -14,63 +117,193 @@ pub struct MediaClip {
     pub source_duration: Option<Time>,
     /// Zero-based index among streams of the requested media kind.
     pub stream: u32,
+    pub enabled: bool,
+    pub speed: Fraction,
+    pub group_id: Option<u64>,
+    pub level: f32,
+    pub fades: [Time; 2],
 }
 
 impl MediaClip {
+    pub fn new(path: PathBuf, range: Range<Time>) -> Self {
+        Self {
+            path,
+            range,
+            source_offset: Time::ZERO,
+            source_duration: None,
+            stream: 0,
+            enabled: true,
+            speed: shrimply_project_document::default_playback_speed(),
+            group_id: None,
+            level: 1.0,
+            fades: [Time::ZERO; 2],
+        }
+    }
+
+    fn fades<T>(&self, fade: impl Fn(TransitionSide, Time) -> T) -> [Option<T>; 2] {
+        let [intro, outro] = self.fades;
+        let (intro, outro) = shrimply_timeline_edit::edit::fitted_transition_durations(
+            range_duration(&self.range),
+            (intro > Time::ZERO).then_some(intro),
+            (outro > Time::ZERO).then_some(outro),
+        );
+        [
+            intro.map(|duration| fade(TransitionSide::Intro, duration)),
+            outro.map(|duration| fade(TransitionSide::Outro, duration)),
+        ]
+    }
+
     fn source_duration(&self) -> Time {
         self.source_duration.unwrap_or_else(|| {
             self.source_offset
-                .saturating_add(self.range.end.saturating_sub(self.range.start))
+                .saturating_add(scaled_time_delta(range_duration(&self.range), self.speed))
         })
     }
 
     pub fn video(&self, canvas_size: CanvasSize) -> VideoItem {
-        let duration = self.range.end.saturating_sub(self.range.start);
-        let (content, dimensions) = match image_reference(&self.path, canvas_size, duration) {
-            Some((content, size)) => (content, size.ok()),
-            None => (
-                VisualSource::Media,
-                video_dimensions(&self.path, self.stream),
-            ),
+        let (content, dimensions) =
+            match image_reference(&self.path, canvas_size, range_duration(&self.range)) {
+                Some((content, size)) => (content, size.ok()),
+                None => (
+                    VisualSource::Media,
+                    video_dimensions(&self.path, self.stream),
+                ),
+            };
+        let mut item = VideoItem {
+            start: self.range.start,
+            end: self.range.end,
+            time_offset: self.source_offset,
+            source_duration: self.source_duration(),
+            content,
+            track_id: self.stream,
+            file: Asset::new(&self.path),
+            playback_speed: self.speed.into(),
+            group_id: self.group_id,
+            ..Default::default()
         };
-        let transform = dimensions
-            .filter(|size| size.x > 0 && size.y > 0)
-            .map(|size| Transform::natural_size(canvas_size, size.x, size.y))
-            .unwrap_or_else(|| Transform::fill(canvas_size));
-        let mut item = VideoItem::background_item(canvas_size, self.range.start, self.range.end);
-        item.time_offset = self.source_offset;
-        item.source_duration = self.source_duration();
-        item.transform = transform.clone();
-        item.default_transform = Some(transform);
-        let size = dimensions.unwrap_or_default();
-        item.source_width = size.x;
-        item.source_height = size.y;
-        if matches!(&content, VisualSource::LayeredImage(_)) {
-            item.sample_method =
-                TimelineValue::new_const(shrimply_property_model::VideoSampleMethod::Nearest);
+        configure_video_item(&mut item, canvas_size, dimensions);
+        if self.level != 1.0 {
+            item.compositing.opacity = TimelineValue::new_const(self.level.min(1.0));
         }
-        item.content = content;
-        item.track_id = self.stream;
-        item.file = Asset::new(&self.path);
+        [item.transitions.intro, item.transitions.outro] =
+            self.fades(|side, duration| VisualTransition::new(side, duration, canvas_size));
+        if !self.enabled {
+            item.visibility = TimelineValue::new_const(TimelineBool::False);
+        }
         item
     }
 
     pub fn audio(&self) -> AudioItem {
-        AudioItem::builder(self.range.start, self.range.end)
+        let mut item = AudioItem::builder(self.range.start, self.range.end)
+            .gain_db(if self.level > 0.0 {
+                math::gain_db(self.level)
+            } else {
+                0.0
+            })
             .time_offset(self.source_offset)
             .source_duration(self.source_duration())
             .track_id(self.stream)
+            .playback_speed(self.speed)
+            .group_id(self.group_id)
             .file(Asset::new(&self.path))
-            .build()
+            .build();
+        item.enabled = self.enabled && self.level > 0.0;
+        [item.transitions.intro, item.transitions.outro] = self.fades(AudioTransition::new);
+        item
     }
 }
 
-pub fn document(project: Project, warnings: Vec<String>) -> Result<InterchangeDocument, String> {
+pub fn push_tracks(
+    project: &mut Project,
+    kind: MediaTrackKind,
+    enabled: bool,
+    clips: Vec<MediaClip>,
+    warnings: &mut BTreeSet<String>,
+) {
+    // An interchange track can contain overlapping source intervals even without
+    // transition records. Put those clips on adjacent tracks so both cuts survive.
+    let (lanes, overflowed) = pack_lanes(
+        clips
+            .into_iter()
+            .map(|clip| (clip.range.clone(), clip))
+            .collect(),
+    );
+    if overflowed {
+        warnings.insert("Overlapping clips were placed on adjacent tracks.".into());
+    }
+    match kind {
+        MediaTrackKind::Video => project.video_tracks.extend(lanes.into_iter().map(|clips| {
+            VisualTrack {
+                enabled,
+                items: clips
+                    .into_iter()
+                    .map(|clip| clip.video(project.canvas_size))
+                    .collect(),
+                ..VisualTrack::default()
+            }
+        })),
+        MediaTrackKind::Audio => {
+            project
+                .audio_tracks
+                .extend(lanes.into_iter().map(|clips| AudioTrack {
+                    enabled,
+                    items: clips.into_iter().map(|clip| clip.audio()).collect(),
+                    ..AudioTrack::default()
+                }))
+        }
+    }
+}
+
+pub fn document(
+    project: Project,
+    warnings: impl IntoIterator<Item = String>,
+) -> Result<InterchangeDocument, String> {
     Ok(InterchangeDocument {
         project: serde_json::to_value(project)
             .map_err(|error| format!("Could not encode imported project: {error}"))?,
-        warnings,
+        warnings: warnings.into_iter().collect(),
     })
+}
+
+pub fn project_name(explicit: Option<&str>, source: &Path, fallback: &str) -> String {
+    explicit
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            source
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+pub fn project_base(path: &Path) -> &Path {
+    path.parent()
+        .filter(|base| !base.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub fn resolve_media_path(project: &Path, reference: &str) -> Result<PathBuf, String> {
+    let path = interchange_path(project_base(project), &reference.replace('\\', "/"))?;
+    std::path::absolute(path).map_err(|error| error.to_string())
+}
+
+pub fn warn_if_offline(path: &Path, warnings: &mut BTreeSet<String>) {
+    if !path.is_file() {
+        warnings.insert(format!("Media is offline: {}", path.display()));
+    }
+}
+
+pub fn range_duration(range: &Range<Time>) -> Time {
+    range.end.saturating_sub(range.start)
+}
+
+pub fn intersect_range(first: &Range<Time>, second: &Range<Time>) -> Range<Time> {
+    first.start.max(second.start)..first.end.min(second.end)
+}
+
+pub fn snapped_range(range: &Range<Time>, step: Time) -> Range<Time> {
+    range.start.snapped(step)..range.end.snapped(step)
 }
 
 pub fn pack_tracks<T>(mut clips: Vec<(Range<Time>, T)>) -> Vec<Vec<T>> {
@@ -85,6 +318,15 @@ pub fn pack_tracks<T>(mut clips: Vec<(Range<Time>, T)>) -> Vec<Vec<T>> {
         }
     }
     tracks.into_iter().map(|(_, items)| items).collect()
+}
+
+pub fn pack_lanes<T>(clips: Vec<(Range<Time>, T)>) -> (Vec<Vec<T>>, bool) {
+    let mut lanes = pack_tracks(clips);
+    if lanes.is_empty() {
+        lanes.push(Vec::new());
+    }
+    let overflowed = lanes.len() > 1;
+    (lanes, overflowed)
 }
 
 /// File-backed pictures that an interchange document can reference without running a generator.
@@ -184,10 +426,10 @@ pub fn save_interchange_project(
     destination: &Path,
     mut project: Project,
     cancellation: CancelToken,
+    save: impl FnOnce(&Path, &Project) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut outputs = HashMap::new();
-    let sources: std::collections::BTreeSet<_> =
-        project.assets().into_iter().map(Asset::path).collect();
+    let sources: BTreeSet<_> = project.assets().into_iter().map(Asset::path).collect();
     for path in sources {
         check_cancellation(&cancellation)?;
         if !requires_remux(path)? {
@@ -207,7 +449,7 @@ pub fn save_interchange_project(
         }
     });
     check_cancellation(&cancellation)?;
-    shrimply_project_document::project::create_project_file(destination, &project)?;
+    save(destination, &project)?;
     for output in outputs.into_values() {
         output.keep();
     }

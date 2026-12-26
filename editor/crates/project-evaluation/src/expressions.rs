@@ -1,20 +1,22 @@
 use std::{
-    any::TypeId,
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     fmt::Write,
     rc::Rc,
-    time::{Duration, Instant},
 };
+use web_time::{Duration, Instant};
 
 use ebi_lang::{
     Limits,
     core::{Diagnostic, ListLength, Number, Type, Unit, Value, cache::Cache, math},
     editing::native_signature,
-    expression::{Bindings, CheckedExpression, Interface},
+    expression::{Bindings, CheckedExpression, Evaluation, Interface},
     prelude::{self, Parameter},
 };
 use panko_core::{Fraction, motion_noise};
-use shrimply_property_model::timeline_value::{TimelineExpressionValue, expression_number};
+use shrimply_property_model::timeline_value::{
+    TimelineExpression, TimelineValueType, expression_number,
+};
 use uuid::Uuid;
 
 use super::TransformEvaluation;
@@ -40,17 +42,7 @@ const INPUTS: &[(&str, Type)] = &[
     ("source_height", NUMBER),
     ("seed", NUMBER),
 ];
-const HOST_FUNCTIONS: &[&str] = &["vol", "mouth", "random", "shake"];
-
-pub fn expression_symbols() -> impl Iterator<Item = &'static str> {
-    INPUTS
-        .iter()
-        .map(|(name, _)| *name)
-        .chain(HOST_FUNCTIONS.iter().copied())
-        .chain(["value"])
-}
-
-fn limits() -> Limits {
+pub(super) fn limits() -> Limits {
     Limits {
         max_operations: 100_000,
         max_native_work: 100_000,
@@ -70,11 +62,36 @@ pub struct PropertyExpression {
 }
 
 impl PropertyExpression {
-    pub fn new<T: TimelineExpressionValue>(example: &'static str) -> Self {
+    pub fn new<T: TimelineValueType>(example: &'static str) -> Self {
         Self {
             interface: interface(T::expression_type()),
             example,
         }
+    }
+
+    pub fn completion_words(&self) -> Vec<String> {
+        fn fields(ty: &Type, words: &mut Vec<String>) {
+            match ty {
+                Type::List(item, _) | Type::Option(item) => fields(item, words),
+                Type::Record(record) => {
+                    for (name, ty) in record {
+                        words.push(name.clone());
+                        fields(ty, words);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut words = self
+            .interface
+            .inputs()
+            .map(|(name, _)| name)
+            .chain(self.interface.functions().map(|f| f.name))
+            .chain(["reflect"])
+            .map(str::to_owned)
+            .collect();
+        fields(self.interface.result(), &mut words);
+        words
     }
 
     pub fn accepts(&self, source: &str) -> bool {
@@ -129,6 +146,7 @@ impl PropertyExpression {
 }
 
 pub struct TransformExpressionCache {
+    pub(super) scenes: Cache<Uuid, super::signals::SceneEntry>,
     entries: Cache<Uuid, CachedExpression, Rc<CachedExpression>>,
 }
 
@@ -141,7 +159,7 @@ pub struct ExpressionDiagnostic {
 
 struct CachedExpression {
     source: String,
-    property: TypeId,
+    property: Type,
     checked: Result<CheckedExpression, Diagnostic>,
     last_error: RefCell<Option<String>>,
 }
@@ -150,6 +168,7 @@ impl Default for TransformExpressionCache {
     fn default() -> Self {
         let limits = Limits::default();
         Self {
+            scenes: Cache::new(limits.max_cache_bytes, limits.max_cache_entries),
             entries: Cache::new(limits.max_cache_bytes, limits.max_cache_entries),
         }
     }
@@ -166,27 +185,12 @@ impl TransformExpressionCache {
             })
     }
 
-    pub(crate) fn eval_timeline_value<T: TimelineExpressionValue>(
-        &mut self,
-        eval: &TransformEvaluation,
-        value_id: Uuid,
-        source: &str,
-        base: &T,
-    ) -> Option<T> {
-        self.eval_timeline_value_result(eval, value_id, source, base)
-            .ok()
-    }
-
-    pub fn eval_timeline_value_result<T: TimelineExpressionValue>(
-        &mut self,
-        eval: &TransformEvaluation,
-        value_id: Uuid,
-        source: &str,
-        base: &T,
-    ) -> Result<T, String> {
-        let property = TypeId::of::<T>();
-        let entry = if let Some(entry) = self.entries.get(&value_id)
-            && entry.property == property
+    fn program(&mut self, slot: &super::signals::Property<'_>) -> Rc<CachedExpression> {
+        let value_id = slot.id;
+        let ty = (slot.ty)();
+        let source = slot.expression.source.as_str();
+        if let Some(entry) = self.entries.get(&value_id)
+            && entry.property == ty
             && entry.source == source
         {
             shrimply_profiling::increment("Expression cache / Hit");
@@ -195,7 +199,7 @@ impl TransformExpressionCache {
             shrimply_profiling::increment("Expression cache / Miss");
             let _measurement = shrimply_profiling::measure("Expression / Check");
             let started = Instant::now();
-            let checked = check(source, interface(T::expression_type()));
+            let checked = check(source, interface(ty.clone()));
             if started.elapsed() >= SLOW_EXPRESSION_LOG_THRESHOLD {
                 tracing::debug!(%value_id, source_len = source.len(), elapsed_us = started.elapsed().as_micros(), "slow property expression check");
             }
@@ -208,35 +212,97 @@ impl TransformExpressionCache {
                 ));
             let entry = Rc::new(CachedExpression {
                 source: source.into(),
-                property,
+                property: ty,
                 checked,
                 last_error: RefCell::new(None),
             });
             self.entries.insert(value_id, entry.clone(), bytes);
             entry
-        };
+        }
+    }
+
+    pub(super) fn evaluate_property(
+        &mut self,
+        eval: &TransformEvaluation,
+        property: &super::signals::Property<'_>,
+    ) -> Result<Evaluation, String> {
+        let inputs = self.signal_values(eval, &property.expression.connections)?;
+        self.evaluate(eval, property, inputs)
+    }
+
+    pub(super) fn evaluate(
+        &mut self,
+        eval: &TransformEvaluation,
+        property: &super::signals::Property<'_>,
+        overrides: BTreeMap<String, Value>,
+    ) -> Result<Evaluation, String> {
+        let entry = self.program(property);
         let _measurement = shrimply_profiling::measure("Expression / Evaluate");
         let result = entry
             .checked
             .as_ref()
             .map_err(ToString::to_string)
             .and_then(|program| {
+                let overrides = program
+                    .ports
+                    .resolve(&property.expression.parameters, overrides)?;
                 let frame = Frame::new(eval);
-                let input = frame.inputs(program, base)?;
-                let value = program
-                    .evaluate(input, &|name, args| frame.call(name, args))
-                    .map_err(|error| error.to_string())?;
-                base.expression_output(value)
-                    .ok_or_else(|| "expression returned an invalid property value".to_string())
+                let input = frame.inputs(program, property.base, &entry.property)?;
+                program
+                    .evaluate_with(input, &overrides, &|name, args| frame.call(name, args))
+                    .map_err(|error| error.to_string())
             });
         if let Err(error) = &result {
             let mut previous = entry.last_error.borrow_mut();
             if previous.as_ref() != Some(error) {
-                tracing::warn!(item = %eval.item_id, %value_id, "{error}");
+                tracing::warn!(item = %eval.item_id, value_id = %property.id, "{error}");
                 *previous = Some(error.clone());
             }
         }
         result
+    }
+
+    pub fn property_ports(
+        &mut self,
+        property: &super::signals::Property<'_>,
+    ) -> Result<std::sync::Arc<ebi_lang::reflection::Ports>, String> {
+        let entry = self.program(property);
+        let program = entry.checked.as_ref().map_err(ToString::to_string)?;
+        Ok(program.ports.clone())
+    }
+
+    pub(super) fn resolve_property<T: TimelineValueType>(
+        &mut self,
+        eval: &TransformEvaluation,
+        id: Uuid,
+        expression: &TimelineExpression,
+        base: &T,
+    ) -> Result<T, String> {
+        let property = super::signals::Property {
+            id,
+            ty: T::expression_type,
+            expression,
+            base: &base,
+        };
+        let result = self.evaluate_property(eval, &property)?;
+        base.expression_output(result.value)
+            .ok_or_else(|| "expression returned an invalid property value".into())
+    }
+
+    #[cfg(test)]
+    fn eval_timeline_value_result<T: TimelineValueType>(
+        &mut self,
+        eval: &TransformEvaluation,
+        id: Uuid,
+        source: &str,
+        base: &T,
+    ) -> Result<T, String> {
+        self.resolve_property(
+            eval,
+            id,
+            &TimelineExpression::new(source.into(), true),
+            base,
+        )
     }
 }
 
@@ -252,7 +318,7 @@ fn components(ty: &Type) -> &'static [&'static str] {
 
 fn interface(ty: Type) -> Interface {
     let names = components(&ty);
-    let mut interface = Interface::new(ty.clone()).input("value", ty);
+    let mut interface = Interface::new(ty.clone()).with_ports().input("value", ty);
     for (name, ty) in INPUTS {
         interface = interface.input(name, ty.clone());
     }
@@ -307,15 +373,16 @@ impl<'a> Frame<'a> {
     fn new(evaluation: &'a TransformEvaluation) -> Self {
         Self {
             evaluation,
-            random: Cell::new(evaluation.seed as u32),
+            random: Cell::new(evaluation.seed()),
             shake_calls: Cell::new(0),
         }
     }
 
-    fn inputs<T: TimelineExpressionValue>(
+    fn inputs(
         &self,
         program: &CheckedExpression,
-        base: &T,
+        base: &dyn super::signals::PropertyInput,
+        ty: &Type,
     ) -> Result<Bindings, String> {
         let eval = self.evaluation;
         let mut base_value = None;
@@ -340,34 +407,30 @@ impl<'a> Frame<'a> {
                     } else {
                         eval.source_height
                     }),
-                    "seed" => integer(eval.seed as u32),
+                    "seed" => integer(eval.seed()),
                     name => {
                         if base_value.is_none() {
-                            base_value = Some(base.expression_input()?);
+                            base_value = Some(base.sample(eval.local_time)?);
                         }
                         let value = base_value.as_ref().expect("prepared expression base");
-                        match name {
-                            "value" => value.clone(),
-                            "x" if matches!(value, Value::Number(_)) => value.clone(),
-                            "x" | "y" | "z" => {
-                                let index = usize::from(name.as_bytes()[0] - b'x');
-                                value
+                        if name == "value" {
+                            value.clone()
+                        } else {
+                            let index = components(ty)
+                                .iter()
+                                .position(|&n| n == name)
+                                .ok_or_else(|| format!("unknown expression input '{name}'"))?;
+                            match value {
+                                Value::Number(_) => value.clone(),
+                                Value::Color(color) => {
+                                    number(color.0.to_array()[index], Unit::Number)
+                                }
+                                _ => value
                                     .list()?
                                     .get(index)
                                     .cloned()
-                                    .ok_or("missing vector component")?
+                                    .ok_or("missing vector component")?,
                             }
-                            "r" | "g" | "b" | "a" => {
-                                let Value::Color(color) = value else {
-                                    return Err("expected a color".into());
-                                };
-                                let index = ["r", "g", "b", "a"]
-                                    .iter()
-                                    .position(|channel| *channel == name)
-                                    .expect("color channel");
-                                number(color.0.to_array()[index], Unit::Number)
-                            }
-                            _ => return Err(format!("unknown expression input '{name}'")),
                         }
                     }
                 };
@@ -402,16 +465,17 @@ impl<'a> Frame<'a> {
                     stream
                 };
                 let value =
-                    motion_noise::shake_sample(eval.item_seed as u32, math::to_f64(phase)?, stream);
+                    motion_noise::shake_sample(eval.item_seed(), math::to_f64(phase)?, stream);
                 Ok(number(math::functions::approximate(value)?, Unit::Number))
             }
             "vol" | "mouth" => {
                 let indices = track_indices(args.get("tracks"))?;
                 if name == "vol" {
                     let value = if indices.is_empty() {
-                        eval.volume_mixer.all()
+                        eval.audio.volume.all()
                     } else {
-                        eval.volume_mixer
+                        eval.audio
+                            .volume
                             .selected(&indices)
                             .map_err(|error| error.to_string())?
                     };
@@ -425,10 +489,12 @@ impl<'a> Frame<'a> {
                 } else {
                     let item_id = eval.item_id.as_u128();
                     let value = if indices.is_empty() {
-                        eval.mouth_mixer
+                        eval.audio
+                            .mouth
                             .all(item_id, eval.item_start, eval.item_end)
                     } else {
-                        eval.mouth_mixer
+                        eval.audio
+                            .mouth
                             .selected(&indices, item_id, eval.item_start, eval.item_end)
                             .map_err(|error| error.to_string())?
                     };
@@ -482,6 +548,7 @@ mod tests {
 
     fn evaluation() -> TransformEvaluation {
         TransformEvaluation {
+            signals: None,
             item_id: Uuid::from_u128(1),
             local_time: Time::from_seconds(1),
             expression_time: Time::from_fraction(3, 2),
@@ -495,10 +562,7 @@ mod tests {
             },
             source_width: 0,
             source_height: 720,
-            volume_mixer: FrameVolumeMixer::silent(3),
-            mouth_mixer: FrameMouthMixer::silent(3),
-            seed: 0x1234,
-            item_seed: 0x2345,
+            audio: crate::FrameAudioAnalysis::silent(3),
         }
     }
 
@@ -565,11 +629,7 @@ mod tests {
         let eval = evaluation();
         let mut cache = TransformExpressionCache::default();
         let mut property = TimelineValue::new_const(Vec2::new(4.0, 8.0));
-        property.expression = Some(TimelineExpression {
-            id: Uuid::new_v4(),
-            enabled: true,
-            source: "[1, 2, 3]".into(),
-        });
+        property.expression = Some(TimelineExpression::new("[1, 2, 3]".into(), true));
         let invalid = resolve_with_error(&property, &eval, &mut cache);
         assert_eq!(invalid.value, Vec2::new(4.0, 8.0));
         assert!(invalid.error.unwrap().contains("List<Number,2>"));
@@ -643,9 +703,14 @@ mod tests {
     #[test]
     fn audio_track_selection_pending_and_random_are_frame_local() {
         let mut eval = evaluation();
-        eval.volume_mixer =
-            FrameVolumeMixer::resolving(3, |tracks| if tracks == [0, 2] { 0.75 } else { 0.25 });
-        eval.mouth_mixer = FrameMouthMixer::resolving(3, |tracks, item, start, end| {
+        eval.audio.volume = FrameVolumeMixer::resolving_values(3, |tracks| {
+            if tracks == [0, 2] {
+                VolumeValue::Ready(0.75)
+            } else {
+                VolumeValue::Pending
+            }
+        });
+        eval.audio.mouth = FrameMouthMixer::resolving(3, |tracks, item, start, end| {
             assert_eq!(
                 (item, start, end),
                 (1, Time::from_seconds(4), Time::from_seconds(7))
@@ -681,10 +746,7 @@ mod tests {
                 .unwrap_err()
                 .contains("loading")
         );
-        eval.volume_mixer = eval
-            .volume_mixer
-            .with_deferred_resolver(|_| VolumeValue::Pending)
-            .for_preparation();
+        eval.audio.volume = eval.audio.volume.for_preparation();
         assert!(
             cache
                 .eval_timeline_value_result(&eval, id, "vol([1])", &0.0f32)

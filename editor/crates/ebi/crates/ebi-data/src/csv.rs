@@ -1,9 +1,9 @@
-use crate::{Limits, validate};
+use crate::{Decoder, Limits, consume, validate_columns};
 use ebi_core::{Type, Value};
 use serde_json::Value as Json;
 
 pub fn decode(bytes: &[u8], ty: &Type, limits: Limits) -> Result<Value, String> {
-    let Type::List(row, _) = ty else {
+    let Type::List(row, length) = ty else {
         return Err("CSV requires List<Row>".into());
     };
     let Type::Record(fields) = row.as_ref() else {
@@ -16,59 +16,65 @@ pub fn decode(bytes: &[u8], ty: &Type, limits: Limits) -> Result<Value, String> 
     let Some(header) = rows.first() else {
         return Err("CSV has no header".into());
     };
-    let mut names = std::collections::BTreeSet::new();
-    for name in header {
-        if !names.insert(name) {
-            return Err(format!("duplicate CSV column '{name}'"));
-        }
-        if !fields.contains_key(name) {
-            return Err(format!("unknown CSV column '{name}'"));
-        }
+    validate_columns(header.iter().map(String::as_str), fields, "", "CSV column")?;
+    let data_rows = &rows[1..];
+    let mut decoder = Decoder::new(limits);
+    decoder.charge()?;
+    if !length.allows(data_rows.len()) {
+        return Err(format!(
+            "$: expected {ty}, found List with {} items",
+            data_rows.len()
+        ));
     }
-    for name in fields.keys() {
-        if !names.contains(name) {
-            return Err(format!("missing CSV column '{name}'"));
-        }
-    }
-    let mut out = vec![];
-    for (index, row) in rows.iter().enumerate().skip(1) {
-        if row.len() != header.len() {
+    let mut out = Vec::with_capacity(data_rows.len());
+    for (index, cells) in data_rows.iter().enumerate() {
+        if cells.len() != header.len() {
             return Err(format!(
                 "CSV row {} has {} fields, expected {}",
-                index + 1,
-                row.len(),
+                index + 2,
+                cells.len(),
                 header.len()
             ));
         }
-        let mut object = serde_json::Map::new();
-        for (name, text) in header.iter().zip(row) {
-            let ty = &fields[name];
-            let inner = if let Type::Option(inner) = ty {
-                inner.as_ref()
-            } else {
-                ty
-            };
-            let value = if matches!(ty, Type::Option(_)) && text.is_empty() {
-                Json::Null
-            } else if *inner == Type::Bool {
-                match text.as_str() {
-                    "true" => Json::Bool(true),
-                    "false" => Json::Bool(false),
-                    _ => {
-                        return Err(format!(
-                            "CSV row {} column {name}: expected true or false",
-                            index + 1
-                        ));
-                    }
-                }
-            } else {
-                Json::String(text.clone())
-            };
-            object.insert(name.clone(), value);
+        if 1 > limits.max_depth {
+            return Err(format!("$[{index}]: nesting limit exceeded"));
         }
-        out.push(Json::Object(object));
+        decoder.charge()?;
+        let record = header
+            .iter()
+            .zip(cells)
+            .map(|(name, text)| {
+                let col_ty = &fields[name];
+                let inner = match col_ty {
+                    Type::Option(inner) => inner.as_ref(),
+                    _ => col_ty,
+                };
+                let json = if matches!(col_ty, Type::Option(_)) && text.is_empty() {
+                    Json::Null
+                } else if *inner == Type::Bool {
+                    match text.as_str() {
+                        "true" => Json::Bool(true),
+                        "false" => Json::Bool(false),
+                        _ => {
+                            return Err(format!(
+                                "CSV row {} column {name}: expected true or false",
+                                index + 2
+                            ));
+                        }
+                    }
+                } else {
+                    Json::String(text.clone())
+                };
+                let value = decoder.convert(&json, col_ty, &format!("$[{index}].{name}"), 2)?;
+                Ok((name.clone(), value))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        out.push(Value::record(record));
     }
-    validate(&Json::Array(out), ty, limits)
+    Ok(Value::List(ebi_core::List::typed(
+        row.as_ref().clone(),
+        out,
+    )))
 }
 
 fn parse(text: &str, limit: usize) -> Result<Vec<Vec<String>>, String> {
@@ -78,7 +84,7 @@ fn parse(text: &str, limit: usize) -> Result<Vec<Vec<String>>, String> {
     let mut chars = text.chars().peekable();
     let mut quoted = false;
     let mut closed = false;
-    let mut count = 0usize;
+    let mut remaining = limit;
     while let Some(c) = chars.next() {
         if quoted {
             if c == '"' {
@@ -99,10 +105,7 @@ fn parse(text: &str, limit: usize) -> Result<Vec<Vec<String>>, String> {
             ',' | '\n' | '\r' => {
                 row.push(std::mem::take(&mut field));
                 closed = false;
-                count += 1;
-                if count > limit {
-                    return Err("CSV field limit exceeded".into());
-                }
+                consume(&mut remaining, 1, "CSV field limit exceeded")?;
                 if c != ',' {
                     if c == '\r' && chars.peek() == Some(&'\n') {
                         chars.next();

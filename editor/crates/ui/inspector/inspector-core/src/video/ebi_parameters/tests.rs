@@ -1,4 +1,5 @@
 use super::*;
+use shrimply_editor_state::player_state;
 use shrimply_project_document::project::{
     Asset, CanvasSize, Project, Time, VideoItem, VideoItemContent, VisualTrack,
 };
@@ -73,20 +74,19 @@ impl Fixture {
             .unwrap()
             .clone()
     }
-    fn card(&self) -> VideoCard {
-        let snapshot = self.controller.snapshot();
-        assert_eq!(snapshot.target, InspectorTarget::Item(self.address.clone()));
-        let mut cards = snapshot
-            .video
-            .expect("selected Ebi must have a video presentation")
-            .visual;
+    fn card(&self) -> InspectorItem {
+        let doc = self.controller.inspector_document();
+        assert_eq!(doc.target, InspectorTarget::Item(self.address.clone()));
+        let crate::InspectorListItem::Item(card) = &doc.categories[0].items[1] else {
+            panic!("Ebi parameters card must be an inspector item");
+        };
         assert_eq!(
-            cards[0].key, "ebi-parameters",
+            card.presentation.key, "ebi-parameters",
             "Ebi controls must precede generic visual and compositing cards, including during preparation or failure"
         );
-        cards.remove(0)
+        (**card).clone()
     }
-    fn ready_card(&self) -> VideoCard {
+    fn ready_card(&self) -> InspectorItem {
         let initial = self.card();
         if initial
             .section
@@ -132,7 +132,6 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.controller.ebi_reflection.borrow_mut().clear();
-        shrimply_project_document::project::shutdown_history().unwrap();
     }
 }
 
@@ -160,10 +159,10 @@ fn ebi_inspector_always_exposes_a_card_and_refreshes_off_playhead_controls() {
     let fixture = Fixture::new(SOURCE);
     let first = fixture.card();
     assert!(!first.section.controls.is_empty());
-    assert!(
-        crate::list::InspectorListState::default()
-            .expanded(&InspectorTarget::Item(fixture.address.clone()), first.key)
-    );
+    assert!(crate::list::InspectorListState::default().expanded(
+        &InspectorTarget::Item(fixture.address.clone()),
+        &first.presentation.key
+    ));
     let card = fixture.ready_card();
     let title = card
         .section
@@ -187,6 +186,21 @@ fn ebi_inspector_always_exposes_a_card_and_refreshes_off_playhead_controls() {
 
 #[test]
 fn ebi_inspector_control_edits_update_live_preview_without_changing_source() {
+    // Activating history sets the process-wide project path. Other inspector
+    // tests also start autosave workers and must never target this document.
+    const CHILD: &str = "SHRIMPLY_EBI_INSPECTOR_HISTORY_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", config.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
     let fixture = Fixture::new(SOURCE);
     fixture.activate_history();
     let mut source = Source::new(&fixture.item()).unwrap();
@@ -229,6 +243,7 @@ fn ebi_inspector_control_edits_update_live_preview_without_changing_source() {
     let blue_channels = source::ebi_lang::core::Color::parse("blue3")
         .unwrap()
         .0
+        .to_array()
         .map(|channel| (source::math::to_f64(channel).unwrap() * 255.).round());
     fixture
         .controller
@@ -261,6 +276,7 @@ fn ebi_inspector_control_edits_update_live_preview_without_changing_source() {
         "reflected input preparation must wake a paused preview"
     );
     assert_eq!(std::fs::read_to_string(item.file.path()).unwrap(), SOURCE);
+    shrimply_project_document::project::shutdown_history().unwrap();
 }
 
 #[test]

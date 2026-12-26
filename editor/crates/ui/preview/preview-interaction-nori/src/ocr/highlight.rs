@@ -8,7 +8,7 @@ use shrimply_property_model::timeline_value::{
     Interpolation, TimelineBase, TimelineBool, TimelineValue, TimelineVectorKeyframe,
 };
 
-use super::{HIGHLIGHT_ALPHA, Selection, math};
+use super::{HIGHLIGHT_ALPHA, Selection, text_rectangle};
 
 impl Selection {
     /// Insert each detected region above the source layers in the same edit.
@@ -19,9 +19,11 @@ impl Selection {
         duration: Time,
         color: Color<u8>,
     ) -> Result<Vec<ItemAddress>, String> {
-        let canvas = project.canvas_size;
-        let step = project.frame_step();
-        let project_end = project.duration();
+        let (canvas, step, project_end) = (
+            project.canvas_size,
+            project.frame_step(),
+            project.duration(),
+        );
         let start = position.snapped(step).min(project_end.saturating_sub(step));
         let end = start
             .saturating_add(duration)
@@ -33,14 +35,17 @@ impl Selection {
         let reveal = Time::from_fraction(1, 2)
             .snapped(step)
             .min(end.saturating_sub(start).saturating_sub(step));
+        let canvas_vec = Vec2::new(canvas.width as f32, canvas.height as f32);
         let rectangles: Vec<_> = self
-            .quads(Vec2::new(canvas.width as f32, canvas.height as f32))
-            .filter_map(math::text_rectangle)
+            .entry
+            .mapped_quads(move |q| q.map(|p| Vec2::from(p) * canvas_vec))
+            .into_iter()
+            .filter_map(text_rectangle)
             .collect();
         if rectangles.is_empty() {
             return Err("The selection has no usable text bounds".into());
         }
-        let first_overlay_track = project
+        let first_overlay = project
             .video_tracks
             .iter()
             .rposition(|track| {
@@ -55,27 +60,33 @@ impl Selection {
                                 .visibility
                                 .expression
                                 .as_ref()
-                                .is_some_and(|expression| expression.enabled))
+                                .is_some_and(|e| e.enabled))
                     })
             })
-            .map_or(0, |index| index + 1);
-        let mut tracks = project.video_tracks[first_overlay_track..]
+            .map_or(0, |i| i + 1);
+        let mut tracks = project.video_tracks[first_overlay..]
             .iter()
-            .filter(|track| track.enabled && !collides(&track.items, start, end))
+            .filter(|t| t.enabled && !collides(&t.items, start, end))
             .take(rectangles.len())
-            .map(|track| TrackAddress::Video {
+            .map(|t| TrackAddress::Video {
                 sequence_path: Vec::new(),
-                track_id: track.id,
+                track_id: t.id,
             })
             .collect::<Vec<_>>()
             .into_iter();
         let group = (rectangles.len() > 1).then(|| shrimply_timeline_edit::next_group_id(project));
+        let kf = |time, value, interpolation_to_next| TimelineVectorKeyframe {
+            id: uuid::Uuid::new_v4(),
+            time,
+            value,
+            interpolation_to_next,
+        };
         rectangles
             .into_iter()
-            .map(|(origin, size, rotation_degrees)| {
+            .map(|(position, size, rotation_degrees)| {
                 let mut item = VideoItem::shape_item(canvas, start, end);
                 item.transform = Transform::from_resolved(ResolvedTransform {
-                    position: origin,
+                    position,
                     rotation_degrees,
                     ..ResolvedTransform::IDENTITY
                 });
@@ -89,25 +100,14 @@ impl Selection {
                     TimelineValue::new_const(size)
                 } else {
                     TimelineValue::new(TimelineBase::Keyframes(vec![
-                        TimelineVectorKeyframe {
-                            id: uuid::Uuid::new_v4(),
-                            time: Time::ZERO,
-                            value: Vec2::new(0.0, size.y),
-                            interpolation_to_next: Interpolation::Spring,
-                        },
-                        TimelineVectorKeyframe {
-                            id: uuid::Uuid::new_v4(),
-                            time: reveal,
-                            value: size,
-                            interpolation_to_next: Interpolation::Linear,
-                        },
+                        kf(Time::ZERO, Vec2::new(0.0, size.y), Interpolation::Spring),
+                        kf(reveal, size, Interpolation::Linear),
                     ]))
                 };
                 let item = ProjectItem::Video(Box::new(item));
-                if let Some(track) = tracks.next() {
-                    project.insert_item(&track, item)
-                } else {
-                    project.insert_item_on_new_track(&[], item)
+                match tracks.next() {
+                    Some(track) => project.insert_item(&track, item),
+                    None => project.insert_item_on_new_track(&[], item),
                 }
                 .ok_or_else(|| "Could not add the selection to the timeline".into())
             })

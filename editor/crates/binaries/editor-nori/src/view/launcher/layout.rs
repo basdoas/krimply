@@ -1,54 +1,80 @@
-use super::{ICON_SIZE, MARGIN};
-use crate::window::HEADER;
-use ika::layout::flow::Justify;
-use nori_ui::layout::{Direction, Item, Sidebar, Stack, aligned_row, column, row};
+use super::MARGIN;
+use nori_ui::canvas::{FontId, TextOptions, sp, with_typography};
+use nori_ui::layout::{Direction, Item, Stack, column, row};
 use panko::{Vec2, vec2};
 use shrimply_components_nori::Rect;
 
-// Match the GTK launcher's NavigationSplitView and clamped project column.
-const SIDEBAR: Sidebar = Sidebar {
-    width: 212.0,
-    compact_width: 60.0,
-    min_content: 420.0,
-};
+const SIDEBAR_WIDTH: f32 = 212.;
+const IDENTITY_GAP: f32 = 8.;
 pub(super) const ACTION_SIZE: f32 = 34.0;
 pub(super) const TOOL_GAP: f32 = 6.0;
 pub(super) const CARD_GAP: f32 = 8.0;
 const LOGO_SIZE: f32 = 56.0;
-const SEARCH_PADDING: f32 = 9.0;
-pub const SOURCE_ROW: f32 = 38.0;
-pub const PROJECT_ROW: f32 = 61.0;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Metrics {
+    pub size: Vec2,
+    pub leading: bool,
+    pub header_height: f32,
+    pub style: nori_ui::Style,
+    pub text: TextOptions,
+    pub fonts: ika::fonts::FontEpoch,
+}
+
+impl Metrics {
+    pub fn layout(self) -> Layout {
+        // Pointer dispatch can request the same geometry outside composition.
+        self.text.scope(|| {
+            with_typography(self.style.typography(), || {
+                Layout::new(self.size, self.leading, self.header_height)
+            })
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Layout {
+    pub project_stride: f32,
+    pub source_stride: f32,
     pub sidebar: Rect,
     pub projects: Rect,
+    pub project_viewport: Rect,
     pub sources: Rect,
     pub settings: Rect,
     pub logo: Rect,
     pub identity_labels: Rect,
     pub source_picker: Rect,
     pub search: Rect,
-    pub search_icon: Rect,
-    pub search_text: Rect,
-    pub clear_search: Rect,
     pub create: Rect,
     pub open: Rect,
     pub compact: bool,
 }
 
 impl Layout {
-    pub fn new(size: Vec2, leading_caption: bool) -> Self {
-        let split = SIDEBAR.resolve(Rect::from_min_size(Vec2::ZERO, size));
-        let inset = (split.content.width() * 0.068).clamp(20.0, 38.0);
-        let width = (split.content.width() - inset * 2.0).clamp(0.0, 600.0);
-        let content = Rect::from_center_size(split.content.center(), vec2(width, size.y));
+    fn new(size: Vec2, leading_caption: bool, header_height: f32) -> Self {
+        let labels = super::identity().natural_size();
+        let minimum = MARGIN * 2. + LOGO_SIZE + IDENTITY_GAP + labels.x;
+        let split = nori_ui::SplitView::new(SIDEBAR_WIDTH.max(minimum), 420.)
+            .rail(60.)
+            .resolve(Rect::from_min_size(Vec2::ZERO, size));
+        let width = (nori::adaptive::clamp_size(split.split.trailing.width(), sp(400.), sp(600.))
+            - 40.)
+            .max(0.);
+        let line = FontId::body().line_height();
+        let subtitle = FontId::supporting().line_height();
+        let identity_height = if split.compact {
+            LOGO_SIZE
+        } else {
+            LOGO_SIZE.max(labels.y)
+        };
+        let search_height = ACTION_SIZE.max(line);
+        let content = Rect::from_center_size(split.split.trailing.center(), vec2(width, size.y));
         let [_, toolbar, _, projects] = column(
             content,
             0.0,
             [
-                Item::fixed(vec2(width, HEADER)),
-                Item::fixed(vec2(width, ACTION_SIZE)),
+                Item::fixed(vec2(width, header_height)),
+                Item::fixed(vec2(width, search_height)),
                 Item::fixed(vec2(width, MARGIN)),
                 Item::stretch(vec2(width, 0.0)),
             ],
@@ -56,32 +82,21 @@ impl Layout {
         let [search, create, open] = Stack::new(Direction::Row).spacing(TOOL_GAP).resolve(
             toolbar,
             [
-                Item::stretch(vec2(0.0, ACTION_SIZE)),
+                Item::stretch(vec2(0.0, search_height)),
                 Item::square(ACTION_SIZE),
                 Item::square(ACTION_SIZE),
             ],
         );
-        let padding = SEARCH_PADDING.min(search.width() * 0.5);
-        let search_inner = search.outset(vec2(-padding, 0.0));
-        let [search_icon, search_text, clear_search] =
-            Stack::new(Direction::Row).spacing(TOOL_GAP).resolve(
-                search_inner,
-                [
-                    Item::square(ICON_SIZE),
-                    Item::stretch(vec2(0.0, ACTION_SIZE)),
-                    Item::square(ICON_SIZE),
-                ],
-            );
         let sidebar_padding = if split.compact { TOOL_GAP } else { MARGIN };
         let [_, sidebar_body] = column(
-            split.sidebar,
+            split.split.leading,
             0.0,
             [
                 Item::fixed(vec2(
-                    split.sidebar.width(),
-                    if leading_caption { HEADER } else { 0.0 },
+                    split.split.leading.width(),
+                    if leading_caption { header_height } else { 0.0 },
                 )),
-                Item::stretch(vec2(split.sidebar.width(), 0.0)),
+                Item::stretch(vec2(split.split.leading.width(), 0.0)),
             ],
         );
         let sidebar_body = sidebar_body.outset(vec2(-sidebar_padding, -MARGIN));
@@ -90,13 +105,14 @@ impl Layout {
             sidebar_body,
             MARGIN,
             [
-                Item::fixed(vec2(rail_width, LOGO_SIZE)),
+                Item::fixed(vec2(rail_width, identity_height)),
                 Item::stretch(vec2(rail_width, 0.0)),
                 Item::fixed(vec2(rail_width, ACTION_SIZE)),
             ],
         );
         let centered_icon = |bounds: Rect, size: f32| {
-            aligned_row(bounds, 0.0, Justify::Center, &[Item::square(size)])[0]
+            let side = size.min(bounds.width()).min(bounds.height()).max(0.0);
+            Rect::from_center_size(bounds.center(), Vec2::splat(side))
         };
         let logo_size = LOGO_SIZE.min(identity.width());
         let (logo, identity_labels, settings) = if split.compact {
@@ -108,8 +124,11 @@ impl Layout {
         } else {
             let [logo, labels] = row(
                 identity,
-                TOOL_GAP,
-                [Item::square(logo_size), Item::stretch(vec2(0.0, LOGO_SIZE))],
+                IDENTITY_GAP,
+                [
+                    Item::square(logo_size),
+                    Item::stretch(vec2(0.0, identity_height)),
+                ],
             );
             let [settings, _] = row(
                 settings_row,
@@ -131,17 +150,20 @@ impl Layout {
         );
         let source_picker = centered_icon(source_picker_row, ACTION_SIZE);
         Self {
-            sidebar: split.sidebar,
+            project_stride: line + subtitle + 2. + 16. + CARD_GAP,
+            source_stride: (line + 16.).max(36.) + 2.,
+            sidebar: split.split.leading,
             logo,
             identity_labels,
             source_picker,
             sources,
             settings,
             projects,
+            project_viewport: Rect::from_min_max(
+                vec2(split.split.trailing.left(), projects.top()),
+                split.split.trailing.max,
+            ),
             search,
-            search_icon,
-            search_text,
-            clear_search: clear_search.outset(Vec2::splat(TOOL_GAP * 0.5)),
             create,
             open,
             compact: split.compact,

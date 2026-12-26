@@ -1,18 +1,18 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
     time::SystemTime,
 };
 
-use shrimply_resource_pipeline::fingerprint;
+use tokio::{sync::Mutex as AsyncMutex, task::spawn_blocking};
 use uuid::Uuid;
 
-use crate::{MediaBlob, ProjectClient, RequestError};
+use crate::{RequestError, write_atomic};
 
-const BLOCK_BYTES: u64 = 1024 * 1024;
+pub(super) const BLOCK_BYTES: u64 = 1024 * 1024;
 const CACHE_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -20,7 +20,7 @@ pub struct MediaCache(Arc<DiskCache>);
 
 struct DiskCache {
     root: PathBuf,
-    fetching: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>,
+    fetching: Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>>,
 }
 
 impl MediaCache {
@@ -32,23 +32,28 @@ impl MediaCache {
         let root = shrimply_path_core::cache_directory()?.join("shared-blob-cache");
         let cache = Self(Arc::new(DiskCache {
             root,
-            fetching: Mutex::new(BTreeMap::new()),
+            fetching: Mutex::default(),
         }));
         Ok(CACHE.get_or_init(|| cache).clone())
     }
 
     pub fn cached_bytes(&self) -> io::Result<u64> {
-        let _lock = self.lock()?;
-        let bytes = Self::entries(&self.generation()?)?
-            .iter()
-            .map(|(_, length, _)| length)
-            .sum();
-        Ok(bytes)
+        self.with_generation(|generation| {
+            Ok(Self::entries(generation)?
+                .iter()
+                .map(|(_, len, _)| len)
+                .sum())
+        })
     }
 
     pub fn clear(&self) -> io::Result<()> {
         let _lock = self.lock()?;
         self.rotate()
+    }
+
+    fn with_generation<T>(&self, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+        let _lock = self.lock()?;
+        f(&self.generation()?)
     }
 
     fn lock(&self) -> io::Result<File> {
@@ -69,22 +74,20 @@ impl MediaCache {
     }
 
     fn generation(&self) -> io::Result<PathBuf> {
-        let generation = fs::read_to_string(self.0.root.join("generation"))?;
-        let id = Uuid::parse_str(&generation).map_err(io::Error::other)?;
+        let id = Uuid::parse_str(&fs::read_to_string(self.0.root.join("generation"))?)
+            .map_err(io::Error::other)?;
         Ok(self.0.root.join(id.to_string()))
     }
 
     fn rotate(&self) -> io::Result<()> {
         let id = Uuid::new_v4().to_string();
         fs::create_dir(self.0.root.join(&id))?;
-        let mut marker = tempfile::NamedTempFile::new_in(&self.0.root)?;
-        marker.write_all(id.as_bytes())?;
-        marker.persist(self.0.root.join("generation"))?;
+        write_atomic(&self.0.root.join("generation"), false, |f| {
+            f.write_all(id.as_bytes())
+        })?;
         for entry in fs::read_dir(&self.0.root)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && entry.file_name().to_str().is_some_and(|name| name != id)
-            {
+            if entry.file_type()?.is_dir() && entry.file_name().to_str().is_some_and(|n| n != id) {
                 fs::remove_dir_all(entry.path())?;
             }
         }
@@ -95,8 +98,8 @@ impl MediaCache {
         fs::read_dir(generation)?
             .map(|entry| {
                 let entry = entry?;
-                let metadata = entry.metadata()?;
-                Ok((entry.path(), metadata.len(), metadata.modified()?))
+                let meta = entry.metadata()?;
+                Ok((entry.path(), meta.len(), meta.modified()?))
             })
             .collect()
     }
@@ -107,39 +110,25 @@ impl MediaCache {
         if fs::read_dir(generation)?.take(CAPACITY + 1).count() > CAPACITY {
             let mut entries = Self::entries(generation)?;
             entries.sort_unstable_by_key(|(_, _, used)| *used);
-            let remove = entries.len().saturating_sub(CAPACITY - HEADROOM);
-            for (path, _, _) in entries.into_iter().take(remove) {
+            for (path, _, _) in entries
+                .iter()
+                .take(entries.len().saturating_sub(CAPACITY - HEADROOM))
+            {
                 fs::remove_file(path)?;
             }
         }
         Ok(())
     }
 
-    fn read_block(&self, reader: &MediaReader, start: u64) -> io::Result<Vec<u8>> {
-        let block = start / BLOCK_BYTES;
-        let length = (reader.blob.length - start).min(BLOCK_BYTES) as usize;
-        let fetch_remote = || {
-            reader
-                .client
-                .read_range(reader.project, &reader.blob, start, length)
-                .map_err(io::Error::other)
-        };
-        let initial = (|| -> io::Result<_> {
-            let _lock = self.lock()?;
-            let generation = self.generation()?;
-            let path = generation.join(format!("{}-{block}.range", reader.key));
-            let cached = read_cached(&path, length)?;
-            Ok((generation, path, cached))
-        })();
-        let (generation, path) = match initial {
-            Ok((_, _, Some(bytes))) => return Ok(bytes),
-            Ok((generation, path, None)) => (generation, path),
-            Err(error) => {
-                eprintln!("Could not read project media cache: {error}");
-                return fetch_remote();
-            }
-        };
-        let fetch = {
+    pub(super) async fn read_block(
+        &self,
+        key: &str,
+        start: u64,
+        length: usize,
+        fetch: impl Future<Output = Result<Vec<u8>, RequestError>>,
+    ) -> io::Result<Arc<[u8]>> {
+        let name = format!("{key}-{}.range", start / BLOCK_BYTES);
+        let lock = {
             let mut fetching = self
                 .0
                 .fetching
@@ -147,33 +136,49 @@ impl MediaCache {
                 .expect("media cache fetch list poisoned");
             fetching.retain(|_, lock| lock.strong_count() > 0);
             fetching
-                .get(&path)
+                .get(&name)
                 .and_then(Weak::upgrade)
                 .unwrap_or_else(|| {
-                    let lock = Arc::new(Mutex::new(()));
-                    fetching.insert(path.clone(), Arc::downgrade(&lock));
+                    let lock = Arc::new(AsyncMutex::new(()));
+                    fetching.insert(name.clone(), Arc::downgrade(&lock));
                     lock
                 })
         };
-        let _fetch = fetch.lock().expect("media cache fetch lock poisoned");
-        if let Ok(_lock) = self.lock()
-            && let Ok(Some(bytes)) = read_cached(&path, length)
-        {
-            return Ok(bytes);
-        }
-        let bytes = fetch_remote()?;
-        let saved = (|| {
-            let _lock = self.lock()?;
-            if generation == self.generation()? {
-                let mut temporary = tempfile::NamedTempFile::new_in(&generation)?;
-                temporary.write_all(&bytes)?;
-                temporary.persist(path)?;
-                Self::trim(&generation)?;
+        let _fetch = lock.lock().await;
+        // File locks and atomic renames must stay together, off the async executor.
+        let cache = self.clone();
+        let initial = spawn_blocking(move || {
+            cache.with_generation(|generation| {
+                let path = generation.join(name);
+                Ok((read_cached(&path, length)?, path))
+            })
+        })
+        .await?;
+        let path = match initial {
+            Ok((Some(bytes), _)) => return Ok(bytes.into()),
+            Ok((None, path)) => Some(path),
+            Err(error) => {
+                eprintln!("Could not read project media cache: {error}");
+                None
             }
-            Ok::<_, io::Error>(())
-        })();
-        if let Err(error) = saved {
-            eprintln!("Could not write project media cache: {error}");
+        };
+        let bytes: Arc<[u8]> = fetch.await.map_err(io::Error::other)?.into();
+        if let Some(path) = path {
+            let cache = self.clone();
+            let data = bytes.clone();
+            if let Err(error) = spawn_blocking(move || {
+                cache.with_generation(|current| {
+                    if path.parent() == Some(current) {
+                        write_atomic(&path, false, |f| f.write_all(&data))?;
+                        Self::trim(current)?;
+                    }
+                    Ok(())
+                })
+            })
+            .await?
+            {
+                eprintln!("Could not write project media cache: {error}");
+            }
         }
         Ok(bytes)
     }
@@ -182,8 +187,8 @@ impl MediaCache {
 fn read_cached(path: &Path, length: usize) -> io::Result<Option<Vec<u8>>> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
     let mut bytes = Vec::with_capacity(length);
     (&file).take(length as u64 + 1).read_to_end(&mut bytes)?;
@@ -192,76 +197,4 @@ fn read_cached(path: &Path, length: usize) -> io::Result<Option<Vec<u8>>> {
     }
     let _ = file.set_modified(SystemTime::now());
     Ok(Some(bytes))
-}
-
-/// Seekable immutable media. Only the active decoder block is held in memory.
-pub struct MediaReader {
-    client: ProjectClient,
-    cache: MediaCache,
-    project: Uuid,
-    blob: MediaBlob,
-    key: String,
-    position: u64,
-    active: Option<(u64, Vec<u8>)>,
-}
-
-impl MediaReader {
-    pub(super) fn new(
-        client: ProjectClient,
-        endpoint: &str,
-        project: Uuid,
-        blob: MediaBlob,
-        cache: MediaCache,
-    ) -> Result<Self, RequestError> {
-        if !shrimply_project_protocol::valid_digest(&blob.digest) {
-            return Err(RequestError::Media(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid media digest",
-            )));
-        }
-        let key = fingerprint::digest(format!("{endpoint}\n{}", blob.digest).as_bytes());
-        Ok(Self {
-            client,
-            cache,
-            project,
-            blob,
-            key,
-            position: 0,
-            active: None,
-        })
-    }
-}
-
-impl Read for MediaReader {
-    fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
-        if self.position >= self.blob.length || destination.is_empty() {
-            return Ok(0);
-        }
-        let start = self.position - self.position % BLOCK_BYTES;
-        if self
-            .active
-            .as_ref()
-            .is_none_or(|(offset, _)| *offset != start)
-        {
-            self.active = Some((start, self.cache.read_block(self, start)?));
-        }
-        let (_, block) = self.active.as_ref().expect("read initialized active block");
-        let offset = (self.position - start) as usize;
-        let copied = destination.len().min(block.len() - offset);
-        destination[..copied].copy_from_slice(&block[offset..offset + copied]);
-        self.position += copied as u64;
-        Ok(copied)
-    }
-}
-
-impl Seek for MediaReader {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.position = match position {
-            SeekFrom::Start(position) => Some(position),
-            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
-            SeekFrom::End(offset) => self.blob.length.checked_add_signed(offset),
-        }
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid media seek"))?;
-        Ok(self.position)
-    }
 }

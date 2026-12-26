@@ -14,6 +14,8 @@ type AndroidPoolFactory = dyn Fn(
 
 #[derive(Clone)]
 pub enum DecoderBackend {
+    /// Choose a device once the embedded video stream is known.
+    Automatic,
     Software,
     Hardware(HardwareDevice),
     #[cfg(target_os = "android")]
@@ -27,26 +29,6 @@ pub(crate) struct OpenedDecoder {
 }
 
 impl DecoderBackend {
-    #[cfg(any(target_os = "linux", windows))]
-    pub fn nvdec(index: Option<usize>) -> Result<Self, String> {
-        HardwareDevice::nvdec(index).map(Self::Hardware)
-    }
-
-    /// Create an owned Vulkan device reference on the exact decoder adapter.
-    /// The caller releases the reference with `av_buffer_unref`.
-    #[cfg(any(target_os = "linux", windows))]
-    pub fn derive_vulkan_device(&self) -> Result<*mut ffmpeg::sys::AVBufferRef, String> {
-        let Self::Hardware(device) = self else {
-            return Err("Deriving a Vulkan device requires hardware video decoding".into());
-        };
-        device.derive_vulkan_device()
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn videotoolbox() -> Result<Self, String> {
-        HardwareDevice::videotoolbox().map(Self::Hardware)
-    }
-
     pub fn hardware_for_readback(parameters: &ffmpeg::codec::Parameters) -> Result<Self, String> {
         HardwareDevice::hardware_for_readback(parameters).map(Self::Hardware)
     }
@@ -68,6 +50,7 @@ impl DecoderBackend {
         }
         .open(|| {
             Ok(match self {
+                Self::Automatic => Some(HardwareDevice::hardware_for_readback(parameters)?),
                 Self::Software => None,
                 Self::Hardware(device) => Some(device.clone()),
                 #[cfg(target_os = "android")]

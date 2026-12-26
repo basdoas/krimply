@@ -11,10 +11,10 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_media::CMTime;
 use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
-use panko_core::{Fraction, fraction_denominator, fraction_numerator};
+use panko_core::Fraction;
 
-use super::CaptureOutput;
-use crate::LiveSessionEvent;
+use super::{CaptureOutput, ns_err};
+use crate::{LiveSessionEvent, elapsed_time, positive_fps_parts};
 
 const NANOS_PER_SECOND: i32 = 1_000_000_000;
 
@@ -38,18 +38,21 @@ struct Recording {
     finishing: bool,
 }
 
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if !self.finishing {
+            unsafe { self.writer.cancelWriting() };
+        }
+    }
+}
+
 impl Recording {
     fn open(url: &NSURL, first: &CVPixelBuffer, fps: Fraction) -> Result<Self, String> {
-        let denominator = fraction_denominator(fps);
-        let numerator = fraction_numerator(fps);
-        if numerator <= 0 || denominator <= 0 {
-            return Err("Screen recording requires a positive frame rate".into());
-        }
-        let interval = i64::try_from(
-            i128::from(NANOS_PER_SECOND) * i128::from(denominator) / i128::from(numerator),
-        )
-        .map_err(|_| "Screen recording frame interval is too large")?
-        .max(1);
+        let (num, den) = positive_fps_parts(fps);
+        let interval =
+            i64::try_from(i128::from(NANOS_PER_SECOND) * i128::from(den) / i128::from(num))
+                .map_err(|_| "Screen recording frame interval is too large")?
+                .max(1);
         let width = NSNumber::new_usize(CVPixelBufferGetWidth(first) & !1);
         let height = NSNumber::new_usize(CVPixelBufferGetHeight(first) & !1);
         unsafe {
@@ -67,7 +70,7 @@ impl Recording {
             );
             let writer =
                 AVAssetWriter::initWithURL_fileType_error(AVAssetWriter::alloc(), url, format)
-                    .map_err(|error| error.localizedDescription().to_string())?;
+                    .map_err(|error| ns_err(&error))?;
             if !writer.canApplyOutputSettings_forMediaType(Some(&settings), media) {
                 return Err("This Mac cannot encode HEVC with alpha at the captured size".into());
             }
@@ -94,12 +97,8 @@ impl Recording {
                 last: None,
                 finishing: false,
             };
-            if let Err(error) = recording.append(first, 0) {
-                recording.writer.cancelWriting();
-                return Err(error);
-            }
+            recording.append(first, 0)?;
             if recording.last.is_none() {
-                recording.writer.cancelWriting();
                 return Err("The HEVC alpha encoder did not accept the first screen frame".into());
             }
             Ok(recording)
@@ -107,7 +106,7 @@ impl Recording {
     }
 
     fn elapsed(&self) -> i64 {
-        i64::try_from(self.started.elapsed().as_nanos()).unwrap_or(i64::MAX)
+        i64::try_from(elapsed_time(self.started).as_nonnegative_nanos()).unwrap_or(i64::MAX)
     }
 
     fn append(&mut self, buffer: &CVPixelBuffer, pts: i64) -> Result<(), String> {
@@ -138,42 +137,68 @@ impl Capture {
         if let (Some(recording), Some(buffer)) = (&mut self.recording, &self.latest)
             && let Err(error) = recording.append(buffer, recording.elapsed())
         {
-            unsafe { recording.writer.cancelWriting() };
             self.recording = None;
             return Err(error);
         }
         Ok(())
     }
+    fn prepare_stop(&mut self) -> Result<Option<Retained<AVAssetWriter>>, String> {
+        let Self { latest, recording } = self;
+        let Some(active) = recording.as_mut().filter(|active| !active.finishing) else {
+            return Ok(None);
+        };
+        let end = active
+            .elapsed()
+            .max(active.last.unwrap_or(0).saturating_add(active.interval));
+        let result = if let Some(buffer) = latest {
+            active.append(buffer, end - active.interval)
+        } else {
+            Ok(())
+        };
+        if let Err(error) =
+            result.and_then(|()| active.last.ok_or("The recording contains no video".into()))
+        {
+            *recording = None;
+            return Err(error);
+        }
+        active.finishing = true;
+        unsafe {
+            active
+                .writer
+                .endSessionAtSourceTime(CMTime::new(end, NANOS_PER_SECOND));
+            active.input.markAsFinished();
+        }
+        Ok(Some(active.writer.clone()))
+    }
 }
 
 impl CaptureOutput {
     pub(super) fn begin_alpha_recording(&self, fps: Fraction) {
-        let Some(state) = &self.ivars().alpha else {
+        let Some(alpha) = &self.ivars().alpha else {
             return;
         };
-        let mut state = state.lock().expect("screen alpha capture");
-        if state.recording.is_some() {
+        if alpha
+            .lock()
+            .expect("screen alpha capture")
+            .recording
+            .is_some()
+        {
             return;
         }
-        let url = match self.output_url("mov") {
-            Ok(url) => url,
-            Err(error) => {
-                self.event(LiveSessionEvent::Recorded(Err(error)));
-                return;
+        let started = self.start_recording("mov", |url| {
+            let mut state = alpha.lock().expect("screen alpha capture");
+            if state.recording.is_some() {
+                return Err("The capture is already recording".into());
             }
-        };
-        let result = (|| {
             let buffer = state
                 .latest
                 .as_ref()
                 .ok_or("No screen frame is available")?;
-            state.recording = Some(Recording::open(&url, buffer, fps)?);
+            state.recording = Some(Recording::open(url, buffer, fps)?);
             Ok(())
-        })();
-        drop(state);
-        match result {
-            Ok(()) => self.event(LiveSessionEvent::RecordingStarted),
-            Err(error) => self.finished(Err(error)),
+        });
+        if started {
+            self.event(LiveSessionEvent::RecordingStarted);
         }
     }
 
@@ -181,36 +206,7 @@ impl CaptureOutput {
         let Some(state) = &output.ivars().alpha else {
             return;
         };
-        let prepared = (|| {
-            let mut state = state.lock().expect("screen alpha capture");
-            let Capture { latest, recording } = &mut *state;
-            let Some(active) = recording.as_mut().filter(|active| !active.finishing) else {
-                return Ok(None);
-            };
-            let end = active
-                .elapsed()
-                .max(active.last.unwrap_or(0).saturating_add(active.interval));
-            let result = if let Some(buffer) = latest {
-                active.append(buffer, end - active.interval)
-            } else {
-                Ok(())
-            };
-            if let Err(error) =
-                result.and_then(|()| active.last.ok_or("The recording contains no video".into()))
-            {
-                unsafe { active.writer.cancelWriting() };
-                *recording = None;
-                return Err(error);
-            }
-            active.finishing = true;
-            unsafe {
-                active
-                    .writer
-                    .endSessionAtSourceTime(CMTime::new(end, NANOS_PER_SECOND));
-                active.input.markAsFinished();
-            }
-            Ok(Some(active.writer.clone()))
-        })();
+        let prepared = state.lock().expect("screen alpha capture").prepare_stop();
         let writer = match prepared {
             Ok(Some(writer)) => writer,
             Ok(None) => return,
@@ -247,6 +243,6 @@ impl CaptureOutput {
 fn writer_error(writer: &AVAssetWriter) -> String {
     unsafe { writer.error() }.map_or_else(
         || "Could not write the HEVC alpha recording".into(),
-        |error| error.localizedDescription().to_string(),
+        |error| ns_err(&error),
     )
 }

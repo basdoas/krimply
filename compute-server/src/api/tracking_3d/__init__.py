@@ -1,145 +1,36 @@
+from http import HTTPStatus
 import logging
-import multiprocessing
-from collections.abc import Callable
-from dataclasses import dataclass
-from multiprocessing.connection import Connection
-from multiprocessing.process import BaseProcess
 
-from api import gpu, resource
-from api.tracking_3d import resources as tracking_resources
+from fastapi import Request
+from fastapi.responses import Response
+
+from api import gpu, handle_archive_job, resource, respond_error
 from api.tracking_3d.protocol import (
-    CameraEvent,
-    ErrorEvent,
-    ModelId,
-    ProgressEvent,
-    ResultEvent,
-    WorkerEvent,
-    decode_event,
+    ANALYSIS_REQUEST_VALIDATOR, ARCHIVE_MAGIC, MAXIMUM_ARCHIVE_BYTES, MAXIMUM_HEADER_BYTES,
+    MAXIMUM_JPEG_BYTES, AnalysisRequest, ProgressEvent, WORKER_EVENT_VALIDATOR,
 )
 
 logger = logging.getLogger("shrimply.3dtracking")
-spawn_context = multiprocessing.get_context("spawn")
-def cuda_selected() -> bool:
-    return gpu.device.startswith("cuda:")
+GIB = 1024**3
+PROFILES = {
+    "colmap/colmap": resource.ResourceProfile(active_vram=2 * GIB),
+    "MIT-SPARK/VGGT-SLAM": resource.ResourceProfile(resident_vram=1_256_537_516 * 2, active_vram=4 * GIB),
+}
 
 
-def run_worker(connection: Connection, model_id: ModelId, device: str) -> None:
-    from api.tracking_3d.worker import run
-
-    run(connection, model_id, device)
-
-
-@dataclass(slots=True)
-class Worker:
-    key: resource.WorkerKey
-    profile: resource.ResourceProfile
-    process: BaseProcess
-    connection: Connection
-    state: resource.WorkerState = "loading"
-    reusable: bool = True
-
-    def healthy(self) -> bool:
-        return self.process.is_alive() and not self.connection.closed
-
-    def force_stop(self) -> None:
-        resource.force_stop_process(self.process, self.connection)
-        self.state = "stopped"
+def _check_device(req: AnalysisRequest) -> Response | None:
+    if req.model == "MIT-SPARK/VGGT-SLAM" and not gpu.device.startswith("cuda:"):
+        return respond_error(HTTPStatus.BAD_REQUEST, "unsupported_device", "MIT-SPARK/VGGT-SLAM requires a CUDA compute device")
+    return None
 
 
-def start_worker(
-    key: resource.WorkerKey, profile: resource.ResourceProfile, model_id: ModelId
-) -> Worker:
-    parent, child = spawn_context.Pipe()
-    process = spawn_context.Process(
-        target=run_worker,
-        args=(child, model_id, gpu.device),
-        name=f"3dtracking:{model_id}",
+async def handle_request(request: Request) -> Response:
+    return await handle_archive_job(
+        request, service="3dtracking", module="api.tracking_3d.worker", operation="3D tracking analysis",
+        content_type="application/x-shrimply-3dtracking-analysis", magic=ARCHIVE_MAGIC,
+        max_header=MAXIMUM_HEADER_BYTES, max_frame=MAXIMUM_JPEG_BYTES, max_bytes=MAXIMUM_ARCHIVE_BYTES,
+        label="3D tracking", archive_label="3D tracking", prefix="shrimply-3dtracking-", thread_name="3dtracking-request",
+        req_validator=ANALYSIS_REQUEST_VALIDATOR, event_validator=WORKER_EVENT_VALIDATOR,
+        profile_for=PROFILES.__getitem__, make_progress=lambda msg, _s: ProgressEvent(message=msg, completed_frames=0, total_frames=1),
+        job_logger=logger, indexed=True, temp_multiplier=2, check_request=_check_device,
     )
-    try:
-        process.start()
-    except Exception:
-        parent.close()
-        child.close()
-        raise
-    child.close()
-    logger.info("Started 3D tracking worker pid=%s model=%s", process.pid, model_id)
-    return Worker(key, profile, process, parent)
-
-
-def analyze(
-    job: resource.ManagedJob,
-    model_id: ModelId,
-    path: str,
-    send_event: Callable[[WorkerEvent | resource.QueuedEvent], None],
-) -> None:
-    key = resource.WorkerKey("3dtracking", model_id)
-    profile = tracking_resources.profile(model_id)
-    lease = resource.scheduler.acquire(
-        job,
-        key,
-        profile,
-        lambda: start_worker(key, profile, model_id),
-        send_event,
-    )
-    completed = False
-    retried = False
-    try:
-        while True:
-            worker = lease.worker
-            if not isinstance(worker, Worker):
-                raise RuntimeError("Invalid 3D tracking worker")
-            connection = worker.connection
-            loading = worker.state == "loading"
-            lease.set_state("loading" if loading else "running")
-            send_event(
-                ProgressEvent(
-                    message=(
-                        f"Loading {model_id}..."
-                        if loading
-                        else "Analyzing with loaded 3D tracking model..."
-                    ),
-                    completed_frames=0,
-                    total_frames=1,
-                )
-            )
-            connection.send_bytes(path.encode())
-            while True:
-                job.check_cancelled()
-                if not connection.poll(resource.WORKER_POLL_SECONDS):
-                    if not worker.healthy():
-                        raise EOFError("3D tracking worker exited without a result")
-                    continue
-                event = decode_event(connection.recv_bytes())
-                match event:
-                    case ProgressEvent():
-                        lease.set_state(
-                            "loading"
-                            if event.message.startswith("Loading ")
-                            else "running"
-                        )
-                        send_event(event)
-                    case CameraEvent():
-                        lease.set_state("running")
-                        send_event(event)
-                    case ResultEvent():
-                        lease.complete()
-                        completed = True
-                        send_event(event)
-                        return
-                    case ErrorEvent():
-                        if not retried and gpu.is_out_of_memory(event.message):
-                            retried = True
-                            lease = lease.retry_after_oom()
-                            send_event(
-                                ProgressEvent(
-                                    message="Retrying after freeing GPU memory...",
-                                    completed_frames=0,
-                                    total_frames=1,
-                                )
-                            )
-                            break
-                        send_event(event)
-                        return
-    finally:
-        if not completed:
-            lease.discard()

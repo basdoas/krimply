@@ -1,12 +1,6 @@
 use super::import::*;
-
-use crate::project::{
-    AudioItem, AudioTrack, Project, ResolvedTransform, Time, Transform, VideoItem, VideoTrack,
-    default_playback_speed,
-};
-use shrimply_property_model::timeline_value::*;
-
 use super::items::{self, ItemKey, TrackKind};
+use crate::project::{AudioTrack, Project, Time, VideoTrack};
 
 #[derive(Clone)]
 pub struct ImportPreview {
@@ -20,29 +14,22 @@ pub struct ImportPreview {
     pub collision_mode: items::DragCollisionMode,
 }
 
-pub(crate) fn import_range(project: &Project, start: Time, duration: Time) -> (Time, Time) {
-    let step = project.frame_step();
-    let start = start.max(Time::ZERO).snapped(step);
-    let end = start
-        .saturating_add(duration)
-        .snapped(step)
-        .max(start.saturating_add(step));
-    (start, end)
-}
-
 pub fn preview(
     project: &Project,
+    placement: crate::import_queue::Placement,
     duration: Time,
     video_streams: usize,
     audio_streams: usize,
-    start: Time,
-    target: items::NewItemTarget,
-    collision_mode: items::DragCollisionMode,
 ) -> ImportPreview {
+    let crate::import_queue::Placement {
+        start,
+        target,
+        collision,
+    } = placement;
     let (start, end) = import_range(project, start, duration);
     let collision_mode = match target {
         items::NewItemTarget::Automatic => items::DragCollisionMode::NewTrack,
-        items::NewItemTarget::AtY(_) => collision_mode,
+        items::NewItemTarget::AtY(_) => collision,
     };
     let group = |kind, stream_count| items::NewItemGroup {
         kind,
@@ -54,20 +41,19 @@ pub fn preview(
             })
             .collect(),
     };
-    let place = |items| items::place_new_items(project, items, target, collision_mode);
     let video_items = group(TrackKind::Video, video_streams);
     let audio_items = group(TrackKind::Audio, audio_streams);
-    let video = place(&video_items);
+    let video = items::place_new_items(project, &video_items, target, collision_mode);
     let audio = if video_streams > 0 && audio_streams > 0 {
         items::place_new_items_at_base(project, &audio_items, video.base, collision_mode)
     } else {
-        place(&audio_items)
+        items::place_new_items(project, &audio_items, target, collision_mode)
     };
-    let mut virtual_tracks: Vec<_> = video
+    let virtual_tracks = video
         .new_tracks
-        .map(|index| (TrackKind::Video, index))
+        .map(|i| (TrackKind::Video, i))
+        .chain(audio.new_tracks.map(|i| (TrackKind::Audio, i)))
         .collect();
-    virtual_tracks.extend(audio.new_tracks.map(|index| (TrackKind::Audio, index)));
 
     ImportPreview {
         start,
@@ -81,128 +67,100 @@ pub fn preview(
     }
 }
 
-pub fn apply(project: &mut Project, info: &MediaInfo, preview: &ImportPreview) -> ImportResult {
-    for (kind, index) in &preview.virtual_tracks {
+fn insert_imported<T: items::TimelineTrack>(
+    tracks: &mut [T],
+    track_index: usize,
+    item: T::Item,
+    preview: &ImportPreview,
+) -> ItemKey {
+    let items = tracks[track_index].items_mut();
+    if preview.collision_mode == items::DragCollisionMode::Overwrite {
+        items::overwrite_items(items, preview.start, preview.end);
+    }
+    ItemKey {
+        kind: T::KIND,
+        track_index,
+        item_index: items::insert_sorted(items, item),
+    }
+}
+
+fn prepare_tracks(project: &mut Project, preview: &ImportPreview) {
+    for &(kind, index) in &preview.virtual_tracks {
         match kind {
-            TrackKind::Comment => {}
-            TrackKind::Caption => {}
-            TrackKind::Video if *index <= project.video_tracks.len() => {
-                project.video_tracks.insert(*index, VideoTrack::default());
+            TrackKind::Video if index <= project.video_tracks.len() => {
+                project.video_tracks.insert(index, VideoTrack::default());
             }
-            TrackKind::Audio if *index <= project.audio_tracks.len() => {
-                project.audio_tracks.insert(*index, AudioTrack::default());
+            TrackKind::Audio if index <= project.audio_tracks.len() => {
+                project.audio_tracks.insert(index, AudioTrack::default());
             }
             _ => {}
         }
     }
+}
 
+pub(crate) fn place_sequence(
+    project: &mut Project,
+    sequence_id: uuid::Uuid,
+    preview: &ImportPreview,
+) -> Vec<ItemKey> {
+    let (video, audio) = items::sequence_clips(
+        project,
+        project
+            .folded_sequence(sequence_id)
+            .expect("validated sequence"),
+        preview.start,
+        preview.end,
+    );
+    prepare_tracks(project, preview);
     let mut selection = Vec::new();
+    if let Some(item) = video {
+        selection.push(insert_imported(
+            &mut project.video_tracks,
+            preview.video_base,
+            item,
+            preview,
+        ));
+    }
+    if let Some(item) = audio {
+        selection.push(insert_imported(
+            &mut project.audio_tracks,
+            preview.audio_base,
+            item,
+            preview,
+        ));
+    }
+    selection
+}
+
+pub fn apply(project: &mut Project, info: &MediaInfo, preview: &ImportPreview) -> ImportResult {
+    prepare_tracks(project, preview);
+    let mut selection = Vec::with_capacity(preview.video_streams + preview.audio_streams);
     let group_id = Some(items::next_group_id(project));
     for stream_index in 0..preview.video_streams {
         let track_index = preview.video_base + stream_index;
-        let source_size = info
-            .video_sizes
-            .get(stream_index)
-            .copied()
-            .filter(|size| size.x > 0 && size.y > 0);
-        let transform = if matches!(
-            info.visual_kind,
-            Some(VisualMediaKind::Obj | VisualMediaKind::Gaussian)
-        ) {
-            Transform::from_resolved(ResolvedTransform::IDENTITY)
-        } else {
-            source_size
-                .map(|size| Transform::natural_size(project.canvas_size, size.x, size.y))
-                .unwrap_or_else(|| Transform::fill(project.canvas_size))
-        };
-        let source_size = source_size.unwrap_or_default();
-        let item = VideoItem {
-            id: uuid::Uuid::new_v4(),
-            start: preview.start,
-            end: preview.end,
-            time_offset: Time::ZERO,
-            source_duration: info.duration,
-            playback_speed: default_playback_speed(),
-            playback_fps: shrimply_project_document::project::native_playback_fps(),
-            frame_rate_limit: None,
-            repeat_strategy: repeat_strategy_for_import(info),
-            stabilize_video: false,
-            stabilization_method: Default::default(),
-            stabilization_crop_ratio:
-                shrimply_project_document::project::default_video_stabilization_crop_ratio(),
-            stabilization_first_derivative_weight:
-                shrimply_project_document::project::default_video_stabilization_first_derivative_weight(),
-            stabilization_second_derivative_weight:
-                shrimply_project_document::project::default_video_stabilization_second_derivative_weight(),
-            stabilization_third_derivative_weight:
-                shrimply_project_document::project::default_video_stabilization_third_derivative_weight(),
-            mesh_flow_rows: shrimply_project_document::project::default_mesh_flow_rows(),
-            mesh_flow_columns: shrimply_project_document::project::default_mesh_flow_columns(),
-            mesh_flow_smoothing_radius:
-                shrimply_project_document::project::default_mesh_flow_smoothing_radius(),
-            mesh_flow_iterations: shrimply_project_document::project::default_mesh_flow_iterations(),
-            mesh_flow_adaptive_weights: Default::default(),
-            animation_time_offset: Time::ZERO,
-            motion_blur: Default::default(),
-            transform: transform.clone(),
-            modifiers: modifiers_for_import(info),
-            sample_method: TimelineValue::new_const(
-                if matches!(info.visual_kind, Some(VisualMediaKind::LayeredImage)) {
-                    shrimply_property_model::VideoSampleMethod::Nearest
-                } else {
-                    Default::default()
-                },
-            ),
-            compositing: Default::default(),
-            visibility: TimelineValue::new_const(TimelineBool::True),
-            alpha_mask_video: None,
-            transitions: Default::default(),
-            svg_color_overrides: Vec::new(),
-            source_width: source_size.x,
-            source_height: source_size.y,
-            default_transform: Some(transform),
-            content: video_content_for_import(info),
-            video_generation: None,
+        let item = info.video_item(
+            project.canvas_size,
+            stream_index,
+            preview.start..preview.end,
             group_id,
-            render_canvas_size: None,
-            track_id: stream_index as u32,
-            file: info.source.clone(),
-        };
-        let Some(track) = project.video_tracks.get_mut(track_index) else {
-            continue;
-        };
-        if preview.collision_mode == items::DragCollisionMode::Overwrite {
-            items::overwrite_items(&mut track.items, preview.start, preview.end);
-        }
-        let item_index = items::insert_sorted(&mut track.items, item);
-        selection.push(ItemKey {
-            kind: TrackKind::Video,
+        );
+        selection.push(insert_imported(
+            &mut project.video_tracks,
             track_index,
-            item_index,
-        });
+            item,
+            preview,
+        ));
     }
 
     for stream_index in 0..preview.audio_streams {
         let track_index = preview.audio_base + stream_index;
-        let item = AudioItem::builder(preview.start, preview.end)
-            .source_duration(info.duration)
-            .repeat_strategy(repeat_strategy_for_import(info))
-            .group_id(group_id)
-            .track_id(stream_index as u32)
-            .file(info.source.clone())
-            .build();
-        let Some(track) = project.audio_tracks.get_mut(track_index) else {
-            continue;
-        };
-        if preview.collision_mode == items::DragCollisionMode::Overwrite {
-            items::overwrite_items(&mut track.items, preview.start, preview.end);
-        }
-        let item_index = items::insert_sorted(&mut track.items, item);
-        selection.push(ItemKey {
-            kind: TrackKind::Audio,
+        let item = info.audio_item(stream_index, preview.start..preview.end, group_id);
+        selection.push(insert_imported(
+            &mut project.audio_tracks,
             track_index,
-            item_index,
-        });
+            item,
+            preview,
+        ));
     }
 
     ImportResult {

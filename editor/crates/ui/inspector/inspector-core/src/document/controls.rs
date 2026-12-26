@@ -1,5 +1,15 @@
 //! Initialize typed control storage independently of its native widget toolkit.
+use shrimply_project_document::project::ItemAddress;
+
 use crate::{ControlKind, InspectorControl, InspectorController, InspectorTarget};
+
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_analysis(control: &mut InspectorControl, status: crate::AnalysisControlPresentation) {
+    control.value = status.label.clone();
+    control.tooltip = status.tooltip.as_str().into();
+    control.busy = status.active();
+    control.analysis = Some(status);
+}
 
 impl InspectorController {
     pub fn ensure_control_timeline(
@@ -7,13 +17,16 @@ impl InspectorController {
         target: &InspectorTarget,
         control: &InspectorControl,
     ) -> Result<(), String> {
-        if control.kind == ControlKind::LayeredBoolean
-            && control.path.starts_with("/content/layers/")
+        #[cfg(not(target_arch = "wasm32"))]
+        if control.path.starts_with("/content/layers/")
+            && matches!(
+                control.kind,
+                ControlKind::LayeredBoolean
+                    | ControlKind::LayeredVector2
+                    | ControlKind::LayeredNumber
+            )
         {
             return self.ensure_image_layer_control(target, control);
-        }
-        if control.audio_modifier {
-            return Ok(());
         }
         let path = control.timeline_path.as_deref().unwrap_or(&control.path);
         let layered = matches!(
@@ -26,149 +39,91 @@ impl InspectorController {
                 | ControlKind::LayeredText
                 | ControlKind::LayeredDrawing
         );
-        let modifier = path.starts_with("/modifiers/");
-        let mask = path.contains("/alpha_mask/");
-        if (modifier || (mask && layered))
+        if (path.starts_with("/modifiers/") || (path.contains("/alpha_mask/") && layered))
             && let Some(id) = control.target_id
         {
-            self.ensure_visual_modifier(target, path, id)?;
+            self.ensure_modifier(target, path, id)?;
         }
-        let transform = matches!(
-            (
-                crate::transform::TransformField::from_path(path),
-                control.kind
-            ),
-            (
-                Some(crate::transform::TransformField::Vec2(_)),
-                ControlKind::LayeredVector2
-            ) | (
-                Some(crate::transform::TransformField::Scalar(_)),
-                ControlKind::LayeredNumber
-            )
-        );
-        let required = if modifier {
-            layered
-        } else if path.starts_with("/content/generator/") {
-            path != "/content/generator/kind" || layered
-        } else {
-            crate::generated::is_timeline_control(control)
-                || (layered
-                    && (mask
-                        || transform
-                        || crate::paint::is_timeline_path(path)
-                        || path.starts_with("/content/model/")
-                        || path.starts_with("/content/camera/")
-                        || crate::scene_3d::is_timeline_path(path)))
-        };
-        if !required {
-            return Ok(());
+        if let Some(id) = control.timeline_id
+            && crate::live::automation_id(path).is_none()
+        {
+            self.ensure_timeline(target, path, id)?;
         }
-        let Some(id) = control.timeline_id else {
-            return Ok(());
-        };
-        if modifier {
-            match control.kind {
-                ControlKind::LayeredNumber => self.ensure_visual_modifier_number(target, path, id),
-                ControlKind::LayeredText => self.ensure_visual_modifier_text(target, path, id),
-                ControlKind::LayeredVector2 => {
-                    self.ensure_visual_modifier_vector2(target, path, id)
-                }
-                ControlKind::LayeredVector3 => {
-                    self.ensure_visual_modifier_vector3(target, path, id)
-                }
-                _ => self.ensure_timeline(target, path, id),
-            }
-        } else {
-            self.ensure_timeline(target, path, id)
-        }
+        Ok(())
     }
 
-    pub(super) fn set_basic_alpha_mask(
-        &self,
-        target: &InspectorTarget,
-        control: &InspectorControl,
-        value: &str,
-    ) -> Option<Result<(), String>> {
-        let field = control.path.rsplit_once("/alpha_mask/")?.1;
-        let mask = if control.path.starts_with("/compositing/alpha_mask/") {
-            shrimply_project_document::project::VisualAlphaMaskTarget::Compositing
-        } else if control.path.starts_with("/modifiers/") {
-            let Some(id) = control.target_id else {
-                return Some(Err("alpha-mask modifier target is unavailable".into()));
-            };
-            shrimply_project_document::project::VisualAlphaMaskTarget::Modifier(id)
-        } else {
-            return None;
-        };
-        match field {
-            "shape" => Some(
-                crate::alpha_mask::SHAPE_CHOICES
-                    .iter()
-                    .find_map(|(shape, key, _)| (*key == value).then_some(*shape))
-                    .ok_or_else(|| format!("invalid alpha-mask shape: {value}"))
-                    .and_then(|shape| self.set_alpha_mask_shape(target, mask, shape)),
-            ),
-            "invert" => Some(
-                value
-                    .parse()
-                    .map_err(|_| format!("invalid alpha-mask inversion: {value}"))
-                    .and_then(|invert| self.set_alpha_mask_inverted(target, mask, invert)),
-            ),
-            _ => None,
-        }
-    }
-}
-
-impl InspectorController {
     pub fn populate_background_control(
         &self,
         target: &InspectorTarget,
         control: &mut InspectorControl,
-        server_url: &str,
+        servers: &[String],
     ) -> Result<(), String> {
+        if matches!(
+            control.action,
+            Some(crate::InspectorControlAction::SetSam2Server { .. })
+        ) {
+            let recent_servers = self
+                .preferences
+                .as_ref()
+                .map(|store| {
+                    shrimply_editor_state::preferences::snapshot(store).recent_compute_servers
+                })
+                .unwrap_or_default();
+            let mut ordered: Vec<&String> = servers.iter().collect();
+            ordered.sort_by_key(|server| {
+                recent_servers
+                    .iter()
+                    .position(|r| r == *server)
+                    .unwrap_or(usize::MAX)
+            });
+            let mut values = vec![String::new()];
+            let mut labels = vec!["Automatic".to_owned()];
+            for server in ordered {
+                values.push(server.clone());
+                labels.push(shrimply_compute_client::server_display_name(server).to_owned());
+            }
+            if !control.value.is_empty() && !values.contains(&control.value) {
+                let display =
+                    shrimply_compute_client::server_display_name(&control.value).to_owned();
+                values.push(control.value.clone());
+                labels.push(shrimply_i18n::text_args(
+                    "%{label} (Unavailable)",
+                    &[("label", display)],
+                ));
+            }
+            control.values = values;
+            control.labels = labels;
+            return Ok(());
+        }
         match control.kind {
+            #[cfg(not(target_arch = "wasm32"))]
             ControlKind::Analysis => {
+                let action = control.action.ok_or("analysis control has no action")?;
                 let status = self
-                    .control_analysis_presentation(
-                        target,
-                        control.action.ok_or("analysis control has no action")?,
-                        server_url,
-                    )?
+                    .control_analysis_presentation(target, action, servers)?
                     .ok_or("analysis action has no presentation")?;
                 if status.active() {
-                    self.observe_analysis_transition(
-                        target,
-                        control.action.expect("analysis action was resolved"),
-                        &status,
-                    );
+                    self.observe_analysis_transition(target, action, &status);
                 }
                 control.sensitive = status.sensitive;
-                control.busy = status.active();
-                control.value = status.label.clone();
-                control.tooltip = status.tooltip.as_str().into();
-                control.analysis = Some(status);
+                apply_analysis(control, status);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             ControlKind::AudioCache | ControlKind::VisualCache => {
                 let id = control.target_id.ok_or("cache control has no target")?;
-                let status = self.cache_status(target, control.kind, id);
-                if control.kind == ControlKind::AudioCache {
-                    let mut active = self.audio_cache_transitions.borrow_mut();
-                    if active.tracked(target.clone(), id).is_none() {
-                        active.observe(target.clone(), id, status.clone());
-                    }
-                }
-                let status = crate::cache_control_presentation(status, "").analysis();
+                let status = crate::audio_cache::cache_analysis(self.observe_cache(target, id));
                 if control.kind == ControlKind::VisualCache {
                     control.sensitive &=
                         self.analysis_backend.visual_cache.is_some() || status.active();
                 }
-                control.value = status.label.clone();
-                control.tooltip = status.tooltip.as_str().into();
-                control.busy = status.active();
-                control.analysis = Some(status);
+                apply_analysis(control, status);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             ControlKind::BeatDetection => control.busy = self.audio_beat_detection_loading(target),
-            ControlKind::VisualCacheQuality if self.analysis_backend.visual_cache_images => {
+            ControlKind::CacheFormat
+                if self.analysis_backend.visual_cache_images
+                    && matches!(target, InspectorTarget::Item(ItemAddress::Video { .. })) =>
+            {
                 control.kind = ControlKind::ReadOnly;
                 control.value = shrimply_i18n::text("Lossless image frames").into_owned();
                 control.values.clear();
@@ -184,25 +139,17 @@ impl InspectorController {
         &self,
         target: &InspectorTarget,
         control: &InspectorControl,
-        server_url: &str,
+        servers: &[String],
     ) -> Result<(), String> {
         if !control.sensitive || !control.action_sensitive {
             return Err("inspector action is unavailable".into());
         }
-        match control.kind {
-            ControlKind::AudioCache => {
-                return self.toggle_audio_cache(
-                    target,
-                    control.target_id.ok_or("cache target is required")?,
-                );
-            }
-            ControlKind::VisualCache => {
-                return self.toggle_visual_cache(
-                    target,
-                    control.target_id.ok_or("cache target is required")?,
-                );
-            }
-            _ => {}
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(
+            control.kind,
+            ControlKind::AudioCache | ControlKind::VisualCache
+        ) {
+            return self.toggle_cache(target, control.target_id.ok_or("cache target is required")?);
         }
         let action = control.action.ok_or("control has no action")?;
         if action == crate::InspectorControlAction::CreateEbiBinFile {
@@ -214,17 +161,26 @@ impl InspectorController {
         if let Some(result) = self.activate_live_action(target, action) {
             return result;
         }
-        if let Some(status) = self.control_analysis_presentation(target, action, server_url)?
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(status) = self.control_analysis_presentation(target, action, servers)?
             && !status.sensitive
         {
             return Err("analysis action is unavailable".into());
         }
         match action {
-            crate::InspectorControlAction::ToggleSam2Analysis { modifier_id, .. } => {
-                self.toggle_sam2_analysis(target, modifier_id, server_url.into())
+            crate::InspectorControlAction::MeasureLoudness { modifier_id } => {
+                self.measure_audio_loudness(target, modifier_id)
             }
+            crate::InspectorControlAction::DeleteClipMarker { marker_id } => {
+                self.delete_clip_marker(target, marker_id)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::InspectorControlAction::ToggleSam2Analysis { modifier_id, .. } => {
+                self.toggle_sam2_analysis(target, modifier_id, servers)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             crate::InspectorControlAction::ToggleCameraAnalysis => {
-                self.toggle_camera_analysis(target, server_url.into())
+                self.toggle_camera_analysis(target, servers)
             }
             _ => self.trigger_video_control_action(target, action),
         }

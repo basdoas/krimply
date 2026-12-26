@@ -1,202 +1,218 @@
-//! Ebi's WebGPU output handed off to the native Vulkan renderer.
+//! Ebi's WebGPU output sharing the exact same wgpu::Device as ika-video-render.
 use super::{Buffer, Renderer, Scene, Submission};
-use shrimply_render_core::math::Mat3;
-#[cfg(target_os = "android")]
-use shrimply_visual_core::generated::CanvasRecording;
-#[cfg(any(target_os = "linux", windows))]
-use shrimply_visual_core::generated::Source;
-use shrimply_visual_core::generated::{CanvasCache, CanvasExtent, GeneratedFrame, Region};
+use ika::gpu::{canvas::Canvas, scene::ImageSampling};
+use shrimply_preview_render_core::{Layer, Source as LayerSource};
+use shrimply_render_core::RetainedLayers;
+use shrimply_visual_core::{
+    ebi::gpu::Renderer as EbiGpuRenderer,
+    generated::{self, CanvasExtent, CanvasKey, GeneratedFrame, Region, Source},
+};
+use shrimply_visual_frame::GpuFrame;
 
 pub(super) fn scene() -> Scene {
-    #[cfg(target_os = "android")]
-    {
-        Scene::default()
-    }
-    #[cfg(any(target_os = "linux", windows))]
-    {
-        let mut scene = Scene::default();
-        if let Ok(backend) = super::gpu::decoder_backend(None) {
-            scene.set_ebi_video_backend(backend);
+    let mut scene = Scene::default();
+    scene.set_ebi_video_backend(shrimply_visual_core::ebi::VideoBackend::Automatic);
+    scene
+}
+
+pub(super) enum Drawing<'a> {
+    Frame(&'a GeneratedFrame),
+    Stack {
+        children: &'a [Layer],
+        size: (u32, u32),
+        sources: &'a mut crate::sources::Sources,
+    },
+}
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+enum Key {
+    Frame(CanvasKey),
+    Stack((u32, u32), Box<[(StackSource, u32)]>),
+}
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+enum StackSource {
+    Canvas(CanvasKey),
+    Image(u64),
+    Background(Box<[u8]>),
+}
+
+impl Drawing<'_> {
+    pub fn bounded(&self) -> bool {
+        match self {
+            Self::Frame(frame) => frame.canvas_bounds_supported(),
+            Self::Stack { .. } => true,
         }
-        scene
+    }
+
+    fn key(&self, extent: CanvasExtent) -> Option<Key> {
+        match self {
+            Self::Frame(frame) => frame.canvas_key(extent).map(Key::Frame),
+            Self::Stack { children, size, .. } => {
+                let keys = children
+                    .iter()
+                    .map(|layer| {
+                        let source = match &layer.source {
+                            LayerSource::Generated(frame) => {
+                                StackSource::Canvas(frame.canvas_key(extent)?)
+                            }
+                            LayerSource::Image(image) => StackSource::Image(image.identity()),
+                            LayerSource::Background(uniforms) => {
+                                StackSource::Background(uniforms.as_bytes().into())
+                            }
+                            _ => return None,
+                        };
+                        Some((source, layer.parameters.opacity.to_bits()))
+                    })
+                    .collect::<Option<_>>()?;
+                Some(Key::Stack(*size, keys))
+            }
+        }
+    }
+
+    fn record(
+        self,
+        canvas: &mut Canvas,
+        renderer: &mut Renderer,
+        submissions: &mut Vec<Submission>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Frame(frame) => {
+                canvas.reset([frame.render_size.width, frame.render_size.height]);
+                generated::scale_canvas(canvas, frame.canvas_size);
+                frame.draw_on(canvas, 1.)
+            }
+            Self::Stack {
+                children,
+                size,
+                sources,
+            } => {
+                canvas.reset([size.0, size.1]);
+                let (width, height) = children[0].render_size;
+                generated::scale_canvas(
+                    canvas,
+                    shrimply_project_document::project::CanvasSize { width, height },
+                );
+                let bounds = ika::draw::rect([0., 0., width as f32, height as f32]);
+                let mut textures = 0;
+                for layer in children {
+                    let opacity = layer.parameters.opacity;
+                    if let LayerSource::Generated(frame) = &layer.source {
+                        frame.draw_on(canvas, opacity)?;
+                    } else {
+                        let pixels = sources.raster(renderer, &layer.source, submissions)?;
+                        // All textures in this display list must survive until encoding.
+                        let view = if textures < super::gpu::UNPACK_POOL_SLOTS {
+                            renderer.unpack_to_texture(&pixels, [width, height], false)
+                        } else {
+                            renderer.unpack_to_owned_texture(&pixels, [width, height], false)
+                        };
+                        textures += 1;
+                        canvas.image_view(bounds, &view, opacity, ImageSampling::Nearest);
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 }
 
 pub(super) fn render_generated(
     renderer: &mut Renderer,
     output: &mut Option<Output>,
-    frame: &GeneratedFrame,
+    drawing: Drawing<'_>,
     extent: CanvasExtent,
     submissions: &mut Vec<Submission>,
-) -> Result<(Buffer, Region, Option<Mat3>), String> {
-    if output.is_none() {
-        *output = Some(Output::new(renderer.device_uuid())?);
+) -> Result<(Buffer, Region, bool), String> {
+    let state = output.get_or_insert_with(|| Output {
+        ebi: EbiGpuRenderer::new(renderer.device().clone(), renderer.queue().clone()),
+        canvases: RetainedLayers::default(),
+        batch_gen: u64::MAX,
+        uses_in_batch: 0,
+    });
+    let key = drawing.key(extent);
+    if let Some(((buffer, ready), region)) = state.canvases.get(key.as_ref()) {
+        // A retained canvas can be the final output even while its producer is in flight.
+        submissions.push(ready);
+        return Ok((buffer, region, false));
     }
-    let result = output.as_mut().expect("initialized Ebi GPU output").render(
-        renderer,
-        frame,
-        extent,
-        submissions,
-    );
-    if result.is_err() {
-        *output = None;
+    let batch_gen = renderer.batch_generation();
+    if state.batch_gen != batch_gen {
+        state.batch_gen = batch_gen;
+        state.uses_in_batch = 0;
     }
-    result
+    if state.uses_in_batch >= shrimply_visual_core::ebi::gpu::TARGET_RING_SLOTS {
+        // Flush any queued pack_texture_view before wrapping around Ebi's target ring.
+        let _ = renderer.flush_frame_encoder();
+        state.batch_gen = renderer.batch_generation();
+        state.uses_in_batch = 0;
+    }
+    state.uses_in_batch += 1;
+    let (view, region, opaque) = match drawing {
+        Drawing::Frame(
+            frame @ GeneratedFrame {
+                visual: Source::Ebi(visual),
+                ..
+            },
+        ) => {
+            let frames = visual.video_frames();
+            let owned = frames.len() > super::gpu::UNPACK_POOL_SLOTS;
+            let mut inputs = Vec::with_capacity(frames.len());
+            for input in frames {
+                let imported = super::gpu::ImportedFrame::import(renderer, input.frame.clone())?;
+                let size = [input.frame.native().width(), input.frame.native().height()];
+                let view = if owned {
+                    renderer.unpack_to_owned_texture(&imported.output, size, false)
+                } else {
+                    renderer.unpack_to_texture(&imported.output, size, false)
+                };
+                inputs.push((input.frame.id(), view));
+            }
+            let (view, opaque) = {
+                let _m = shrimply_profiling::measure("Vulkan rendering / Ebi render_premultiplied");
+                renderer.encode_with_batch("Ika Ebi frame", |encoder| {
+                    state.ebi.encode_premultiplied(
+                        encoder,
+                        visual,
+                        frame.render_size,
+                        frame.canvas_size,
+                        &frame.operations,
+                        inputs,
+                    )
+                })?
+            };
+            let size = frame.render_size;
+            (
+                view,
+                Region::full([size.width.max(1), size.height.max(1)]),
+                opaque,
+            )
+        }
+        drawing => {
+            drawing.record(&mut state.ebi.canvas, renderer, submissions)?;
+            let region = generated::canvas_region(&state.ebi.canvas, extent)?;
+            let view = renderer.encode_with_batch("Ika canvas frame", |encoder| {
+                state.ebi.encode_canvas_region(encoder, region)
+            })?;
+            state.ebi.canvas.reset(state.ebi.canvas.size());
+            (view, region, false)
+        }
+    };
+    let (buffer, submission) = {
+        let _m = shrimply_profiling::measure("Vulkan rendering / Ebi pack_texture_view");
+        renderer.pack_texture_view_opaque(&view, opaque)?
+    };
+    let bytes = buffer.len();
+    let result = ((buffer, submission), region);
+    state.canvases.insert(key, &result, bytes);
+    let ((buffer, submission), region) = result;
+    submissions.push(submission);
+    Ok((buffer, region, opaque))
 }
 
 pub(super) struct Output {
-    native: NativeOutput,
-    canvases: CanvasCache<Buffer>,
-}
-
-impl Output {
-    fn new(uuid: [u8; 16]) -> Result<Self, String> {
-        #[cfg(target_os = "android")]
-        let native = NativeOutput::new(uuid)?;
-        #[cfg(any(target_os = "linux", windows))]
-        let native = NativeOutput::new(uuid, super::gpu::ExternalImage::new)?;
-        Ok(Self {
-            native,
-            canvases: CanvasCache::default(),
-        })
-    }
-
-    fn render(
-        &mut self,
-        renderer: &mut Renderer,
-        frame: &GeneratedFrame,
-        extent: CanvasExtent,
-        submissions: &mut Vec<Submission>,
-    ) -> Result<(Buffer, Region, Option<Mat3>), String> {
-        #[cfg(not(target_os = "android"))]
-        let (key, inverse) = (frame.canvas_key(extent), None);
-        #[cfg(target_os = "android")]
-        let (key, recording, inverse) =
-            if let Some((local_key, transform, inverse)) = local_raster(frame, extent) {
-                if let Some((buffer, region)) = self.canvases.get(Some(&local_key)) {
-                    shrimply_profiling::increment(
-                        "Vulkan rendering / Retained transformed Ika canvases",
-                    );
-                    return Ok((buffer, region, Some(inverse)));
-                }
-                if let Some(recording) = frame.record_local_canvas(transform)? {
-                    (Some(local_key), Some(recording), Some(inverse))
-                } else {
-                    (frame.canvas_key(extent), None, None)
-                }
-            } else {
-                (frame.canvas_key(extent), None, None)
-            };
-        if inverse.is_none()
-            && let Some((buffer, region)) = self.canvases.get(key.as_ref())
-        {
-            shrimply_profiling::increment("Vulkan rendering / Retained Ika canvases");
-            return Ok((buffer, region, inverse));
-        }
-        let (buffer, region, submission) = render_native(
-            &mut self.native,
-            renderer,
-            frame,
-            extent,
-            #[cfg(target_os = "android")]
-            recording,
-        )?;
-        submissions.push(submission);
-        let output = (buffer, region);
-        self.canvases.insert(key, &output, output.0.len());
-        Ok((output.0, output.1, inverse))
-    }
-}
-
-#[cfg(target_os = "android")]
-fn local_raster(
-    frame: &GeneratedFrame,
-    extent: CanvasExtent,
-) -> Option<(shrimply_visual_core::generated::CanvasKey, Mat3, Mat3)> {
-    if extent != CanvasExtent::Tiled
-        || !frame.viewport_raster
-        || frame.render_size == frame.canvas_size
-    {
-        return None;
-    }
-    let size = |size: shrimply_project_document::project::CanvasSize| [size.width, size.height];
-    let (transform, inverse) = shrimply_preview_render_core::math::rotated_preview_sampling(
-        frame.canvas_transform()?,
-        size(frame.canvas_size),
-        size(frame.render_size),
-    )?;
-    Some((
-        frame.canvas_key_at(CanvasExtent::LocalRaster, transform)?,
-        transform,
-        inverse,
-    ))
-}
-
-#[cfg(target_os = "android")]
-type NativeOutput = shrimply_visual_core::ebi::gpu::AndroidOutput;
-
-#[cfg(target_os = "android")]
-fn render_native(
-    output: &mut NativeOutput,
-    native: &mut Renderer,
-    frame: &GeneratedFrame,
-    extent: CanvasExtent,
-    recording: Option<CanvasRecording>,
-) -> Result<(Buffer, Region, Submission), String> {
-    // Viewport canvases can render into the shared attachment directly. The
-    // native import already packs a buffer and can straighten alpha in that pass.
-    let premultiplied = frame.viewport_raster
-        && frame.canvas_bounds_supported()
-        && frame.render_size != frame.canvas_size;
-    let (target, region, ready) = output.render(
-        frame,
-        extent,
-        premultiplied,
-        recording,
-        |input, target, ready| native.copy_video_to_hardware(&input.frame, &target.buffer, ready),
-    )?;
-    let (buffer, ready, submission) =
-        native.import_rgba_hardware(&target.buffer, ready, premultiplied)?;
-    output.complete_transfer(ready);
-    Ok((buffer, region, submission))
-}
-
-#[cfg(any(target_os = "linux", windows))]
-type NativeOutput = shrimply_visual_core::ebi::gpu::VulkanOutput<super::gpu::ExternalImage>;
-
-#[cfg(any(target_os = "linux", windows))]
-fn render_native(
-    output: &mut NativeOutput,
-    native: &mut Renderer,
-    frame: &GeneratedFrame,
-    extent: CanvasExtent,
-) -> Result<(Buffer, Region, Submission), String> {
-    let ((image, ready, done), region) = match &frame.visual {
-        Source::Canvas(_) => {
-            let (canvas, region) = frame.record_canvas(extent)?.expect("generated canvas");
-            (output.render_canvas_region(&canvas, region)?, region)
-        }
-        Source::Ebi(visual) => {
-            let mut video = Vec::new();
-            for input in visual.video_frames() {
-                video.push(output.import_video(input, |target, ready, done| {
-                    native.copy_video_to_external(&input.frame, target, ready, done)
-                })?);
-            }
-            let target = output.render(
-                visual,
-                frame.render_size,
-                frame.canvas_size,
-                &frame.operations,
-                video,
-            )?;
-            let size = frame.render_size;
-            (
-                target,
-                Region::full([size.width.max(1), size.height.max(1)]),
-            )
-        }
-    };
-    let (buffer, submission) = native.copy_external_async(&image, ready, done)?;
-    Ok((buffer, region, submission))
+    ebi: EbiGpuRenderer,
+    canvases: RetainedLayers<Key, (Buffer, Submission)>,
+    batch_gen: u64,
+    uses_in_batch: usize,
 }

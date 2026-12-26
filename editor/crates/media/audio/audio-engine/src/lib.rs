@@ -1,33 +1,103 @@
 use panko_media as math;
+mod generator;
+pub use generator::Generator;
 pub use shrimply_project_document::project;
 
 pub mod beat;
-mod beat_cache;
 mod beat_math;
+#[cfg(not(target_arch = "wasm32"))]
+mod codec;
 mod effects;
+#[cfg(target_arch = "wasm32")]
+pub use effects::denoise::{load_model, needs_model};
+pub mod mixer;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod modifier_cache;
-mod opus_cache;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod pneuma;
 pub mod spectrogram;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod streaming;
 pub mod waveform;
 
 const CHANNELS: usize = 2;
 
-#[cfg(feature = "devices")]
-mod device;
-#[cfg(feature = "devices")]
-mod host;
-#[cfg(feature = "devices")]
-mod output;
-#[cfg(feature = "devices")]
-pub mod recording;
-#[cfg(feature = "devices")]
-mod runtime;
-#[cfg(feature = "devices")]
-mod worker;
+/// Keep each FFmpeg tempo stage within the pitch-preserving 0.5–2× range.
+pub fn atempo_spec(playback_speed: panko_core::Fraction) -> String {
+    use std::fmt::Write;
+    let mut speed = project::fraction_as_f64(project::playback_speed_or_default(playback_speed))
+        .max(f64::EPSILON);
+    let mut spec = String::new();
+    while speed > 2.0 {
+        spec.push_str("atempo=2,");
+        speed *= 0.5;
+    }
+    while speed < 0.5 {
+        spec.push_str("atempo=0.5,");
+        speed *= 2.0;
+    }
+    let _ = write!(spec, "atempo={speed:.6}");
+    spec
+}
 
-#[cfg(all(feature = "devices", target_os = "android"))]
-pub use device::initialize_android_context;
-#[cfg(feature = "devices")]
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+    })?;
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
+    file.persist(path)?;
+    Ok(())
+}
+
+#[cfg(all(feature = "devices", not(target_arch = "wasm32")))]
+#[derive(Default)]
+pub(crate) struct AtomicF32(std::sync::atomic::AtomicU32);
+
+#[cfg(all(feature = "devices", not(target_arch = "wasm32")))]
+impl AtomicF32 {
+    pub(crate) fn new(value: f32) -> Self {
+        Self(std::sync::atomic::AtomicU32::new(value.to_bits()))
+    }
+
+    pub(crate) fn load(&self, ordering: std::sync::atomic::Ordering) -> f32 {
+        f32::from_bits(self.0.load(ordering))
+    }
+
+    pub(crate) fn store(&self, value: f32, ordering: std::sync::atomic::Ordering) {
+        self.0.store(value.to_bits(), ordering);
+    }
+
+    pub(crate) fn swap(&self, value: f32, ordering: std::sync::atomic::Ordering) -> f32 {
+        f32::from_bits(self.0.swap(value.to_bits(), ordering))
+    }
+
+    pub(crate) fn fetch_max_nonneg(&self, value: f32, ordering: std::sync::atomic::Ordering) {
+        self.0.fetch_max(value.to_bits(), ordering);
+    }
+}
+
+#[cfg(all(feature = "devices", not(target_arch = "wasm32")))]
+pub(crate) fn frames_for_ms(sample_rate: u32, milliseconds: u64) -> usize {
+    (u64::from(sample_rate) * milliseconds / 1_000) as usize
+}
+
+#[cfg(all(feature = "devices", not(target_arch = "wasm32")))]
+mod device;
+#[cfg(target_arch = "wasm32")]
+mod generated;
+#[cfg(all(feature = "devices", not(target_arch = "wasm32")))]
+mod output;
+#[cfg(all(feature = "devices", not(target_arch = "wasm32")))]
+pub mod recording;
+#[cfg(all(feature = "devices", not(target_arch = "wasm32")))]
+mod worker;
+#[cfg(all(feature = "devices", not(target_arch = "wasm32")))]
 pub use device::{AudioLevels, AudioPlayer, SharedAudioLevels};
+#[cfg(target_arch = "wasm32")]
+pub use generated::GeneratedAudio;
+#[cfg(all(feature = "devices", not(target_arch = "wasm32")))]
+pub use recording::GeneratedOpus as GeneratedAudio;

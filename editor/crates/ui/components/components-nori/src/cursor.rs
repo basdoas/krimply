@@ -2,7 +2,7 @@ use ika::gpu::canvas::{Bitmap, Canvas, ImageSampling};
 
 use crate::{
     Vec2,
-    canvas::{Color, Rect, Stroke, TimelinePainter, ika_rect, vec2},
+    canvas::{Color, Painter, Rect, ika_rect, vec2},
 };
 
 pub struct SoftwareCursor {
@@ -18,21 +18,6 @@ impl SoftwareCursor {
             hot_spot,
             size,
         }
-    }
-
-    pub fn from_rgba_premultiplied(
-        pixels: &[u8],
-        width: u32,
-        height: u32,
-        hot_spot: Vec2,
-        size: Vec2,
-    ) -> Option<Self> {
-        let mut rgba = pixels.to_vec();
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            *pixel = Color::from(*pixel).unpremultiply().to_array();
-        }
-        let image = Bitmap::new([width, height], rgba).ok()?;
-        Some(Self::new(image, hot_spot, size))
     }
 
     pub fn draw(&self, canvas: &Canvas, position: Vec2) {
@@ -56,7 +41,7 @@ pub struct PlayheadStyle {
 }
 
 pub fn draw_playhead(
-    painter: &TimelinePainter,
+    painter: &Painter,
     playhead_x: f64,
     frame_width: f64,
     height: f64,
@@ -80,10 +65,10 @@ pub fn draw_playhead(
             style.handle_width,
             style.handle_height,
         ),
-        1,
+        1.,
         color,
     );
-    painter.convex_polygon(
+    painter.polygon_filled(
         &[
             vec2(handle_left as f32, handle_bottom as f32),
             vec2(
@@ -93,9 +78,8 @@ pub fn draw_playhead(
             vec2(playhead_x as f32, triangle_tip_y as f32),
         ],
         color,
-        Stroke::none(),
     );
-    painter.rect_filled(rect(playhead_x, frame_y, frame_width, 4.0), 0, color);
+    painter.rect_filled(rect(playhead_x, frame_y, frame_width, 4.0), 0., color);
     painter.rect_filled(
         rect(
             playhead_x - 1.0,
@@ -103,7 +87,7 @@ pub fn draw_playhead(
             2.0,
             height - triangle_tip_y,
         ),
-        0,
+        0.,
         color,
     );
 }

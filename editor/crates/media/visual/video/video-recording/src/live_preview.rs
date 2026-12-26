@@ -1,4 +1,4 @@
-//! Shared live video preview registry keyed per timeline item (plus legacy slot bridge).
+//! Shared live video preview registry keyed per timeline item.
 use panko::Vec2;
 use panko_core::Time;
 use panko_geometry::Rect;
@@ -10,9 +10,7 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-const BYTES_PER_PIXEL: usize = 4;
-#[cfg(feature = "stream")]
-pub(crate) const PACKED_FRAME_PADDING: usize = 16;
+pub(crate) const BYTES_PER_PIXEL: usize = 4;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -32,48 +30,28 @@ pub enum CapturedFrame {
         format: PixelFormat,
         bytes: Arc<[u8]>,
     },
-    #[cfg(target_os = "android")]
-    Native {
-        width: u32,
-        height: u32,
-        display_size: (u32, u32),
-        rotation: i32,
-        image: Arc<dyn Any + Send + Sync>,
-    },
 }
 
 impl CapturedFrame {
     pub fn dimensions(&self) -> (u32, u32) {
         match *self {
             Self::Pixels { width, height, .. } => (width, height),
-            #[cfg(target_os = "android")]
-            Self::Native {
-                width,
-                height,
-                rotation,
-                ..
-            } => oriented_dimensions((width, height), rotation),
         }
     }
 
     pub fn display_dimensions(&self) -> (u32, u32) {
         match *self {
             Self::Pixels { display_size, .. } => display_size,
-            #[cfg(target_os = "android")]
-            Self::Native {
-                display_size,
-                rotation,
-                ..
-            } => oriented_dimensions(display_size, rotation),
         }
     }
 }
 
-fn oriented_dimensions<T>((width, height): (T, T), rotation: i32) -> (T, T) {
+pub fn oriented_size([width, height]: [u32; 2], rotation: i32) -> Vec2 {
+    let size = Vec2::new(width as f32, height as f32).max(Vec2::ONE);
     if matches!(rotation.rem_euclid(360), 90 | 270) {
-        (height, width)
+        Vec2::new(size.y, size.x)
     } else {
-        (width, height)
+        size
     }
 }
 
@@ -86,11 +64,6 @@ pub enum PixelFormat {
     Bgrx,
 }
 
-impl PixelFormat {
-    pub(crate) const fn has_alpha(self) -> bool {
-        !matches!(self, Self::Rgbx | Self::Bgrx)
-    }
-}
 pub enum LivePreviewPixels {
     /// Tightly packed, top-down, unpremultiplied RGBA8888 pixels.
     Rgba(Vec<u8>),
@@ -109,37 +82,24 @@ pub struct LivePreviewFrame {
     pub pixels: LivePreviewPixels,
 }
 
-impl LivePreviewFrame {
-    pub fn oriented_size(&self, size: Vec2) -> Vec2 {
-        let (width, height) = oriented_dimensions((size.x, size.y), self.rotation_degrees);
-        Vec2::new(width, height)
-    }
-
-    pub fn bounds_in_clip(&self, (width, height): (u32, u32), fit_to_clip: bool) -> Rect {
-        let display = self.oriented_size(
-            Vec2::new(self.display_width as f32, self.display_height as f32).max(Vec2::ONE),
-        );
-        let clip = if width > 0 && height > 0 {
-            Vec2::new(width as f32, height as f32)
-        } else {
-            display
-        };
-        let size = if fit_to_clip {
-            display * (clip / display).min_element()
-        } else {
-            display
-        };
-        Rect::from_center_size(clip * 0.5, size)
-    }
+pub fn bounds_in_clip((width, height): (u32, u32), display: Vec2, fit_to_clip: bool) -> Rect {
+    let clip = if width > 0 && height > 0 {
+        Vec2::new(width as f32, height as f32)
+    } else {
+        display
+    };
+    let size = if fit_to_clip {
+        display * (clip / display).min_element()
+    } else {
+        display
+    };
+    Rect::from_center_size(clip * 0.5, size)
 }
 
-#[derive(Clone)]
 struct ActiveRecording {
     track_id: Uuid,
     start: Time,
     stop_at: Option<Time>,
-    frame: Option<Arc<LivePreviewFrame>>,
-    capture: Option<u64>,
 }
 
 #[derive(Default)]
@@ -152,50 +112,55 @@ struct State {
     wakers: Vec<Weak<Waker>>,
 }
 
+fn contains_recording_item(recording_items: &HashMap<Uuid, HashSet<Uuid>>, item_id: Uuid) -> bool {
+    recording_items
+        .values()
+        .any(|items| items.contains(&item_id))
+}
+
 impl State {
-    fn has_item_taps(&self, item_id: Uuid) -> bool {
-        self.taps
-            .get(&item_id)
-            .is_some_and(|taps| taps.iter().any(|tap| tap.strong_count() > 0))
+    fn is_item_recording(&self, item_id: Uuid) -> bool {
+        contains_recording_item(&self.recording_items, item_id)
     }
 
-    fn item_preview_enabled(&self, item: Uuid) -> bool {
-        is_enabled()
-            || !self
-                .recording_items
-                .values()
-                .any(|items| items.contains(&item))
+    fn item_preview_enabled(&self, item_id: Uuid) -> bool {
+        is_enabled() || !self.is_item_recording(item_id)
     }
 
     fn clear_hidden_frames(&mut self) {
         if !is_enabled() {
-            if let Some(active) = &mut self.active {
-                active.frame = None;
-            }
-            self.items.retain(|item, _| {
-                !self
-                    .recording_items
-                    .values()
-                    .any(|items| items.contains(item))
-            });
+            let recording = &self.recording_items;
+            self.items
+                .retain(|item, _| !contains_recording_item(recording, *item));
         }
     }
 }
 
-fn state() -> &'static Mutex<State> {
+fn lock_state() -> std::sync::MutexGuard<'static, State> {
     static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(State::default()))
+    STATE
+        .get_or_init(|| Mutex::new(State::default()))
+        .lock()
+        .expect("live recording preview poisoned")
 }
 
-fn notify(wakers: Vec<Arc<Waker>>) {
+fn update_state(update: impl FnOnce(&mut State) -> bool) {
+    let wakers = {
+        let mut guard = lock_state();
+        if !update(&mut guard) {
+            return;
+        }
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+        collect_weak(&mut guard.wakers)
+    };
     for waker in wakers {
         waker();
     }
 }
 
-fn collect_wakers(guard: &mut State) -> Vec<Arc<Waker>> {
-    let mut live = Vec::with_capacity(guard.wakers.len());
-    guard.wakers.retain(|waker| match waker.upgrade() {
+fn collect_weak<T: ?Sized>(entries: &mut Vec<Weak<T>>) -> Vec<Arc<T>> {
+    let mut live = Vec::with_capacity(entries.len());
+    entries.retain(|entry| match entry.upgrade() {
         Some(strong) => {
             live.push(strong);
             true
@@ -205,37 +170,17 @@ fn collect_wakers(guard: &mut State) -> Vec<Arc<Waker>> {
     live
 }
 
-#[cfg(any(
-    target_os = "android",
-    all(
-        feature = "capture",
-        any(target_os = "linux", windows, target_os = "macos")
-    )
-))]
-fn collect_taps(guard: &mut State, item_id: Uuid) -> Vec<Arc<FrameTap>> {
-    let Some(entries) = guard.taps.get_mut(&item_id) else {
-        return Vec::new();
-    };
-    let mut live = Vec::with_capacity(entries.len());
-    entries.retain(|tap| match tap.upgrade() {
-        Some(strong) => {
-            live.push(strong);
-            true
-        }
-        None => false,
-    });
-    if entries.is_empty() {
-        guard.taps.remove(&item_id);
+fn insert_weak<T: ?Sized>(entries: &mut Vec<Weak<T>>, entry: Weak<T>) -> bool {
+    entries.retain(|existing| existing.strong_count() > 0);
+    if entries.iter().any(|existing| existing.ptr_eq(&entry)) {
+        return false;
     }
-    live
+    entries.push(entry);
+    true
 }
 
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
-}
-
-pub fn is_capturing() -> bool {
-    ENABLED.load(Ordering::Relaxed) && ACTIVE.load(Ordering::Relaxed)
 }
 
 pub fn is_enabled() -> bool {
@@ -243,22 +188,15 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn register_waker(waker: Weak<Waker>) {
-    let mut guard = state().lock().expect("live recording preview poisoned");
-    guard.wakers.retain(|existing| existing.strong_count() > 0);
-    if !guard.wakers.iter().any(|existing| existing.ptr_eq(&waker)) {
-        guard.wakers.push(waker);
-    }
+    insert_weak(&mut lock_state().wakers, waker);
 }
 
 pub fn register_tap(item_id: Uuid, tap: Weak<FrameTap>) {
     let current = {
-        let mut guard = state().lock().expect("live recording preview poisoned");
-        let entries = guard.taps.entry(item_id).or_default();
-        entries.retain(|existing| existing.strong_count() > 0);
-        if entries.iter().any(|existing| existing.ptr_eq(&tap)) {
+        let mut guard = lock_state();
+        if !insert_weak(guard.taps.entry(item_id).or_default(), tap.clone()) {
             return;
         }
-        entries.push(tap.clone());
         guard
             .items
             .get(&item_id)
@@ -267,37 +205,17 @@ pub fn register_tap(item_id: Uuid, tap: Weak<FrameTap>) {
     };
     if let Some(frame) = current
         && let Some(tap) = tap.upgrade()
+        && let LivePreviewPixels::Rgba(rgba) = &frame.pixels
+        && let Ok(stride) = i32::try_from(u64::from(frame.width) * BYTES_PER_PIXEL as u64)
     {
-        let LivePreviewFrame {
-            width,
-            height,
-            pixels,
-            ..
-        } = &*frame;
-        match pixels {
-            LivePreviewPixels::Rgba(rgba) => {
-                if let Ok(stride) = i32::try_from(u64::from(*width) * BYTES_PER_PIXEL as u64) {
-                    tap(CapturedFrame::Pixels {
-                        width: *width,
-                        height: *height,
-                        display_size: (frame.display_width, frame.display_height),
-                        stride,
-                        format: PixelFormat::Rgba,
-                        bytes: rgba.as_slice().into(),
-                    });
-                }
-            }
-            #[cfg(target_os = "android")]
-            LivePreviewPixels::Native(image) => tap(CapturedFrame::Native {
-                width: *width,
-                height: *height,
-                display_size: (frame.display_width, frame.display_height),
-                rotation: frame.rotation_degrees,
-                image: image.clone(),
-            }),
-            #[cfg(not(target_os = "android"))]
-            LivePreviewPixels::Native(_) => (),
-        }
+        tap(CapturedFrame::Pixels {
+            width: frame.width,
+            height: frame.height,
+            display_size: (frame.display_width, frame.display_height),
+            stride,
+            format: PixelFormat::Rgba,
+            bytes: rgba.as_slice().into(),
+        });
     }
 }
 
@@ -305,17 +223,14 @@ pub fn set_enabled(enabled: bool) {
     if ENABLED.swap(enabled, Ordering::AcqRel) == enabled {
         return;
     }
-    GENERATION.fetch_add(1, Ordering::AcqRel);
-    let wakers = {
-        let mut guard = state().lock().expect("live recording preview poisoned");
-        guard.clear_hidden_frames();
-        collect_wakers(&mut guard)
-    };
-    notify(wakers);
+    update_state(|state| {
+        state.clear_hidden_frames();
+        true
+    });
 }
 
 pub fn item_frame(item_id: Uuid) -> Option<Arc<LivePreviewFrame>> {
-    let guard = state().lock().expect("live recording preview poisoned");
+    let guard = lock_state();
     guard
         .items
         .get(&item_id)
@@ -323,138 +238,71 @@ pub fn item_frame(item_id: Uuid) -> Option<Arc<LivePreviewFrame>> {
         .cloned()
 }
 
-pub fn wants_item_frames(item_id: Uuid) -> bool {
-    let guard = state().lock().expect("live recording preview poisoned");
-    guard.item_preview_enabled(item_id) || guard.has_item_taps(item_id)
-}
-
 pub fn set_recording_items(owner: Uuid, items: HashSet<Uuid>) {
-    let wakers = {
-        let mut guard = state().lock().expect("live recording preview poisoned");
-        if items.is_empty() {
-            if guard.recording_items.remove(&owner).is_none() {
-                return;
-            }
-        } else if guard.recording_items.get(&owner) == Some(&items) {
-            return;
+    update_state(|state| {
+        let changed = if items.is_empty() {
+            state.recording_items.remove(&owner).is_some()
+        } else if state.recording_items.get(&owner) == Some(&items) {
+            false
         } else {
-            guard.recording_items.insert(owner, items);
+            state.recording_items.insert(owner, items);
+            true
+        };
+        if changed {
+            state.clear_hidden_frames();
         }
-        guard.clear_hidden_frames();
-        GENERATION.fetch_add(1, Ordering::AcqRel);
-        collect_wakers(&mut guard)
-    };
-    notify(wakers);
+        changed
+    });
 }
 
 pub fn recording_frame(item_id: Uuid, needs_recording: bool) -> Option<Arc<LivePreviewFrame>> {
     if !is_enabled() {
         return None;
     }
-    let guard = state().lock().expect("live recording preview poisoned");
-    if needs_recording
-        || guard
-            .recording_items
-            .values()
-            .any(|items| items.contains(&item_id))
-    {
-        guard.items.get(&item_id).cloned()
-    } else {
-        None
-    }
+    let guard = lock_state();
+    (needs_recording || guard.is_item_recording(item_id))
+        .then(|| guard.items.get(&item_id).cloned())
+        .flatten()
 }
 
 pub fn clear_item(item_id: Uuid) {
-    let wakers = {
-        let mut guard = state().lock().expect("live recording preview poisoned");
-        guard.captures.remove(&item_id);
-        clear_frame(&mut guard, item_id)
-    };
-    notify(wakers);
-}
-
-fn clear_frame(guard: &mut State, item_id: Uuid) -> Vec<Arc<Waker>> {
-    if guard.items.remove(&item_id).is_none() {
-        return Vec::new();
-    }
-    GENERATION.fetch_add(1, Ordering::AcqRel);
-    collect_wakers(guard)
+    update_state(|state| {
+        state.captures.remove(&item_id);
+        state.items.remove(&item_id).is_some()
+    });
 }
 
 #[derive(Clone, Copy)]
 pub struct ItemCapture {
     item_id: Uuid,
     serial: u64,
-    quick: bool,
 }
 
 impl ItemCapture {
     pub fn start(item_id: Uuid) -> Self {
         let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let wakers = {
-            let mut guard = state().lock().expect("live recording preview poisoned");
-            guard.captures.insert(item_id, serial);
-            clear_frame(&mut guard, item_id)
-        };
-        notify(wakers);
-        Self {
-            item_id,
-            serial,
-            quick: false,
-        }
-    }
-
-    #[cfg(any(
-        target_os = "android",
-        all(
-            feature = "capture",
-            any(target_os = "linux", windows, target_os = "macos")
-        )
-    ))]
-    pub fn start_quick(item_id: Uuid) -> Self {
-        let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let mut guard = state().lock().expect("live recording preview poisoned");
-        if let Some(active) = &mut guard.active {
-            active.capture = Some(serial);
-        }
-        Self {
-            item_id,
-            serial,
-            quick: true,
-        }
+        update_state(|state| {
+            state.captures.insert(item_id, serial);
+            state.items.remove(&item_id).is_some()
+        });
+        Self { item_id, serial }
     }
 
     pub fn finish(self) {
-        let wakers = {
-            let mut guard = state().lock().expect("live recording preview poisoned");
-            if self.quick {
-                if let Some(active) = guard
-                    .active
-                    .as_mut()
-                    .filter(|active| active.capture == Some(self.serial))
-                {
-                    active.capture = None;
-                }
-                return;
+        update_state(|state| {
+            if state.captures.get(&self.item_id) != Some(&self.serial) {
+                return false;
             }
-            if guard.captures.get(&self.item_id) != Some(&self.serial) {
-                return;
-            }
-            guard.captures.remove(&self.item_id);
-            clear_frame(&mut guard, self.item_id)
-        };
-        notify(wakers);
+            state.captures.remove(&self.item_id);
+            state.items.remove(&self.item_id).is_some()
+        });
     }
 
     pub fn clear(self) {
-        let wakers = {
-            let mut guard = state().lock().expect("live recording preview poisoned");
-            if guard.captures.get(&self.item_id) != Some(&self.serial) {
-                return;
-            }
-            clear_frame(&mut guard, self.item_id)
-        };
-        notify(wakers);
+        update_state(|state| {
+            state.captures.get(&self.item_id) == Some(&self.serial)
+                && state.items.remove(&self.item_id).is_some()
+        });
     }
 
     pub fn publish_rgba(
@@ -462,6 +310,7 @@ impl ItemCapture {
         (width, height): (u32, u32),
         (display_width, display_height): (u32, u32),
         rgba: Vec<u8>,
+        rotation_degrees: i32,
     ) {
         store_item_frame(
             self.item_id,
@@ -471,138 +320,10 @@ impl ItemCapture {
                 height,
                 display_width,
                 display_height,
-                0,
                 LivePreviewPixels::Rgba(rgba),
+                rotation_degrees,
             ),
         );
-    }
-
-    #[cfg(any(
-        target_os = "android",
-        all(
-            feature = "capture",
-            any(target_os = "linux", windows, target_os = "macos")
-        )
-    ))]
-    fn audience(self) -> (Vec<Arc<FrameTap>>, bool) {
-        let mut guard = state().lock().expect("live recording preview poisoned");
-        if self.quick {
-            return (
-                Vec::new(),
-                is_capturing()
-                    && guard
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| active.capture == Some(self.serial)),
-            );
-        }
-        if guard.captures.get(&self.item_id) != Some(&self.serial) {
-            return (Vec::new(), false);
-        }
-        (
-            collect_taps(&mut guard, self.item_id),
-            guard.item_preview_enabled(self.item_id),
-        )
-    }
-
-    #[cfg(all(
-        feature = "capture",
-        any(target_os = "linux", windows, target_os = "macos")
-    ))]
-    pub(crate) fn publish(
-        self,
-        (width, height): (u32, u32),
-        display_size: (u32, u32),
-        stride: i32,
-        format: PixelFormat,
-        bytes: &[u8],
-    ) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        let (taps, display) = self.audience();
-        if !taps.is_empty() {
-            if packed_rows(width, height, stride, bytes).is_none() {
-                return;
-            }
-            let mut padded = Arc::<[u8]>::new_uninit_slice(bytes.len() + PACKED_FRAME_PADDING);
-            let (pixels, padding) = Arc::get_mut(&mut padded)
-                .expect("new capture allocation")
-                .split_at_mut(bytes.len());
-            pixels.write_copy_of_slice(bytes);
-            padding.fill(std::mem::MaybeUninit::new(0));
-            let source = CapturedFrame::Pixels {
-                width,
-                height,
-                display_size,
-                stride,
-                format,
-                bytes: unsafe { padded.assume_init() },
-            };
-            for tap in taps {
-                tap(source.clone());
-            }
-        }
-        if !display {
-            return;
-        }
-        let Some(rgba) = convert_to_rgba(width, height, stride, format, bytes) else {
-            return;
-        };
-        let frame = build_frame(
-            width,
-            height,
-            display_size.0,
-            display_size.1,
-            0,
-            LivePreviewPixels::Rgba(rgba),
-        );
-        if self.quick {
-            store_quick_frame(Some(self.serial), frame);
-        } else {
-            store_item_frame(self.item_id, self.serial, frame);
-        }
-    }
-
-    #[cfg(target_os = "android")]
-    pub fn publish_native(
-        self,
-        width: u32,
-        height: u32,
-        display_width: u32,
-        display_height: u32,
-        rotation_degrees: i32,
-        image: Arc<dyn Any + Send + Sync>,
-    ) {
-        let (taps, display) = self.audience();
-        if !taps.is_empty() {
-            let source = CapturedFrame::Native {
-                width,
-                height,
-                display_size: (display_width, display_height),
-                rotation: rotation_degrees,
-                image: image.clone(),
-            };
-            for tap in taps {
-                tap(source.clone());
-            }
-        }
-        if !display {
-            return;
-        }
-        let frame = build_frame(
-            width,
-            height,
-            display_width,
-            display_height,
-            rotation_degrees,
-            LivePreviewPixels::Native(image),
-        );
-        if self.quick {
-            store_quick_frame(Some(self.serial), frame);
-        } else {
-            store_item_frame(self.item_id, self.serial, frame);
-        }
     }
 }
 
@@ -625,58 +346,42 @@ fn store_item_frame(item_id: Uuid, capture: u64, frame: Option<Arc<LivePreviewFr
     let Some(frame) = frame else {
         return;
     };
-    let wakers = {
-        let mut guard = state().lock().expect("live recording preview poisoned");
-        if !guard.item_preview_enabled(item_id) || guard.captures.get(&item_id) != Some(&capture) {
-            return;
+    update_state(|state| {
+        if !state.item_preview_enabled(item_id) || state.captures.get(&item_id) != Some(&capture) {
+            return false;
         }
-        guard.items.insert(item_id, frame);
-        GENERATION.fetch_add(1, Ordering::AcqRel);
-        collect_wakers(&mut guard)
-    };
-    notify(wakers);
+        state.items.insert(item_id, frame);
+        true
+    });
 }
 
 pub fn begin(track_id: Uuid, start: Time, stop_at: Option<Time>) {
     ACTIVE.store(true, Ordering::Release);
-    GENERATION.fetch_add(1, Ordering::AcqRel);
-    let wakers = {
-        let mut guard = state().lock().expect("live recording preview poisoned");
-        guard.active = Some(ActiveRecording {
+    update_state(|state| {
+        state.active = Some(ActiveRecording {
             track_id,
             start,
             stop_at,
-            frame: None,
-            capture: None,
         });
-        collect_wakers(&mut guard)
-    };
-    notify(wakers);
+        true
+    });
 }
 
 pub fn clear() {
     ACTIVE.store(false, Ordering::Release);
-    let wakers = {
-        let mut guard = state().lock().expect("live recording preview poisoned");
-        if guard.active.take().is_none() {
-            return;
-        }
-        GENERATION.fetch_add(1, Ordering::AcqRel);
-        collect_wakers(&mut guard)
-    };
-    notify(wakers);
+    update_state(|state| state.active.take().is_some());
 }
 
 pub fn active_at(position: Time) -> Option<(Uuid, Option<Arc<LivePreviewFrame>>)> {
     if !ENABLED.load(Ordering::Acquire) || !ACTIVE.load(Ordering::Acquire) {
         return None;
     }
-    let guard = state().lock().expect("live recording preview poisoned");
+    let guard = lock_state();
     let active = guard.active.as_ref()?;
     if position < active.start || active.stop_at.is_some_and(|stop| position >= stop) {
         return None;
     }
-    Some((active.track_id, active.frame.clone()))
+    Some((active.track_id, None))
 }
 
 fn build_frame(
@@ -684,8 +389,8 @@ fn build_frame(
     height: u32,
     display_width: u32,
     display_height: u32,
-    rotation_degrees: i32,
     pixels: LivePreviewPixels,
+    rotation_degrees: i32,
 ) -> Option<Arc<LivePreviewFrame>> {
     if width == 0 || height == 0 {
         return None;
@@ -709,88 +414,260 @@ fn build_frame(
     }))
 }
 
-fn store_quick_frame(capture: Option<u64>, frame: Option<Arc<LivePreviewFrame>>) {
-    let Some(frame) = frame else {
-        return;
-    };
-    let wakers = {
-        let mut guard = state().lock().expect("live recording preview poisoned");
-        if !ENABLED.load(Ordering::Acquire) {
+#[cfg(all(
+    feature = "stream",
+    any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "android"
+    )
+))]
+mod stream_pixels {
+    use super::{BYTES_PER_PIXEL, PixelFormat};
+
+    pub(crate) const PACKED_FRAME_PADDING: usize = 16;
+
+    impl PixelFormat {
+        pub(crate) const fn has_alpha(self) -> bool {
+            !matches!(self, Self::Rgbx | Self::Bgrx)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct FrameLayout {
+        pub bottom_up: bool,
+        pub stride: usize,
+        pub row_bytes: usize,
+        pub height: usize,
+        pub last_row: usize,
+        pub required: usize,
+    }
+
+    impl FrameLayout {
+        pub(crate) fn rows(self, bytes: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
+            (0..self.height).map(move |row| {
+                let source = if self.bottom_up {
+                    self.height - 1 - row
+                } else {
+                    row
+                };
+                &bytes[source * self.stride..source * self.stride + self.row_bytes]
+            })
+        }
+    }
+
+    pub(crate) fn frame_layout(
+        width: u32,
+        height: u32,
+        stride: i32,
+        len: usize,
+    ) -> Option<FrameLayout> {
+        let bottom_up = stride < 0;
+        let stride = stride.unsigned_abs() as usize;
+        let row_bytes = (width as usize).checked_mul(BYTES_PER_PIXEL)?;
+        let last_row = (height.checked_sub(1)? as usize).checked_mul(stride)?;
+        let required = last_row.checked_add(row_bytes)?;
+        (row_bytes > 0 && stride >= row_bytes && len >= required).then_some(FrameLayout {
+            bottom_up,
+            stride,
+            row_bytes,
+            height: height as usize,
+            last_row,
+            required,
+        })
+    }
+
+    pub(crate) fn copy_strided_into(
+        src: &[u8],
+        stride: usize,
+        row_bytes: usize,
+        height: usize,
+        dst: &mut Vec<u8>,
+    ) {
+        let total = row_bytes * height;
+        dst.clear();
+        dst.reserve(total);
+        if stride == row_bytes {
+            dst.extend_from_slice(&src[..total]);
+        } else {
+            for row in 0..height {
+                let start = row * stride;
+                dst.extend_from_slice(&src[start..start + row_bytes]);
+            }
+        }
+    }
+
+    pub(crate) fn copy_strided_to_packed(
+        src: &[u8],
+        stride: usize,
+        row_bytes: usize,
+        height: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        copy_strided_into(src, stride, row_bytes, height, &mut out);
+        out
+    }
+
+    pub(crate) fn copy_rows_into_plane(
+        layout: FrameLayout,
+        src: &[u8],
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) {
+        if !layout.bottom_up && layout.stride == dst_stride {
+            dst[..layout.required].copy_from_slice(&src[..layout.required]);
             return;
         }
-        let Some(active) = guard.active.as_mut() else {
-            return;
-        };
-        if capture != active.capture {
-            return;
+        for (dst_row, src_row) in dst.chunks_mut(dst_stride).zip(layout.rows(src)) {
+            dst_row[..layout.row_bytes].copy_from_slice(src_row);
         }
-        active.frame = Some(frame);
-        GENERATION.fetch_add(1, Ordering::AcqRel);
-        collect_wakers(&mut guard)
-    };
-    notify(wakers);
+    }
 }
 
-#[cfg(feature = "stream")]
-pub(crate) fn packed_rows(
-    width: u32,
-    height: u32,
-    stride: i32,
-    bytes: &[u8],
-) -> Option<impl Iterator<Item = &[u8]> + Clone> {
-    let bottom_up = stride < 0;
-    let stride = stride.unsigned_abs() as usize;
-    let height = height as usize;
-    let row_bytes = (width as usize).checked_mul(BYTES_PER_PIXEL)?;
-    let required = stride
-        .checked_mul(height.checked_sub(1)?)?
-        .checked_add(row_bytes)?;
-    if row_bytes == 0 || stride < row_bytes || bytes.len() < required {
-        return None;
-    }
-    Some((0..height).map(move |row| {
-        let source = if bottom_up { height - 1 - row } else { row };
-        &bytes[source * stride..source * stride + row_bytes]
-    }))
-}
+#[cfg(all(
+    feature = "stream",
+    any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "android"
+    )
+))]
+pub(crate) use stream_pixels::*;
 
 #[cfg(all(
     feature = "capture",
     any(target_os = "linux", windows, target_os = "macos")
 ))]
-pub(crate) fn convert_to_rgba(
-    width: u32,
-    height: u32,
-    stride: i32,
-    format: PixelFormat,
-    bytes: &[u8],
-) -> Option<Vec<u8>> {
-    let rows = packed_rows(width, height, stride, bytes)?;
-    let total = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(BYTES_PER_PIXEL)?;
-    let mut rgba = Vec::with_capacity(total);
-    let bgra = matches!(
-        format,
-        PixelFormat::Bgra | PixelFormat::BgraPremultiplied | PixelFormat::Bgrx
-    );
-    for row in rows {
-        let offset = rgba.len();
-        rgba.extend_from_slice(row);
-        if format == PixelFormat::Rgba {
-            continue;
+mod capture_pixels {
+    use super::{
+        BYTES_PER_PIXEL, CapturedFrame, FrameTap, ItemCapture, PACKED_FRAME_PADDING, PixelFormat,
+        State, collect_weak, copy_strided_to_packed, frame_layout, lock_state,
+    };
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    fn collect_taps(guard: &mut State, item_id: Uuid) -> Vec<Arc<FrameTap>> {
+        let Some(entries) = guard.taps.get_mut(&item_id) else {
+            return Vec::new();
+        };
+        let live = collect_weak(entries);
+        if entries.is_empty() {
+            guard.taps.remove(&item_id);
         }
-        for pixel in rgba[offset..].as_chunks_mut::<BYTES_PER_PIXEL>().0 {
-            if bgra {
-                pixel.swap(0, 2);
+        live
+    }
+
+    impl ItemCapture {
+        pub(crate) fn publish(
+            self,
+            (width, height): (u32, u32),
+            display_size: (u32, u32),
+            stride: i32,
+            format: PixelFormat,
+            bytes: &[u8],
+        ) {
+            if width == 0 || height == 0 {
+                return;
             }
-            if !format.has_alpha() {
-                pixel[3] = u8::MAX;
+            let (taps, display) = {
+                let mut guard = lock_state();
+                if guard.captures.get(&self.item_id) != Some(&self.serial) {
+                    return;
+                }
+                (
+                    collect_taps(&mut guard, self.item_id),
+                    guard.item_preview_enabled(self.item_id),
+                )
+            };
+            if !taps.is_empty() {
+                if frame_layout(width, height, stride, bytes.len()).is_none() {
+                    return;
+                }
+                let mut padded = Arc::<[u8]>::new_uninit_slice(bytes.len() + PACKED_FRAME_PADDING);
+                let (pixels, padding) = Arc::get_mut(&mut padded)
+                    .expect("new capture allocation")
+                    .split_at_mut(bytes.len());
+                pixels.write_copy_of_slice(bytes);
+                padding.fill(std::mem::MaybeUninit::new(0));
+                let source = CapturedFrame::Pixels {
+                    width,
+                    height,
+                    display_size,
+                    stride,
+                    format,
+                    bytes: unsafe { padded.assume_init() },
+                };
+                for tap in taps {
+                    tap(source.clone());
+                }
             }
-            if format == PixelFormat::BgraPremultiplied && pixel[3] != u8::MAX {
-                *pixel = panko::Color::from(*pixel).unpremultiply().to_array();
+            if !display {
+                return;
+            }
+            let Some(rgba) = convert_to_rgba(width, height, stride, format, bytes) else {
+                return;
+            };
+            self.publish_rgba((width, height), display_size, rgba, 0);
+        }
+    }
+
+    #[inline(always)]
+    fn transform_rows<'a>(
+        rows: impl Iterator<Item = &'a [u8]>,
+        out: &mut Vec<u8>,
+        mut map: impl FnMut(&mut [u8; BYTES_PER_PIXEL]),
+    ) {
+        for row in rows {
+            let offset = out.len();
+            out.extend_from_slice(row);
+            for pixel in out[offset..].as_chunks_mut::<BYTES_PER_PIXEL>().0 {
+                map(pixel);
             }
         }
     }
-    Some(rgba)
+
+    fn convert_to_rgba(
+        width: u32,
+        height: u32,
+        stride: i32,
+        format: PixelFormat,
+        bytes: &[u8],
+    ) -> Option<Vec<u8>> {
+        let layout = frame_layout(width, height, stride, bytes.len())?;
+        if format == PixelFormat::Rgba && !layout.bottom_up {
+            return Some(copy_strided_to_packed(
+                bytes,
+                layout.stride,
+                layout.row_bytes,
+                layout.height,
+            ));
+        }
+        let total = layout.row_bytes.checked_mul(layout.height)?;
+        let rows = layout.rows(bytes);
+        let mut rgba = Vec::with_capacity(total);
+        match format {
+            PixelFormat::Rgba => {
+                for row in rows {
+                    rgba.extend_from_slice(row);
+                }
+            }
+            PixelFormat::Rgbx => transform_rows(rows, &mut rgba, |pixel| pixel[3] = u8::MAX),
+            PixelFormat::Bgra => transform_rows(rows, &mut rgba, |pixel| pixel.swap(0, 2)),
+            PixelFormat::Bgrx => transform_rows(rows, &mut rgba, |pixel| {
+                pixel.swap(0, 2);
+                pixel[3] = u8::MAX;
+            }),
+            PixelFormat::BgraPremultiplied => transform_rows(rows, &mut rgba, |pixel| {
+                pixel.swap(0, 2);
+                match pixel[3] {
+                    0 => *pixel = [0; 4],
+                    u8::MAX => {}
+                    _ => *pixel = panko::Color::from(*pixel).unpremultiply().to_array(),
+                }
+            }),
+        }
+        Some(rgba)
+    }
 }

@@ -5,7 +5,106 @@ use lyon_tessellation::{
     BuffersBuilder, FillOptions, FillTessellator, FillVertex, StrokeTessellator, StrokeVertex,
     VertexBuffers,
 };
-use panko::Color;
+use std::cell::RefCell;
+
+/// Projected circle in local points, with straight sRGB color and source index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Disc {
+    pub center: [f32; 2],
+    pub radius: f32,
+    pub color: [f32; 4],
+    pub index: usize,
+}
+
+thread_local! {
+    static FILL_TESSELLATOR: RefCell<FillTessellator> = RefCell::new(FillTessellator::new());
+    static STROKE_TESSELLATOR: RefCell<StrokeTessellator> = RefCell::new(StrokeTessellator::new());
+    static STROKE_MESH: RefCell<Mesh> = RefCell::new(VertexBuffers::new());
+    static HALF_EDGES: RefCell<Vec<((u64, u64), i32)>> = const { RefCell::new(Vec::new()) };
+}
+
+const THREAD_SCRATCH_CAP: usize = 8192;
+
+struct BudgetFlattened<'a, I> {
+    iter: I,
+    count: &'a mut usize,
+    limit: usize,
+    exceeded: &'a mut bool,
+    subpath: Option<(Point, Point)>,
+}
+
+impl<I: Iterator<Item = lyon_path::Event<Point, Point>>> Iterator for BudgetFlattened<'_, I> {
+    type Item = lyon_path::PathEvent;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if *self.exceeded {
+            return None;
+        }
+        let event = self.iter.next()?;
+        *self.count += 1;
+        if *self.count > self.limit {
+            *self.exceeded = true;
+            // Close any open subpath cleanly so Lyon's debug validator never panics.
+            return self
+                .subpath
+                .take()
+                .map(|(first, last)| lyon_path::PathEvent::End {
+                    last,
+                    first,
+                    close: false,
+                });
+        }
+        Some(match event {
+            lyon_path::Event::Begin { at } => {
+                self.subpath = Some((at, at));
+                lyon_path::PathEvent::Begin { at }
+            }
+            lyon_path::Event::Line { from, to } => {
+                if let Some((_, last)) = &mut self.subpath {
+                    *last = to;
+                }
+                lyon_path::PathEvent::Line { from, to }
+            }
+            lyon_path::Event::End { last, first, close } => {
+                self.subpath = None;
+                lyon_path::PathEvent::End { last, first, close }
+            }
+            lyon_path::Event::Quadratic { .. } | lyon_path::Event::Cubic { .. } => {
+                unreachable!("flattened iterator only emits linear events")
+            }
+        })
+    }
+}
+
+fn flattened_cost(path: &Path, tolerance: f32, limit: usize) -> Result<usize, ()> {
+    let mut count = 0usize;
+    let mut has_curves = false;
+    for event in path.iter() {
+        match event {
+            lyon_path::PathEvent::Quadratic { .. } | lyon_path::PathEvent::Cubic { .. } => {
+                has_curves = true;
+                break;
+            }
+            _ => {
+                count += 1;
+                if count > limit {
+                    return Err(());
+                }
+            }
+        }
+    }
+    if !has_curves {
+        return Ok(count);
+    }
+    count = 0;
+    for _ in path.iter().flattened(tolerance) {
+        count += 1;
+        if count > limit {
+            return Err(());
+        }
+    }
+    Ok(count)
+}
 
 mod circular_arc;
 mod corners;
@@ -28,15 +127,9 @@ pub fn outline(segments: &[ika_fonts::TextSegment]) -> Path {
     let position = |[x, y]: [f64; 2]| point(x as f32, y as f32);
     for segment in segments {
         match *segment {
-            Move(p) => {
-                path.move_to(position(p));
-            }
-            Line(p) => {
-                path.line_to(position(p));
-            }
-            Curve(a, b, c) => {
-                path.cubic_bezier_to(position(a), position(b), position(c));
-            }
+            Move(p) => _ = path.move_to(position(p)),
+            Line(p) => _ = path.line_to(position(p)),
+            Curve(a, b, c) => _ = path.cubic_bezier_to(position(a), position(b), position(c)),
             Close => path.close(),
         }
     }
@@ -45,16 +138,24 @@ pub fn outline(segments: &[ika_fonts::TextSegment]) -> Path {
 
 pub type Rect = lyon_path::math::Box2D;
 
-#[derive(Clone, Copy)]
-pub struct RoundedRect {
-    pub bounds: Rect,
-    pub radius: f32,
-    pub color: Color,
-    pub stroke: Option<f32>,
-}
-
 pub fn rect([x0, y0, x1, y1]: [f32; 4]) -> Rect {
     Rect::new(point(x0, y0), point(x1, y1))
+}
+
+pub fn rect_size([width, height]: [f32; 2]) -> Rect {
+    rect([0., 0., width, height])
+}
+
+pub fn polyline(points: &[panko::Vec2], closed: bool) -> Path {
+    let mut path = Path::builder();
+    if let Some((first, rest)) = points.split_first() {
+        path.begin(point(first.x, first.y));
+        for p in rest {
+            path.line_to(point(p.x, p.y));
+        }
+        path.end(closed);
+    }
+    path.build()
 }
 
 pub fn rounded_rect(bounds: Rect, radius: f32) -> Path {
@@ -78,7 +179,160 @@ pub fn ellipse(center: panko::Vec2, radius: panko::Vec2) -> Path {
     path.build()
 }
 
+/// Maximum device-space curve error for analytic pixel coverage.
+const FILL_TOLERANCE_PX: f32 = 0.025;
+
+pub fn fill_edges(path: &Path, scale: f32, limit: usize) -> Result<Vec<[f32; 4]>, String> {
+    path_edges(path, scale, limit, true)
+}
+
+/// Flatten a path at drawing tolerance, optionally closing open contours for filling.
+pub fn path_edges(
+    path: &Path,
+    scale: f32,
+    limit: usize,
+    close_open: bool,
+) -> Result<Vec<[f32; 4]>, String> {
+    use lyon_path::PathEvent;
+    let mut edges = Vec::new();
+    for event in path
+        .iter()
+        .flattened((FILL_TOLERANCE_PX / scale).max(0.001))
+    {
+        let (a, b) = match event {
+            PathEvent::Line { from, to } => (from, to),
+            PathEvent::End { last, first, close } if close || close_open => (last, first),
+            _ => continue,
+        };
+        if a != b {
+            if edges.len() >= limit || !a.is_finite() || !b.is_finite() {
+                return Err("outline exceeds path rendering budget".into());
+            }
+            edges.push([a.x, a.y, b.x, b.y]);
+        }
+    }
+    Ok(edges)
+}
+
+pub fn stroke_edges(
+    path: &Path,
+    stroke: StrokeOptions,
+    scale: f32,
+    limit: usize,
+) -> Result<Vec<[f32; 4]>, String> {
+    if !scale.is_finite() || scale <= 0. {
+        return Err("outline scale must be finite and positive".into());
+    }
+    if !stroke.line_width.is_finite() {
+        return Err("stroke width must be finite".into());
+    }
+    if stroke.line_width <= 0. {
+        return Ok(Vec::new());
+    }
+    let tolerance = (FILL_TOLERANCE_PX / scale).max(0.001);
+    if flattened_cost(path, tolerance, limit).is_err() {
+        return Err("outline exceeds path rendering budget".into());
+    }
+    STROKE_MESH.with_borrow_mut(|mesh| {
+        mesh.vertices.clear();
+        mesh.indices.clear();
+        let result = STROKE_TESSELLATOR.with_borrow_mut(|tessellator| {
+            tessellator.tessellate_path(
+                path,
+                &stroke.with_tolerance(tolerance),
+                &mut BuffersBuilder::new(mesh, |vertex: StrokeVertex| vertex.position().to_array()),
+            )
+        });
+        result.map_err(|error| format!("path tessellation: {error:?}"))?;
+        if mesh
+            .vertices
+            .iter()
+            .any(|&[x, y]| !x.is_finite() || !y.is_finite())
+        {
+            return Err("outline exceeds path rendering budget".into());
+        }
+        let pack = |[x, y]: [f32; 2]| -> u64 {
+            let xb = if x == 0. { 0 } else { x.to_bits() };
+            let yb = if y == 0. { 0 } else { y.to_bits() };
+            (u64::from(xb) << 32) | u64::from(yb)
+        };
+        HALF_EDGES.with_borrow_mut(|half_edges| {
+            half_edges.clear();
+            half_edges.reserve(mesh.indices.len());
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                let p0 = mesh.vertices[triangle[0] as usize];
+                let mut p1 = mesh.vertices[triangle[1] as usize];
+                let mut p2 = mesh.vertices[triangle[2] as usize];
+                let cross = (f64::from(p1[0]) - f64::from(p0[0]))
+                    * (f64::from(p2[1]) - f64::from(p0[1]))
+                    - (f64::from(p1[1]) - f64::from(p0[1])) * (f64::from(p2[0]) - f64::from(p0[0]));
+                if cross == 0. {
+                    continue;
+                }
+                if cross < 0. {
+                    std::mem::swap(&mut p1, &mut p2);
+                }
+                for (a, b) in [(p0, p1), (p1, p2), (p2, p0)] {
+                    let ka = pack(a);
+                    let kb = pack(b);
+                    if ka < kb {
+                        half_edges.push(((ka, kb), 1));
+                    } else if kb < ka {
+                        half_edges.push(((kb, ka), -1));
+                    }
+                }
+            }
+            half_edges.sort_unstable_by_key(|&(key, _)| key);
+            let mut edges = Vec::new();
+            let mut i = 0;
+            while i < half_edges.len() {
+                let key = half_edges[i].0;
+                let mut count = half_edges[i].1;
+                i += 1;
+                while i < half_edges.len() && half_edges[i].0 == key {
+                    count += half_edges[i].1;
+                    i += 1;
+                }
+                if count == 0 {
+                    continue;
+                }
+                let (a, b) = if count > 0 { key } else { (key.1, key.0) };
+                let edge = [
+                    f32::from_bits((a >> 32) as u32),
+                    f32::from_bits(a as u32),
+                    f32::from_bits((b >> 32) as u32),
+                    f32::from_bits(b as u32),
+                ];
+                let repeat = count.unsigned_abs() as usize;
+                if edges.len().saturating_add(repeat) > limit {
+                    return Err("outline exceeds path rendering budget".into());
+                }
+                for _ in 0..repeat {
+                    edges.push(edge);
+                }
+            }
+            if half_edges.capacity() > THREAD_SCRATCH_CAP {
+                half_edges.clear();
+                half_edges.shrink_to(THREAD_SCRATCH_CAP);
+            }
+            if mesh.vertices.capacity() > THREAD_SCRATCH_CAP {
+                mesh.vertices.clear();
+                mesh.vertices.shrink_to(THREAD_SCRATCH_CAP);
+            }
+            if mesh.indices.capacity() > THREAD_SCRATCH_CAP {
+                mesh.indices.clear();
+                mesh.indices.shrink_to(THREAD_SCRATCH_CAP);
+            }
+            Ok(edges)
+        })
+    })
+}
+
 pub type Mesh = VertexBuffers<[f32; 2], u32>;
+
+pub fn mesh_bytes(mesh: &Mesh) -> usize {
+    mesh.vertices.capacity() * size_of::<[f32; 2]>() + mesh.indices.capacity() * size_of::<u32>()
+}
 
 /// The butt-capped stroke of one straight segment.
 pub fn segment_stroke(start: panko::Vec2, end: panko::Vec2, width: f32) -> Option<Mesh> {
@@ -138,30 +392,44 @@ fn tessellate_vertices<T>(
 ) -> Result<VertexBuffers<T, u32>, String> {
     let mut mesh = VertexBuffers::new();
     // Refuse unbounded subdivision before admitting a tessellated path to the frame.
-    let mut path_cost = 0;
-    for _ in path.iter().flattened(tolerance) {
-        path_cost += 1;
-        if path_cost > *work {
+    let mut path_cost = 0usize;
+    let result = if let Some(stroke) = stroke {
+        path_cost = flattened_cost(path, tolerance, *work)
+            .map_err(|()| "path rendering exceeds render work budget")?;
+        STROKE_TESSELLATOR.with_borrow_mut(|tessellator| {
+            tessellator.tessellate_path(
+                path,
+                &stroke.with_tolerance(tolerance),
+                &mut BuffersBuilder::new(&mut mesh, stroke_vertex),
+            )
+        })
+    } else {
+        let mut exceeded = false;
+        let events = BudgetFlattened {
+            iter: path.iter().flattened(tolerance),
+            count: &mut path_cost,
+            limit: *work,
+            exceeded: &mut exceeded,
+            subpath: None,
+        };
+        let res = FILL_TESSELLATOR.with_borrow_mut(|tessellator| {
+            tessellator.tessellate(
+                events,
+                &FillOptions::default()
+                    .with_fill_rule(fill)
+                    .with_tolerance(tolerance),
+                &mut BuffersBuilder::new(&mut mesh, fill_vertex),
+            )
+        });
+        if exceeded {
             return Err("path rendering exceeds render work budget".into());
         }
-    }
-    *work -= path_cost;
-    if let Some(stroke) = stroke {
-        StrokeTessellator::new().tessellate_path(
-            path,
-            &stroke.with_tolerance(tolerance),
-            &mut BuffersBuilder::new(&mut mesh, stroke_vertex),
-        )
-    } else {
-        FillTessellator::new().tessellate_path(
-            path,
-            &FillOptions::default()
-                .with_fill_rule(fill)
-                .with_tolerance(tolerance),
-            &mut BuffersBuilder::new(&mut mesh, fill_vertex),
-        )
-    }
-    .map_err(|error| format!("path tessellation: {error:?}"))?;
+        res
+    };
+    *work = work
+        .checked_sub(path_cost)
+        .ok_or("path rendering exceeds render work budget")?;
+    result.map_err(|error| format!("path tessellation: {error:?}"))?;
     *work = work
         .checked_sub(mesh.indices.len())
         .ok_or("path triangles exceed render work budget")?;

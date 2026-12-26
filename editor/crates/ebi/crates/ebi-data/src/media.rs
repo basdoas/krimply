@@ -3,29 +3,40 @@ use ebi_core::media::Asset;
 use std::sync::Arc;
 
 #[cfg(feature = "media")]
-pub use portable::{Prepared, prepare, svg};
+pub use portable::{Prepared, decode, prepare, svg};
 
-pub fn decode(bytes: Arc<Vec<u8>>, limits: super::Limits) -> Result<Arc<Asset>, String> {
+pub fn svg_part(
+    asset: &Asset,
+    id: &str,
+    limits: super::Limits,
+) -> Result<(Box<[usize]>, usize), String> {
     #[cfg(feature = "media")]
     {
-        portable::decode(bytes, limits)
+        let prepared = prepare(asset, limits)?;
+        let Prepared::Svg(tree) = prepared.as_ref() else {
+            return Err("Image part and exclude require an SVG file".into());
+        };
+        tree.part_path(id)
     }
     #[cfg(not(feature = "media"))]
     {
-        let _ = (bytes, limits);
-        Err("still-media decoding is unavailable in this build; enable Ebi's media feature".into())
+        let _ = (asset, id, limits);
+        Err("SVG selection requires the media feature".into())
     }
+}
+
+#[cfg(not(feature = "media"))]
+pub fn decode(_: Arc<Vec<u8>>, _: super::Limits) -> Result<Arc<Asset>, String> {
+    Err("still-media decoding is unavailable in this build; enable Ebi's media feature".into())
 }
 
 #[cfg(feature = "media")]
 mod portable {
-    use super::Asset;
+    use super::{Arc, Asset};
     use crate::Limits;
-    use ebi_core::{
-        cache::Cache,
-        media::{Kind, Source},
-    };
-    use std::sync::Arc;
+    #[cfg(target_arch = "wasm32")]
+    use ebi_core::cache::Cache;
+    use ebi_core::media::{Kind, Source};
     pub use usvg as svg;
 
     pub enum Prepared {
@@ -44,7 +55,7 @@ mod portable {
         }
     }
 
-    pub(super) fn decode(bytes: Arc<Vec<u8>>, limits: Limits) -> Result<Arc<Asset>, String> {
+    pub fn decode(bytes: Arc<Vec<u8>>, limits: Limits) -> Result<Arc<Asset>, String> {
         // Layout can defer pixel decoding for bitmap formats with a header probe.
         if let Some([width, height]) =
             ika::image::codecs::probe_dimensions(&bytes, crate::texture::codec_limits(limits))?
@@ -71,6 +82,7 @@ mod portable {
             Source::Shader(image) => Ok(Arc::new(Prepared::Shader(image.clone()))),
             Source::Kernel(_) => Err("an unsized shader requires Image layout".into()),
             Source::Video(_) => Err("video requires a timeline render".into()),
+            Source::Asciinema(_) => Err("asciinema requires a timeline render".into()),
         }
     }
 
@@ -88,20 +100,7 @@ mod portable {
                 let retained = texture.retained_bytes();
                 return Ok((Prepared::Bitmap(texture), retained));
             }
-            let text = std::str::from_utf8(bytes)
-                .map_err(|_| "expected a supported bitmap or UTF-8 SVG")?;
-            let mut options = svg::Options::default();
-            options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-            let xml =
-                svg::roxmltree::Document::parse(text).map_err(|error| format!("SVG: {error}"))?;
-            if xml
-                .descendants()
-                .any(|node| node.has_tag_name(("http://www.w3.org/2000/svg", "text")))
-            {
-                return Err("SVG text must be converted to paths before loading".into());
-            }
-            let tree =
-                svg::Tree::from_xmltree(&xml, &options).map_err(|error| format!("SVG: {error}"))?;
+            let tree = ika::svg::Svg::parse_tree(bytes)?;
             prepare_svg(Arc::new(tree), bytes.len(), limits)
         })
     }
@@ -113,45 +112,45 @@ mod portable {
     ) -> Result<Arc<Prepared>, String> {
         let key = (
             fingerprint,
+            ika_fonts::portable::epoch(),
             limits.max_bytes,
             limits.max_values,
             limits.max_depth,
         );
-        if let Some(prepared) = with_cache(|cache| cache.get(&key)) {
-            return Ok(prepared);
-        }
-        let (value, retained) = prepare()?;
-        let prepared = Arc::new(value);
-        if retained > limits.max_bytes {
-            return Err("prepared media exceeds its byte budget".into());
-        }
-        Ok(with_cache(|cache| {
-            if let Some(previous) = cache.get(&key) {
-                return previous;
+        let build = || {
+            let (value, retained) = prepare()?;
+            if retained > limits.max_bytes {
+                return Err("prepared media exceeds its byte budget".to_string());
             }
-            cache.insert(key, prepared.clone(), retained);
-            prepared
-        }))
-    }
-
-    type MediaCache = Cache<(String, usize, usize, usize), Prepared>;
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn with_cache<T>(use_cache: impl FnOnce(&mut MediaCache) -> T) -> T {
-        use std::sync::{Mutex, OnceLock};
-        static CACHE: OnceLock<Mutex<MediaCache>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(Cache::new(Limits::default().max_bytes, 256)));
-        use_cache(&mut cache.lock().expect("media cache poisoned"))
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn with_cache<T>(use_cache: impl FnOnce(&mut MediaCache) -> T) -> T {
-        use std::cell::RefCell;
-        thread_local! {
-            static CACHE: RefCell<MediaCache> = RefCell::new(Cache::new(Limits::default().max_bytes, 256));
+            Ok((Arc::new(value), retained))
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            static CACHE: ebi_core::cache::SharedCache<MediaKey, Prepared> =
+                ebi_core::cache::SharedCache::new(Limits::DEFAULT.max_bytes, 256);
+            CACHE.get_or_try_insert_with(key, build)
         }
-        CACHE.with(|cache| use_cache(&mut cache.borrow_mut()))
+        #[cfg(target_arch = "wasm32")]
+        {
+            thread_local! {
+                static CACHE: std::cell::RefCell<Cache<MediaKey, Prepared>> =
+                    std::cell::RefCell::new(Cache::new(Limits::DEFAULT.max_bytes, 256));
+            }
+            if let Some(prepared) = CACHE.with_borrow_mut(|cache| cache.get(&key)) {
+                return Ok(prepared);
+            }
+            let (prepared, retained) = build()?;
+            Ok(CACHE.with_borrow_mut(|cache| {
+                if let Some(previous) = cache.get(&key) {
+                    return previous;
+                }
+                cache.insert(key, prepared.clone(), retained);
+                prepared
+            }))
+        }
     }
+
+    type MediaKey = (String, ika_fonts::FontEpoch, usize, usize, usize);
 
     fn prepare_svg(
         tree: Arc<svg::Tree>,

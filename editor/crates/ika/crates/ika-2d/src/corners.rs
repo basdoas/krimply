@@ -16,7 +16,34 @@ pub enum Corners {
     Continuous(f32),
 }
 
+impl From<f32> for Corners {
+    fn from(radius: f32) -> Self {
+        Self::Round(radius)
+    }
+}
+
 impl Corners {
+    pub const SQUARE: Self = Self::Round(0.);
+
+    /// Convert a design radius to the extent of a continuous curve.
+    /// Match the diagonal inset of a circular corner: r(1−2⁻¹ᐟ²)
+    /// equals extent(1−2⁻¹ᐟ⁴). Retain true circles and capsules.
+    pub fn smooth(radius: f32, short_side: f32) -> Self {
+        let limit = short_side * 0.5;
+        if radius <= 0. || radius >= limit {
+            return Self::Round(radius);
+        }
+        let extent = radius * (1. + std::f32::consts::FRAC_1_SQRT_2.sqrt());
+        Self::Continuous(extent.min(limit))
+    }
+
+    pub fn with_radius(self, radius: f32) -> Self {
+        match self {
+            Self::Round(_) => Self::Round(radius),
+            Self::Continuous(_) => Self::Continuous(radius),
+        }
+    }
+
     pub const fn radius(self) -> f32 {
         match self {
             Self::Round(radius) | Self::Continuous(radius) => radius,
@@ -77,12 +104,9 @@ pub fn box_contains(bounds: Rect, corners: Corners, [x, y]: [f32; 2]) -> bool {
     if radius == 0. {
         return true;
     }
-    let dx = (bounds.min.x + radius - x)
-        .max(x - (bounds.max.x - radius))
-        .max(0.);
-    let dy = (bounds.min.y + radius - y)
-        .max(y - (bounds.max.y - radius))
-        .max(0.);
+    let inset = |v: f32, min: f32, max: f32| (min + radius - v).max(v - (max - radius)).max(0.);
+    let dx = inset(x, bounds.min.x, bounds.max.x);
+    let dy = inset(y, bounds.min.y, bounds.max.y);
     match corners {
         Corners::Round(_) => dx * dx + dy * dy <= radius * radius,
         Corners::Continuous(_) => fourth_power_sum(dx / radius, dy / radius) <= 1.,

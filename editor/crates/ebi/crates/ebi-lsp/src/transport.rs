@@ -1,18 +1,18 @@
 //! LSP Content-Length framing. Stdout contains protocol messages only.
 use serde_json::Value;
 use std::io::{BufRead, Read, Write};
+
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 8192;
 
 pub fn read(input: &mut impl BufRead) -> Result<Option<Value>, String> {
-    let mut length = None;
-    let mut header_bytes = 0;
+    let (mut length, mut header_bytes) = (None, 0);
     loop {
         let mut line = String::new();
         let read = (&mut *input)
             .take((MAX_HEADER_BYTES - header_bytes + 1) as u64)
             .read_line(&mut line)
-            .map_err(|error| error.to_string())?;
+            .map_err(|e| e.to_string())?;
         if read == 0 {
             return if header_bytes == 0 {
                 Ok(None)
@@ -50,17 +50,15 @@ pub fn read(input: &mut impl BufRead) -> Result<Option<Value>, String> {
     let mut bytes = vec![0; length];
     input
         .read_exact(&mut bytes)
-        .map_err(|error| format!("incomplete LSP body: {error}"))?;
+        .map_err(|e| format!("incomplete LSP body: {e}"))?;
     serde_json::from_slice(&bytes)
         .map(Some)
-        .map_err(|error| format!("invalid LSP JSON: {error}"))
+        .map_err(|e| format!("invalid LSP JSON: {e}"))
 }
 
 pub fn write(output: &mut impl Write, message: &Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec(message).map_err(|error| error.to_string())?;
-    write!(output, "Content-Length: {}\r\n\r\n", bytes.len()).map_err(|error| error.to_string())?;
-    output
-        .write_all(&bytes)
-        .map_err(|error| error.to_string())?;
-    output.flush().map_err(|error| error.to_string())
+    let bytes = serde_json::to_vec(message).map_err(|e| e.to_string())?;
+    write!(output, "Content-Length: {}\r\n\r\n", bytes.len()).map_err(|e| e.to_string())?;
+    output.write_all(&bytes).map_err(|e| e.to_string())?;
+    output.flush().map_err(|e| e.to_string())
 }

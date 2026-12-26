@@ -1,125 +1,112 @@
+use panko::{Vec2, Vec3};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use shrimply_project_document::project::{PaintDrawing, Time};
+use shrimply_property_model::Color;
+use shrimply_property_model::timeline_value::{
+    TimelineBase, TimelineBool, TimelineFraction, TimelineStep, TimelineValue, TimelineValueType,
+};
+
 use crate::{
-    ControlKind, InspectorCommit, InspectorControl, InspectorController, InspectorTarget,
-    TimelineModeChange,
+    ControlKind, InspectorCommit, InspectorControl, InspectorController, InspectorExpressionOutput,
+    InspectorTarget, model::EditKind,
 };
 
 impl InspectorController {
+    fn set_kfs_enabled<T: TimelineValueType + DeserializeOwned + Serialize>(
+        &self,
+        target: &InspectorTarget,
+        path: &str,
+        enabled: bool,
+        commit: InspectorCommit<'_>,
+        normalize: impl FnOnce(&mut TimelineValue<T>),
+    ) -> Result<(), String> {
+        self.edit_json_timeline::<T>(target, path, EditKind::Structural, commit, |v, rt| {
+            let time = rt
+                .keyframe_playhead
+                .ok_or("keyframe time is no longer available")?;
+            let current = v.value_at(rt.local_time.unwrap_or(Time::ZERO));
+            let changed = crate::keyframe_model::set_keyframes_enabled(v, time, current, enabled);
+            if changed {
+                normalize(v);
+            }
+            Ok(changed)
+        })
+    }
+
     pub fn control_expression_output(
         &self,
         target: &InspectorTarget,
         control: &InspectorControl,
-    ) -> Result<crate::InspectorExpressionOutput<String>, String> {
+    ) -> Result<InspectorExpressionOutput<String>, String> {
+        if !control.supports_expression {
+            return Err("control does not support expressions".into());
+        }
         let path = control.timeline_path.as_deref().unwrap_or(&control.path);
+        let digits = usize::try_from(control.number.digits).expect("nonnegative digits");
+        macro_rules! eval_fmt {
+            ($ty:ty, $fmt:expr) => {{
+                let out = self.expression_output::<$ty>(target, path, control.timeline_id)?;
+                ($fmt(out.value), out.error)
+            }};
+        }
         let (value, error) = match control.kind {
             ControlKind::LayeredDrawing => {
-                let value = self.paint_drawing_expression_output(target, timeline(control)?)?;
-                (value.value, value.error)
+                eval_fmt!(PaintDrawing, |v| crate::paint::drawing_summary(&v))
             }
             ControlKind::LayeredBoolean => {
-                let value = self.bool_expression_output(target, path)?;
-                (value.value.to_string(), value.error)
+                eval_fmt!(TimelineBool, |v: TimelineBool| v.get().to_string())
             }
             ControlKind::LayeredSelector => {
-                let value = self.step_expression_output(target, path, control.timeline_id)?;
-                (value.value, value.error)
+                crate::timeline::dispatch_step!(self, target, path, T, {
+                    let outcome = self.expression_output::<T>(target, path, control.timeline_id)?;
+                    let value = T::variants()
+                        .iter()
+                        .find(|v| v.value == outcome.value)
+                        .expect("evaluated timeline step must be one of its declared variants")
+                        .key
+                        .to_string();
+                    Ok((value, outcome.error))
+                })?
             }
-            ControlKind::LayeredText => {
-                let value = self.text_expression_output(target, path, timeline(control)?)?;
-                (value.value, value.error)
-            }
+            ControlKind::LayeredText => eval_fmt!(String, |v| v),
             ControlKind::LayeredColor => {
-                let value = self.color_expression_output(target, path, timeline(control)?)?;
-                (
-                    shrimply_components_core::color::color_hex(value.value, true),
-                    value.error,
-                )
+                eval_fmt!(Color<u8>, |v| shrimply_components_nori::color::color_hex(
+                    v, true
+                ))
             }
-            ControlKind::LayeredVector2 => {
-                let value = self.vector2_expression_output(target, path, control.timeline_id)?;
-                let [x, y] = control.prefixes.as_slice() else {
-                    panic!("vector expression needs two prefixes")
-                };
-                (
-                    crate::timeline_value::vector::vec2::format_value(
-                        value.value,
-                        x,
-                        y,
-                        control
-                            .number
-                            .digits
-                            .try_into()
-                            .expect("nonnegative digits"),
-                        control.number.unit,
-                    ),
-                    value.error,
-                )
-            }
-            ControlKind::LayeredVector3 => {
-                let value = self.vector3_expression_output(target, path, timeline(control)?)?;
-                let [x, y, z] = control.prefixes.as_slice() else {
-                    panic!("vector expression needs three prefixes")
-                };
-                (
-                    crate::timeline_value::vector::vec3::format_value(
-                        value.value,
-                        [x, y, z],
-                        control
-                            .number
-                            .digits
-                            .try_into()
-                            .expect("nonnegative digits"),
-                        control.number.unit,
-                    ),
-                    value.error,
-                )
-            }
+            ControlKind::LayeredVector2 => eval_fmt!(Vec2, |v: Vec2| format_vec(
+                &[v.x, v.y],
+                &control.prefixes,
+                digits,
+                control.number.unit
+            )),
+            ControlKind::LayeredVector3 => eval_fmt!(Vec3, |v: Vec3| format_vec(
+                &[v.x, v.y, v.z],
+                &control.prefixes,
+                digits,
+                control.number.unit
+            )),
             ControlKind::LayeredNumber => {
-                let output = self.control_scalar_expression_output(target, control)?;
+                let (val, error) =
+                    if control.scalar_storage == crate::ScalarStorage::UnsignedInteger {
+                        eval_fmt!(u32, f64::from)
+                    } else {
+                        eval_fmt!(f32, f64::from)
+                    };
                 (
                     format!(
                         "{:.*}{}",
-                        usize::try_from(control.number.digits).expect("nonnegative digits"),
-                        control.display_number(output.value),
-                        control.number.unit,
+                        digits,
+                        control.display_number(val),
+                        control.number.unit
                     ),
-                    output.error,
+                    error,
                 )
             }
             _ => return Err("control does not support expressions".into()),
         };
-        Ok(crate::InspectorExpressionOutput { value, error })
-    }
-
-    pub fn control_scalar_expression_output(
-        &self,
-        target: &InspectorTarget,
-        control: &InspectorControl,
-    ) -> Result<crate::InspectorExpressionOutput<f64>, String> {
-        let path = control.timeline_path.as_deref().unwrap_or(&control.path);
-        if control.scalar_storage == crate::ScalarStorage::UnsignedInteger {
-            let output = self.background_integer_expression_output(
-                target,
-                path,
-                control.timeline_id.expect("integer timeline"),
-            )?;
-            return Ok(crate::InspectorExpressionOutput {
-                value: f64::from(output.value),
-                error: output.error,
-            });
-        }
-        let output = if control.audio_modifier {
-            self.audio_modifier_expression_output(
-                target,
-                control.target_id.expect("audio modifier owner"),
-                control.timeline_id.expect("audio modifier timeline"),
-            )?
-        } else {
-            self.scalar_expression_output(target, path, control.timeline_id)?
-        };
-        Ok(crate::InspectorExpressionOutput {
-            value: f64::from(output.value),
-            error: output.error,
-        })
+        Ok(InspectorExpressionOutput { value, error })
     }
 
     pub fn set_control_keyframes(
@@ -140,77 +127,63 @@ impl InspectorController {
         let name = control
             .keyframe_commits
             .map_or(control.keyframe_commit_name.as_str(), |c| c.toggle);
-        let commit = InspectorCommit::Immediate(if name.is_empty() {
+        let commit = InspectorCommit::Immediate(if control.kind == ControlKind::LayeredDrawing {
+            crate::paint::DRAWING_KEYFRAME_COMMIT
+        } else if name.is_empty() {
             "inspector-keyframes"
         } else {
             name
         });
-        if control.audio_modifier {
-            return self.set_audio_modifier_keyframes_enabled(
-                target,
-                owner(control)?,
-                timeline(control)?,
-                enabled,
-            );
-        }
-        if control.background_integer() {
-            return self.set_background_integer_keyframes_enabled(
-                target,
-                path,
-                timeline(control)?,
-                enabled,
-            );
-        }
         match control.kind {
-            ControlKind::LayeredDrawing => {
-                self.set_paint_drawing_keyframes_enabled(target, timeline(control)?, enabled)
-            }
             ControlKind::LayeredNumber
-                if control.scalar_storage == crate::section::ScalarStorage::UnsignedInteger =>
+                if control.scalar_storage == crate::section::ScalarStorage::Fraction =>
             {
-                self.set_timeline_mode_with_commit(
+                self.edit_json_timeline::<TimelineFraction>(
                     target,
                     path,
-                    TimelineModeChange {
-                        keyframes: true,
-                        enabled,
-                        current: serde_json::Value::from(
-                            control
-                                .value
-                                .parse::<u32>()
-                                .map_err(|_| "invalid integer")?,
-                        ),
-                        default_expression: control.kind.default_expression(),
-                    },
+                    EditKind::Structural,
                     commit,
+                    |v, rt| {
+                        let time = rt
+                            .keyframe_playhead
+                            .ok_or("keyframe time is no longer available")?;
+                        let current = v.value_at(time);
+                        Ok(crate::keyframe_model::set_keyframes_enabled(
+                            v, time, current, enabled,
+                        ))
+                    },
                 )
             }
-            ControlKind::LayeredNumber => self.set_scalar_keyframes_enabled(
+            ControlKind::LayeredNumber
+                if control.scalar_storage == crate::section::ScalarStorage::Float =>
+            {
+                self.set_kfs_enabled::<f32>(target, path, enabled, commit, |tl| {
+                    match &mut tl.base {
+                        TimelineBase::Const(v) => *v = control.number_constraint.clamp_f32(*v),
+                        TimelineBase::Keyframes(ks) => {
+                            for k in ks {
+                                k.value = control.number_constraint.clamp_f32(k.value);
+                            }
+                        }
+                    }
+                })
+            }
+            ControlKind::LayeredVector2 => {
+                self.set_kfs_enabled::<Vec2>(target, path, enabled, commit, |tl| {
+                    if let Some(field) = crate::transform::Vec2Field::from_path(path) {
+                        crate::transform::normalize_vector_timeline(tl, field);
+                    }
+                })
+            }
+            _ => crate::timeline::dispatch_layered!(
+                self,
                 target,
                 path,
-                enabled,
-                control.number_constraint,
-                commit,
+                control,
+                T,
+                self.set_kfs_enabled::<T>(target, path, enabled, commit, |_| {}),
+                "control does not support keyframes"
             ),
-            ControlKind::LayeredVector2 => {
-                self.set_vector2_keyframes_enabled(target, path, enabled, commit)
-            }
-            ControlKind::LayeredVector3 => {
-                self.set_vector3_keyframes_enabled(target, path, enabled, commit)
-            }
-            ControlKind::LayeredColor => {
-                self.set_color_keyframes_enabled(target, path, timeline(control)?, enabled, commit)
-            }
-            ControlKind::LayeredText => {
-                self.set_text_keyframes_enabled(target, path, timeline(control)?, enabled, commit)
-            }
-            ControlKind::LayeredBoolean => {
-                self.set_bool_keyframes_enabled(target, path, enabled, commit)
-            }
-            ControlKind::LayeredSelector => {
-                self.set_step_keyframes_enabled_with_commit(target, path, enabled, commit)
-            }
-            _ => Err("control does not support keyframes".into()),
         }
     }
 
@@ -220,6 +193,9 @@ impl InspectorController {
         control: &InspectorControl,
         enabled: bool,
     ) -> Result<(), String> {
+        if !control.supports_expression {
+            return Err("control does not support expressions".into());
+        }
         if let Some(result) = self.edit_live_automation(
             target,
             control,
@@ -229,59 +205,18 @@ impl InspectorController {
         }
         self.ensure_control_timeline(target, control)?;
         let path = control.timeline_path.as_deref().unwrap_or(&control.path);
-        if control.audio_modifier {
-            return self.set_audio_modifier_expression_enabled(
-                target,
-                owner(control)?,
-                path,
-                enabled,
-                control.kind.default_expression(),
-            );
-        }
-        if control.background_integer() {
-            return self.set_background_integer_expression_enabled(
-                target,
-                path,
-                timeline(control)?,
-                enabled,
-            );
-        }
-        let name = expression_commit(control);
-        let commit = InspectorCommit::Immediate(name);
-        if control.kind == ControlKind::LayeredText {
-            return self.set_text_expression_enabled(
-                target,
-                path,
-                timeline(control)?,
-                enabled,
-                commit,
-            );
-        }
-        if control.kind == ControlKind::LayeredDrawing {
-            return self.set_paint_drawing_expression_enabled(target, timeline(control)?, enabled);
-        }
-        if let Some(field) = crate::transform::TransformField::from_path(path) {
-            return self.set_transform_expression_enabled(
-                target,
-                field,
-                timeline(control)?,
-                enabled,
-                commit,
-            );
-        }
-        if control.kind == ControlKind::LayeredVector2 {
-            return self.set_vector2_expression_enabled(target, path, enabled, commit);
-        }
-        self.set_timeline_mode_with_commit(
+        let default_expr = if control.scalar_storage == crate::ScalarStorage::UnsignedInteger {
+            "x"
+        } else {
+            control.kind.default_expression()
+        };
+        self.set_expression_enabled(
             target,
             path,
-            TimelineModeChange {
-                keyframes: false,
-                enabled,
-                current: serde_json::Value::Null,
-                default_expression: control.kind.default_expression(),
-            },
-            commit,
+            enabled,
+            default_expr,
+            EditKind::Structural,
+            InspectorCommit::Immediate(expression_commit(control)),
         )
     }
 
@@ -291,60 +226,33 @@ impl InspectorController {
         control: &InspectorControl,
         source: &str,
     ) -> Result<(), String> {
+        if !control.supports_expression {
+            return Err("control does not support expressions".into());
+        }
         self.ensure_control_timeline(target, control)?;
         let path = control.timeline_path.as_deref().unwrap_or(&control.path);
-        if control.audio_modifier {
-            return self.set_audio_modifier_expression_source(
-                target,
-                owner(control)?,
-                path,
-                source,
-            );
-        }
-        if control.background_integer() {
-            return self.set_background_integer_expression_source(
-                target,
-                path,
-                timeline(control)?,
-                source.to_string(),
-            );
-        }
-        if control.kind == ControlKind::LayeredText {
-            return self.set_text_expression_source(
-                target,
-                path,
-                timeline(control)?,
-                source.to_string(),
-                InspectorCommit::Coalesced(expression_commit(control)),
-            );
-        }
-        if control.kind == ControlKind::LayeredDrawing {
-            return self.set_paint_drawing_expression_source(target, timeline(control)?, source);
-        }
-        if let Some(field) = crate::transform::TransformField::from_path(path) {
-            return self.set_transform_expression_source(
-                target,
-                field,
-                timeline(control)?,
-                source.to_string(),
-                InspectorCommit::Coalesced(expression_commit(control)),
-            );
-        }
-        if control.kind == ControlKind::LayeredVector2 {
-            return self.set_vector2_expression_source(
-                target,
-                path,
-                source.to_string(),
-                InspectorCommit::Coalesced(expression_commit(control)),
-            );
-        }
-        self.set_expression_source_with_commit(
+        self.set_expression_source(
             target,
             path,
             source,
+            EditKind::Live,
             InspectorCommit::Coalesced(expression_commit(control)),
         )
     }
+}
+
+fn format_vec(values: &[f32], prefixes: &[String], digits: usize, unit: &str) -> String {
+    assert_eq!(
+        values.len(),
+        prefixes.len(),
+        "vector expression prefixes must match dimension"
+    );
+    values
+        .iter()
+        .zip(prefixes)
+        .map(|(v, p)| format!("{p} {v:.digits$}{unit}"))
+        .collect::<Vec<_>>()
+        .join("  ")
 }
 
 fn expression_commit(control: &InspectorControl) -> &str {
@@ -353,16 +261,4 @@ fn expression_commit(control: &InspectorControl) -> &str {
     } else {
         &control.expression_commit_name
     }
-}
-
-pub(super) fn timeline(control: &InspectorControl) -> Result<uuid::Uuid, String> {
-    control
-        .timeline_id
-        .ok_or_else(|| "inspector timeline is unavailable".into())
-}
-
-pub(super) fn owner(control: &InspectorControl) -> Result<uuid::Uuid, String> {
-    control
-        .target_id
-        .ok_or_else(|| "inspector control owner is unavailable".into())
 }

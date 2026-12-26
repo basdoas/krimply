@@ -3,7 +3,6 @@ mod comments;
 mod effects;
 mod math;
 mod streams;
-mod xml;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
@@ -11,18 +10,34 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use panko::Vec2;
-use panko_core::Fraction;
+use panko_core::{FRACTION_ZERO, Fraction, fraction_ceil_i64};
+use roxmltree::Node;
 use serde_json::Value;
-use shrimply_media_import::interchange_path;
+use shrimply_media_import::interchange::{
+    document, interchange_path, pack_tracks, project_name, sequence_reference,
+    xml::{self, Element},
+};
 use shrimply_project_document::{
     AudioGenerator, AudioItem, AudioSource, AudioSpeedMethod, AudioTrack, AudioWaveform,
     Background, BackgroundGenerator, CanvasSize, CaptionTrack, Color, FoldedSequence, Project,
-    SequenceReference, SolidColor, Time, VideoItem, VideoItemContent, VisualTrack, WhiteNoise,
+    SolidColor, Time, TrackItems, VideoItem, VideoItemContent, VisualTrack, WhiteNoise,
 };
 use shrimply_property_model::timeline_value::{TimelineExpression, TimelineValue};
 use uuid::Uuid;
 
-use xml::Element;
+pub(crate) type ImportError = Box<dyn Error + Send + Sync>;
+
+pub(crate) trait MltNode<'a> {
+    fn property(self, name: &str) -> Option<&'a str>;
+}
+
+impl<'a, 'input> MltNode<'a> for Node<'a, 'input> {
+    fn property(self, name: &str) -> Option<&'a str> {
+        xml::children(self, "property")
+            .find(|p| p.attribute("name") == Some(name))
+            .map(|p| p.text().map(str::trim).unwrap_or(""))
+    }
+}
 
 const COUNTER_BACKGROUND_CHANNEL: u8 = 0xd0;
 const COUNTER_BEEP_FREQUENCY_HZ: f32 = 1_000.0;
@@ -31,24 +46,24 @@ const PERCENT: u32 = 100;
 
 pub use shrimply_project_document::project::InterchangeDocument as ImportResult;
 
-pub fn from_file(path: impl AsRef<Path>) -> Result<ImportResult, Box<dyn Error + Send + Sync>> {
+pub fn from_file(path: impl AsRef<Path>) -> Result<ImportResult, ImportError> {
     let path = path.as_ref();
-    let root = xml::parse(path)?;
-    if root.name != "mlt" {
+    let source = xml::read_file(path).map_err(invalid)?;
+    let xml = xml::parse_str(&source)
+        .map_err(|error| invalid(format!("Could not parse {}: {error}", path.display())))?;
+    let root = xml.root_element();
+    if !root.has_tag_name("mlt") {
         return Err(invalid("not an MLT/Kdenlive document"));
     }
 
-    let profile = root
-        .children_named("profile")
-        .next()
-        .ok_or_else(|| invalid("missing MLT profile"))?;
+    let profile = xml::child(root, "profile").ok_or_else(|| invalid("missing MLT profile"))?;
     let fps = Fraction::new(
         positive_u64(profile.attribute("frame_rate_num"), "frame_rate_num")?,
         positive_u64(profile.attribute("frame_rate_den"), "frame_rate_den")?,
     );
     let canvas_size = CanvasSize {
-        width: positive_u32(profile.attribute("width"), "profile width")?,
-        height: positive_u32(profile.attribute("height"), "profile height")?,
+        width: positive_u64(profile.attribute("width"), "profile width")?.try_into()?,
+        height: positive_u64(profile.attribute("height"), "profile height")?.try_into()?,
     };
     let root_dir = root
         .attribute("root")
@@ -57,12 +72,11 @@ pub fn from_file(path: impl AsRef<Path>) -> Result<ImportResult, Box<dyn Error +
         .unwrap_or_default();
 
     let index = root
-        .children
-        .iter()
+        .children()
+        .filter(Node::is_element)
         .filter_map(|node| node.attribute("id").map(|id| (id, node)))
         .collect::<HashMap<_, _>>();
-    let main_bin = root
-        .children_named("playlist")
+    let main_bin = xml::children(root, "playlist")
         .find(|node| node.attribute("id") == Some("main_bin"))
         .ok_or_else(|| invalid("missing Kdenlive main bin"))?;
     let active_uuid = parse_uuid(
@@ -70,62 +84,57 @@ pub fn from_file(path: impl AsRef<Path>) -> Result<ImportResult, Box<dyn Error +
             .property("kdenlive:docproperties.activetimeline")
             .ok_or_else(|| invalid("missing active Kdenlive sequence"))?,
     )?;
-    let active = sequence_by_uuid(&root, active_uuid)
+    let active = sequence_by_uuid(root, active_uuid)
         .ok_or_else(|| invalid("active Kdenlive sequence does not exist"))?;
 
+    let marker_colors = comments::marker_colors(main_bin)?;
+    let bin_markers = comments::bin_markers(&index, main_bin);
     let mut converter = Converter {
         root_dir,
         fps,
         canvas_size,
         index,
+        marker_colors,
+        bin_markers,
         warnings: BTreeSet::new(),
         stream_catalogs: HashMap::new(),
     };
-    let mut main = converter.convert_sequence(active)?;
+    let (video_tracks, audio_tracks) = converter.convert_sequence(active)?;
 
     let mut reachable = HashSet::new();
     converter.collect_reachable(active, &mut reachable);
     reachable.remove(&active_uuid);
     let mut folded_sequences = Vec::with_capacity(reachable.len());
-    for sequence_id in reachable {
-        let tractor = sequence_by_uuid(&root, sequence_id)
+    for id in reachable {
+        let tractor = sequence_by_uuid(root, id)
             .ok_or_else(|| invalid("referenced Kdenlive sequence does not exist"))?;
-        let sequence = converter.convert_sequence(tractor)?;
+        let (video_tracks, audio_tracks) = converter.convert_sequence(tractor)?;
         folded_sequences.push(FoldedSequence {
-            id: sequence_id,
-            video_tracks: sequence.video_tracks,
-            audio_tracks: sequence.audio_tracks,
+            name: tractor
+                .property("kdenlive:clipname")
+                .unwrap_or_default()
+                .into(),
+            id,
+            comment_tracks: Vec::new(),
+            video_tracks,
+            audio_tracks,
         });
     }
 
-    main.caption_tracks = converter.caption_tracks(active)?;
+    let caption_tracks = converter.caption_tracks(active)?;
     let comment_tracks = converter.comment_tracks(active, main_bin)?;
     let project = Project {
-        name: path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or("Imported Kdenlive project")
-            .to_owned(),
+        name: project_name(None, path, "Imported Kdenlive project"),
         fps,
         canvas_size,
-        caption_tracks: main.caption_tracks,
+        caption_tracks,
         comment_tracks,
-        video_tracks: main.video_tracks,
-        audio_tracks: main.audio_tracks,
+        video_tracks,
+        audio_tracks,
         folded_sequences,
         ..Default::default()
     };
-
-    Ok(ImportResult {
-        project: serde_json::to_value(project)?,
-        warnings: converter.warnings.into_iter().collect(),
-    })
-}
-
-struct ConvertedSequence {
-    video_tracks: Vec<VisualTrack>,
-    audio_tracks: Vec<AudioTrack>,
-    caption_tracks: Vec<CaptionTrack>,
+    document(project, converter.warnings).map_err(invalid)
 }
 
 struct Converter<'a> {
@@ -133,154 +142,167 @@ struct Converter<'a> {
     root_dir: PathBuf,
     fps: Fraction,
     canvas_size: CanvasSize,
-    index: HashMap<&'a str, &'a Element>,
+    index: HashMap<&'a str, Element<'a>>,
+    marker_colors: HashMap<i64, shrimply_project_document::CommentColor>,
+    bin_markers: HashMap<&'a str, &'a str>,
     warnings: BTreeSet<String>,
 }
 
 impl<'a> Converter<'a> {
+    pub(crate) fn warn(&mut self, msg: impl Into<String>) {
+        self.warnings.insert(msg.into());
+    }
+
+    pub(crate) fn producer(&self, node: Element<'_>) -> Option<Element<'a>> {
+        node.attribute("producer")
+            .and_then(|id| self.index.get(id).copied())
+    }
+
+    fn track_lanes(&self, track: Element<'a>) -> Vec<Element<'a>> {
+        xml::children(track, "track")
+            .filter_map(|t| self.producer(t))
+            .collect()
+    }
+
+    fn outer_tracks(
+        &self,
+        tractor: Element<'a>,
+        skip_special: bool,
+    ) -> impl Iterator<Item = (Element<'a>, Element<'a>)> {
+        xml::children(tractor, "track")
+            .enumerate()
+            .filter(move |(pos, _)| !skip_special || *pos != 0)
+            .filter_map(move |(_, outer)| Some((outer, self.producer(outer)?)))
+            .filter(move |(_, target)| {
+                !skip_special
+                    || !matches!(
+                        target.property("kdenlive:playlistid"),
+                        Some("black_track" | "timeline_preview")
+                    )
+            })
+    }
+
+    pub(crate) fn sequence_lanes(
+        &self,
+        tractor: Element<'a>,
+        skip_special: bool,
+    ) -> Vec<Element<'a>> {
+        self.outer_tracks(tractor, skip_special)
+            .flat_map(|(_, target)| self.track_lanes(target))
+            .collect()
+    }
+
     fn convert_sequence(
         &mut self,
-        tractor: &Element,
-    ) -> Result<ConvertedSequence, Box<dyn Error + Send + Sync>> {
-        let mut video_tracks = Vec::new();
-        let mut audio_tracks = Vec::new();
-
-        for (position, outer_track) in tractor.children_named("track").enumerate() {
-            let Some(target) = outer_track
-                .attribute("producer")
-                .and_then(|id| self.index.get(id).copied())
-            else {
-                continue;
-            };
-            if position == 0 || target.property("kdenlive:playlistid") == Some("black_track") {
-                continue;
-            }
-            if target.property("kdenlive:playlistid") == Some("timeline_preview") {
-                continue;
-            }
-
+        tractor: Element<'a>,
+    ) -> Result<(Vec<VisualTrack>, Vec<AudioTrack>), ImportError> {
+        let (mut video_tracks, mut audio_tracks) = (Vec::new(), Vec::new());
+        let outer_tracks: Vec<_> = self.outer_tracks(tractor, true).collect();
+        for (outer_track, target) in outer_tracks {
             let hidden = outer_track.attribute("hide").unwrap_or_default();
             let is_audio = target.property("kdenlive:audio_track") == Some("1");
-            let lanes = target
-                .children_named("track")
-                .filter_map(|track| track.attribute("producer"))
-                .filter_map(|id| self.index.get(id).copied())
-                .collect::<Vec<_>>();
+            let lanes = self.track_lanes(target);
             if lanes.is_empty() {
                 continue;
             }
-
             let nonempty = lanes
                 .iter()
-                .filter(|lane| lane.children.iter().any(|node| node.name == "entry"))
+                .filter(|lane| xml::child(**lane, "entry").is_some())
                 .count();
             if nonempty > 1 {
-                self.warnings.insert(
-                    "A Kdenlive track used both playlist lanes; its second lane was imported as an adjacent track."
-                        .to_owned(),
+                self.warn(
+                    "A Kdenlive track used both playlist lanes; its second lane was imported as an adjacent track.",
                 );
             }
-
-            let lanes_to_import = if nonempty == 0 { 1 } else { lanes.len() };
-            for lane in lanes.into_iter().take(lanes_to_import) {
-                if nonempty != 0 && !lane.children.iter().any(|node| node.name == "entry") {
+            let limit = if nonempty == 0 { 1 } else { lanes.len() };
+            for lane in lanes.into_iter().take(limit) {
+                if nonempty != 0 && xml::child(lane, "entry").is_none() {
                     continue;
                 }
                 if is_audio {
                     audio_tracks.push(AudioTrack {
                         enabled: hidden != "audio" && hidden != "both",
-                        items: self.audio_items(lane)?,
+                        items: self.walk_playlist(
+                            lane,
+                            "astream",
+                            "audio_index",
+                            |c, entry, prod, cursor, dur, items| {
+                                items.extend(c.audio_item(entry, prod, cursor, dur)?);
+                                Ok(())
+                            },
+                        )?,
                         ..AudioTrack::default()
                     });
                 } else {
                     video_tracks.push(VisualTrack {
                         enabled: hidden != "video" && hidden != "both",
-                        items: self.video_items(lane)?,
+                        items: self.walk_playlist(
+                            lane,
+                            "vstream",
+                            "video_index",
+                            |c, entry, prod, cursor, dur, items| {
+                                items.push(c.video_item(entry, prod, cursor, dur)?);
+                                Ok(())
+                            },
+                        )?,
                         ..VisualTrack::default()
                     });
                 }
             }
         }
-
-        Ok(ConvertedSequence {
-            video_tracks,
-            audio_tracks,
-            caption_tracks: Vec::new(),
-        })
+        Ok((video_tracks, audio_tracks))
     }
 
-    fn video_items(
+    fn walk_playlist<T>(
         &mut self,
-        playlist: &Element,
-    ) -> Result<Vec<VideoItem>, Box<dyn Error + Send + Sync>> {
-        let mut cursor = 0_i64;
-        let mut items = Vec::new();
-        for node in &playlist.children {
-            match node.name.as_str() {
+        playlist: Element<'a>,
+        relative_stream: &str,
+        absolute_stream: &str,
+        mut build: impl FnMut(
+            &mut Self,
+            Element<'a>,
+            Element<'a>,
+            i64,
+            i64,
+            &mut Vec<T>,
+        ) -> Result<(), ImportError>,
+    ) -> Result<TrackItems<T>, ImportError> {
+        let (mut cursor, mut items) = (0_i64, Vec::new());
+        for node in playlist.children() {
+            match node.tag_name().name() {
                 "blank" => cursor += element_duration(node, self.fps)?,
                 "entry" => {
                     let duration = element_duration(node, self.fps)?;
                     let producer = self.entry_producer(node)?;
-                    if !streams::disabled(producer, "vstream", "video_index") {
-                        items.push(self.video_item(node, producer, cursor, duration)?);
+                    if !streams::disabled(producer, relative_stream, absolute_stream) {
+                        build(self, node, producer, cursor, duration, &mut items)?;
                     }
                     cursor += duration;
                 }
                 _ => {}
             }
         }
-        Ok(items)
-    }
-
-    fn audio_items(
-        &mut self,
-        playlist: &Element,
-    ) -> Result<Vec<AudioItem>, Box<dyn Error + Send + Sync>> {
-        let mut cursor = 0_i64;
-        let mut items = Vec::new();
-        for node in &playlist.children {
-            match node.name.as_str() {
-                "blank" => cursor += element_duration(node, self.fps)?,
-                "entry" => {
-                    let duration = element_duration(node, self.fps)?;
-                    let producer = self.entry_producer(node)?;
-                    if !streams::disabled(producer, "astream", "audio_index") {
-                        items.extend(self.audio_item(node, producer, cursor, duration)?);
-                    }
-                    cursor += duration;
-                }
-                _ => {}
-            }
-        }
-        Ok(items)
+        Ok(items.into())
     }
 
     fn video_item(
         &mut self,
-        entry: &Element,
-        producer: &Element,
+        entry: Element<'a>,
+        producer: Element<'a>,
         start_frame: i64,
         duration_frames: i64,
-    ) -> Result<VideoItem, Box<dyn Error + Send + Sync>> {
+    ) -> Result<VideoItem, ImportError> {
         let source = self.source(producer)?;
-        let start = frame_time(start_frame, self.fps);
-        let end = frame_time(start_frame + duration_frames, self.fps);
         let entry_in = entry_in(entry, self.fps)?;
-        let source_frame = match source.reverse_origin_frame {
-            Some(origin) => origin
-                .checked_sub(entry_in)
-                .ok_or_else(|| invalid("reverse clip source offset overflowed"))?,
-            None => entry_in,
-        };
+        let (start, end, time_offset, source_duration) =
+            source.clip_timing(start_frame, duration_frames, entry_in, self.fps)?;
         let mut item = VideoItem::background_item(self.canvas_size, start, end);
         if source.counter.is_some() {
-            item.animation_time_offset = frame_time(entry_in, self.fps);
+            item.animation_time_offset = math::time(entry_in, self.fps);
         }
-        item.time_offset = source_time(source_frame, source.speed.abs(), self.fps);
-        item.source_duration = source
-            .source_duration
-            .unwrap_or_else(|| source_time(duration_frames, source.speed.abs(), self.fps));
-        item.playback_speed = source.speed;
+        item.time_offset = time_offset;
+        item.source_duration = source_duration;
+        item.playback_speed = source.speed.into();
         item.track_id = source.video_track_id;
         item.file = source.path.into();
         item.source_width = source.width;
@@ -290,176 +312,150 @@ impl<'a> Converter<'a> {
                 TimelineValue::new_const(shrimply_property_model::VideoSampleMethod::Nearest);
         }
         item.content = source.visual;
-        item.transform = shrimply_project_document::Transform::natural_size(
+        let mut transform = shrimply_project_document::ResolvedTransform::natural_size(
             self.canvas_size,
             source.width,
             source.height,
         );
-        item.transform.rotation_degrees = TimelineValue::new_const(source.rotation_degrees);
-        let source_size = Vec2::new(source.width.max(1) as f32, source.height.max(1) as f32);
-        let oriented_size = if ((source.rotation_degrees / 90.0).round() as i32).rem_euclid(2) != 0
-        {
-            Vec2::new(source_size.y, source_size.x)
-        } else {
-            source_size
-        };
-        item.transform.scale = TimelineValue::new_const(Vec2::splat(math::fit_scale(
-            Vec2::new(
-                self.canvas_size.width.max(1) as f32,
-                self.canvas_size.height.max(1) as f32,
-            ),
-            oriented_size,
-        )));
-        item.default_transform = Some(item.transform.clone());
-        self.apply_visual_effects(entry, &mut item)?;
+        transform.rotation_degrees = source.rotation_degrees;
+        let oriented = math::oriented_size(
+            Vec2::new(source.width.max(1) as f32, source.height.max(1) as f32),
+            source.rotation_degrees,
+        );
+        transform.scale = Vec2::splat(math::fit_scale(
+            math::canvas_vec2(self.canvas_size),
+            oriented,
+        ));
+        item.set_initial_transform(transform);
+        item.markers = self.producer_clip_markers(producer)?;
+        self.apply_visual_effects(entry, entry_in, &mut item)?;
         Ok(item)
     }
 
     fn audio_item(
         &mut self,
-        entry: &Element,
-        producer: &Element,
+        entry: Element<'a>,
+        producer: Element<'a>,
         start_frame: i64,
         duration_frames: i64,
-    ) -> Result<Vec<AudioItem>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Vec<AudioItem>, ImportError> {
         let source = self.source(producer)?;
         let entry_in = entry_in(entry, self.fps)?;
         if let Some(counter) = source.counter {
-            return self.counter_audio_items(
-                entry,
-                counter,
-                start_frame,
-                entry_in,
-                duration_frames,
-            );
+            let mut items =
+                self.counter_audio_items(entry, counter, start_frame, entry_in, duration_frames)?;
+            let clip_markers = self.producer_clip_markers(producer)?;
+            if !clip_markers.is_empty() {
+                for item in &mut items {
+                    item.markers = clip_markers.clone();
+                }
+            }
+            return Ok(items);
         }
-        let source_frame = match source.reverse_origin_frame {
-            Some(origin) => origin
-                .checked_sub(entry_in)
-                .ok_or_else(|| invalid("reverse clip source offset overflowed"))?,
-            None => entry_in,
-        };
-        let item = AudioItem::builder(
-            frame_time(start_frame, self.fps),
-            frame_time(start_frame + duration_frames, self.fps),
-        )
-        .time_offset(source_time(source_frame, source.speed.abs(), self.fps))
-        .source_duration(
-            source
-                .source_duration
-                .unwrap_or_else(|| source_time(duration_frames, source.speed.abs(), self.fps)),
-        )
-        .playback_speed(source.speed)
-        .speed_method(if source.pitch_preserved {
-            AudioSpeedMethod::PreservePitch
-        } else {
-            AudioSpeedMethod::Naive
-        })
-        .track_id(source.audio_track_id)
-        .file(source.path)
-        .source(source.audio)
-        .build();
-        Ok(vec![self.apply_audio_effects(entry, item)?])
+        let (start, end, time_offset, source_duration) =
+            source.clip_timing(start_frame, duration_frames, entry_in, self.fps)?;
+        let item = AudioItem::builder(start, end)
+            .time_offset(time_offset)
+            .source_duration(source_duration)
+            .playback_speed(source.speed)
+            .speed_method(if source.pitch_preserved {
+                AudioSpeedMethod::PreservePitch
+            } else {
+                AudioSpeedMethod::Naive
+            })
+            .track_id(source.audio_track_id)
+            .file(source.path)
+            .source(source.audio)
+            .build();
+        let mut item = self.apply_audio_effects(entry, entry_in, item)?;
+        item.markers = self.producer_clip_markers(producer)?;
+        Ok(vec![item])
     }
 
     fn counter_audio_items(
         &mut self,
-        entry: &Element,
+        entry: Element<'a>,
         counter: CounterGenerator,
         start_frame: i64,
         entry_in: i64,
         duration_frames: i64,
-    ) -> Result<Vec<AudioItem>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Vec<AudioItem>, ImportError> {
+        if matches!(counter.sound, CounterSound::Silent) {
+            return Ok(Vec::new());
+        }
+        let entry_out = entry_in
+            .checked_add(duration_frames)
+            .ok_or_else(|| invalid("counter clip duration overflowed"))?;
         let mut source_frames = Vec::new();
         match counter.sound {
-            CounterSound::Silent => {}
+            CounterSound::Silent => unreachable!(),
             CounterSound::TwoPop => {
-                let nominal_fps = math::ceil_positive_fraction(self.fps)
+                let nominal_fps = (self.fps > FRACTION_ZERO)
+                    .then(|| fraction_ceil_i64(self.fps))
+                    .flatten()
                     .ok_or_else(|| invalid("counter frame rate is not positive"))?;
                 let source_frame = counter
                     .length
                     .checked_sub(1)
                     .and_then(|out| out.checked_sub(nominal_fps.checked_mul(2)?))
                     .ok_or_else(|| invalid("counter 2-pop position overflowed"))?;
-                let entry_out = entry_in
-                    .checked_add(duration_frames)
-                    .ok_or_else(|| invalid("counter clip duration overflowed"))?;
-                if source_frame >= entry_in && source_frame < entry_out {
+                if (entry_in..entry_out).contains(&source_frame) {
                     source_frames.push(source_frame);
                 }
             }
             CounterSound::FrameZero => {
-                let entry_out = entry_in
-                    .checked_add(duration_frames)
-                    .ok_or_else(|| invalid("counter clip duration overflowed"))?;
-                for source_frame in entry_in..entry_out {
-                    let Some(position) = counter_position(counter, source_frame) else {
-                        continue;
-                    };
-                    if panko_core::smpte_timecode(position, self.fps, counter.drop_frame)
-                        .is_some_and(|timecode| timecode.frames == 0)
+                for f in entry_in..entry_out {
+                    if counter_position(counter, f)
+                        .and_then(|p| panko_core::smpte_timecode(p, self.fps, counter.drop_frame))
+                        .is_some_and(|tc| tc.frames == 0)
                     {
-                        source_frames.push(source_frame);
+                        source_frames.push(f);
                     }
                 }
             }
         }
-
         let mut items = Vec::with_capacity(source_frames.len());
         for source_frame in source_frames {
-            let relative_frame = source_frame
+            let rel = source_frame
                 .checked_sub(entry_in)
                 .ok_or_else(|| invalid("counter beep offset overflowed"))?;
             let item_start = start_frame
-                .checked_add(relative_frame)
+                .checked_add(rel)
                 .ok_or_else(|| invalid("counter beep position overflowed"))?;
             let item_end = item_start
                 .checked_add(1)
                 .ok_or_else(|| invalid("counter beep duration overflowed"))?;
             let item = AudioItem::builder(
-                frame_time(item_start, self.fps),
-                frame_time(item_end, self.fps),
+                math::time(item_start, self.fps),
+                math::time(item_end, self.fps),
             )
-            .source_duration(frame_time(1, self.fps))
+            .source_duration(math::time(1, self.fps))
             .speed_method(AudioSpeedMethod::Naive)
             .source(AudioSource::Generator(Box::new(AudioGenerator {
                 frequency_hz: TimelineValue::new_const(COUNTER_BEEP_FREQUENCY_HZ),
                 ..AudioGenerator::default()
             })))
             .build();
-            items.push(self.apply_audio_effects(entry, item)?);
+            items.push(self.apply_audio_effects(entry, entry_in, item)?);
         }
         Ok(items)
     }
 
-    fn source(&mut self, producer: &Element) -> Result<Source, Box<dyn Error + Send + Sync>> {
-        if producer.name == "tractor" {
+    fn source(&mut self, producer: Element<'a>) -> Result<Source, ImportError> {
+        if producer.has_tag_name("tractor") {
             let sequence_id = parse_uuid(
                 producer
                     .property("kdenlive:uuid")
                     .ok_or_else(|| invalid("nested sequence has no UUID"))?,
             )?;
-            let reference = SequenceReference {
-                sequence_id,
-                instance_id: Uuid::new_v4(),
-            };
+            let reference = sequence_reference(sequence_id);
             return Ok(Source {
-                path: PathBuf::new(),
                 visual: VideoItemContent::FoldedSequence(reference),
                 audio: AudioSource::FoldedSequence(reference),
-                width: self.canvas_size.width,
-                height: self.canvas_size.height,
-                speed: Fraction::from(1_u64),
-                pitch_preserved: true,
-                video_track_id: 0,
-                audio_track_id: 0,
-                source_duration: Some(frame_time(sequence_duration(producer, self.fps)?, self.fps)),
-                reverse_origin_frame: None,
-                rotation_degrees: 0.0,
-                counter: None,
+                source_duration: Some(math::time(sequence_duration(producer, self.fps)?, self.fps)),
+                ..Source::default_for(self.canvas_size)
             });
         }
-
         let service = producer.property("mlt_service").unwrap_or_default();
         if matches!(service, "color" | "colour") {
             let color = parse_mlt_color(
@@ -468,38 +464,25 @@ impl<'a> Converter<'a> {
                     .ok_or_else(|| invalid("color producer has no color"))?,
             )?;
             return Ok(Source {
-                path: PathBuf::new(),
                 visual: VideoItemContent::Background(Box::new(Background {
                     generator: BackgroundGenerator::SolidColor(Box::new(SolidColor {
                         color: TimelineValue::new_const(color),
                     })),
                 })),
-                audio: AudioSource::Media,
-                width: self.canvas_size.width,
-                height: self.canvas_size.height,
-                speed: Fraction::from(1_u64),
-                pitch_preserved: true,
-                video_track_id: 0,
-                audio_track_id: 0,
-                source_duration: None,
-                reverse_origin_frame: None,
-                rotation_degrees: 0.0,
-                counter: None,
+                ..Source::default_for(self.canvas_size)
             });
         }
-
         let resource = producer
             .property("kdenlive:originalurl")
             .or_else(|| producer.property("warp_resource"))
             .or_else(|| producer.property("resource"));
         let path = resource
-            .map(|resource| {
+            .map(|r| {
                 interchange_path(
                     &self.root_dir,
-                    resource
-                        .strip_prefix("xml:")
-                        .or_else(|| resource.strip_prefix("consumer:"))
-                        .unwrap_or(resource),
+                    r.strip_prefix("xml:")
+                        .or_else(|| r.strip_prefix("consumer:"))
+                        .unwrap_or(r),
                 )
             })
             .transpose()?;
@@ -540,58 +523,47 @@ impl<'a> Converter<'a> {
                     Some(counter),
                 ),
             };
-            self.warnings.insert(warning.to_owned());
+            self.warn(warning);
             return Ok(Source {
-                path: PathBuf::new(),
                 visual,
                 audio,
-                width: self.canvas_size.width,
-                height: self.canvas_size.height,
-                speed: Fraction::from(1_u64),
-                pitch_preserved: true,
-                video_track_id: 0,
-                audio_track_id: 0,
-                source_duration: counter.map(|counter| frame_time(counter.length, self.fps)),
-                reverse_origin_frame: None,
-                rotation_degrees: 0.0,
+                source_duration: counter.map(|c| math::time(c.length, self.fps)),
                 counter,
+                ..Source::default_for(self.canvas_size)
             });
         }
         let path = path.ok_or_else(|| invalid("media producer has no resource"))?;
         let speed = if service == "timewarp" {
-            parse_fraction(producer.property("warp_speed").unwrap_or("1"))?
+            producer
+                .property("warp_speed")
+                .unwrap_or("1")
+                .trim()
+                .parse::<Fraction>()
+                .map_err(|e| invalid(e.to_string()))?
         } else {
             Fraction::from(1_u64)
         };
         let pitch_preserved = producer.property("warp_pitch") == Some("1");
-        let length = producer
-            .property("length")
-            .map(|value| math::parse_frame(value, self.fps).map_err(invalid))
-            .transpose()?;
-        let producer_out = producer
-            .attribute("out")
-            .map(|value| math::parse_frame(value, self.fps).map_err(invalid))
-            .transpose()?;
-        let source_duration_frames = if let Some(length) = length {
-            Some(length)
-        } else if let Some(out) = producer_out {
-            Some(
+        let opt_frame = |v: Option<&str>| {
+            v.map(|s| math::parse_frame(s, self.fps).map_err(invalid))
+                .transpose()
+        };
+        let length = opt_frame(producer.property("length"))?;
+        let producer_out = opt_frame(producer.attribute("out"))?;
+        let source_duration_frames = match (length, producer_out) {
+            (Some(l), _) => Some(l),
+            (None, Some(out)) => Some(
                 out.checked_add(1)
                     .ok_or_else(|| invalid("producer duration overflowed"))?,
-            )
-        } else {
-            None
+            ),
+            (None, None) => None,
         };
         let source_duration =
-            source_duration_frames.map(|frames| source_time(frames, speed.abs(), self.fps));
-        let reverse_origin_frame = if speed < Fraction::from(0_u64) {
-            let producer_in = producer
-                .attribute("in")
-                .map(|value| math::parse_frame(value, self.fps).map_err(invalid))
-                .transpose()?
-                .unwrap_or(0);
+            source_duration_frames.map(|frames| math::source_time(frames, speed.abs(), self.fps));
+        let reverse_origin_frame = if speed < FRACTION_ZERO {
+            let producer_in = opt_frame(producer.attribute("in"))?.unwrap_or(0);
             let producer_out = producer_out
-                .or_else(|| length.and_then(|length| length.checked_sub(1)))
+                .or_else(|| length.and_then(|l| l.checked_sub(1)))
                 .ok_or_else(|| invalid("reverse timewarp producer has no out or length"))?;
             Some(
                 producer_in
@@ -614,44 +586,37 @@ impl<'a> Converter<'a> {
         } else {
             producer
                 .property(&format!("meta.media.{video_index}.codec.rotate"))
-                .and_then(|value| value.parse().ok())
+                .and_then(|v| v.parse().ok())
                 .unwrap_or(0.0)
         };
-        let producer_width = property_u32(
-            producer,
-            &[
-                "meta.media.width",
-                &format!("meta.media.{video_index}.codec.width"),
-            ],
-        )
-        .filter(|&width| width > 0);
-        let producer_height = property_u32(
-            producer,
-            &[
-                "meta.media.height",
-                &format!("meta.media.{video_index}.codec.height"),
-            ],
-        )
-        .filter(|&height| height > 0);
+        let prop_dim = |name: &str| {
+            [
+                name,
+                &format!("meta.media.{video_index}.codec.{}", &name[11..]),
+            ]
+            .into_iter()
+            .find_map(|k| producer.property(k)?.parse::<u32>().ok())
+            .filter(|&n| n > 0)
+        };
+        let (producer_width, producer_height) =
+            (prop_dim("meta.media.width"), prop_dim("meta.media.height"));
         let (visual, size) = match shrimply_media_import::image_reference(
             &path,
             self.canvas_size,
             source_duration.unwrap_or(Time::ZERO),
         ) {
-            Some((
-                content @ (VideoItemContent::Pdf(_) | VideoItemContent::LayeredImage(_)),
-                size,
-            )) => (content, Some(size.map_err(invalid)?)),
-            Some((content, size)) => (content, size.ok()),
+            Some((content @ (VideoItemContent::Pdf(_) | VideoItemContent::LayeredImage(_)), s)) => {
+                (content, Some(s.map_err(invalid)?))
+            }
+            Some((content, s)) => (content, s.ok()),
             None if producer_width.is_none() || producer_height.is_none() => (
                 VideoItemContent::Media,
                 shrimply_media_import::video_dimensions(&path, video_track_id),
             ),
             None => (VideoItemContent::Media, None),
         };
-        // PDF producers use page geometry; other producers may override source dimensions.
-        let (width, height) = if let (VideoItemContent::Pdf(_), Some(size)) = (&visual, size) {
-            (size.x, size.y)
+        let (width, height) = if let (VideoItemContent::Pdf(_), Some(s)) = (&visual, size) {
+            (s.x, s.y)
         } else {
             (
                 producer_width
@@ -679,46 +644,32 @@ impl<'a> Converter<'a> {
         })
     }
 
-    fn entry_producer(&self, entry: &Element) -> Result<&'a Element, Box<dyn Error + Send + Sync>> {
-        entry
-            .attribute("producer")
-            .and_then(|id| self.index.get(id).copied())
+    fn entry_producer(&self, entry: Element<'_>) -> Result<Element<'a>, ImportError> {
+        self.producer(entry)
             .ok_or_else(|| invalid("timeline entry references a missing producer"))
     }
 
-    fn collect_reachable(&self, tractor: &Element, sequences: &mut HashSet<Uuid>) {
+    fn collect_reachable(&self, tractor: Element<'a>, sequences: &mut HashSet<Uuid>) {
         let Some(uuid) = tractor
             .property("kdenlive:uuid")
-            .and_then(|value| parse_uuid(value).ok())
+            .and_then(|v| parse_uuid(v).ok())
         else {
             return;
         };
         if !sequences.insert(uuid) {
             return;
         }
-        for lane in tractor
-            .children_named("track")
-            .filter_map(|track| track.attribute("producer"))
-            .filter_map(|id| self.index.get(id).copied())
-            .flat_map(|track| track.children_named("track"))
-            .filter_map(|track| track.attribute("producer"))
-            .filter_map(|id| self.index.get(id).copied())
-        {
-            for nested in lane
-                .children_named("entry")
-                .filter_map(|entry| entry.attribute("producer"))
-                .filter_map(|id| self.index.get(id).copied())
-                .filter(|producer| producer.name == "tractor")
+        for lane in self.sequence_lanes(tractor, false) {
+            for nested in xml::children(lane, "entry")
+                .filter_map(|e| self.producer(e))
+                .filter(|p| p.has_tag_name("tractor"))
             {
                 self.collect_reachable(nested, sequences);
             }
         }
     }
 
-    fn caption_tracks(
-        &mut self,
-        tractor: &Element,
-    ) -> Result<Vec<CaptionTrack>, Box<dyn Error + Send + Sync>> {
+    fn caption_tracks(&mut self, tractor: Element<'_>) -> Result<Vec<CaptionTrack>, ImportError> {
         let Some(list) = tractor
             .property("kdenlive:sequenceproperties.subtitlesList")
             .or_else(|| tractor.property("kdenlive:subtitlesList"))
@@ -726,29 +677,29 @@ impl<'a> Converter<'a> {
             return Ok(Vec::new());
         };
         let disabled = tractor.property("kdenlive:sequenceproperties.hidesubtitle") == Some("1")
-            || tractor.children_named("filter").any(|filter| {
+            || xml::children(tractor, "filter").any(|f| {
                 matches!(
-                    filter.property("mlt_service"),
+                    f.property("mlt_service"),
                     Some("avfilter.ass" | "avfilter.subtitles")
-                ) && filter.property("disable") == Some("1")
+                ) && f.property("disable") == Some("1")
             });
         let value: Value = serde_json::from_str(list)?;
-        let files = value
+        let mut tracks = Vec::new();
+        for file in value
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|entry| entry.get("file").and_then(Value::as_str));
-        let mut tracks = Vec::new();
-        for file in files {
+            .filter_map(|e| e.get("file").and_then(Value::as_str))
+        {
             tracks.push(CaptionTrack {
                 enabled: !disabled,
                 items: ass::read(&interchange_path(&self.root_dir, file)?, self.fps)
-                    .map_err(invalid)?,
+                    .map_err(invalid)?
+                    .into(),
                 ..CaptionTrack::default()
             });
-            self.warnings.insert(
-                "ASS subtitle fonts, outlines, and positioning were approximated with Shrimply caption styling."
-                    .to_owned(),
+            self.warn(
+                "ASS subtitle fonts, outlines, and positioning were approximated with Shrimply caption styling.",
             );
         }
         Ok(tracks)
@@ -769,6 +720,53 @@ struct Source {
     reverse_origin_frame: Option<i64>,
     rotation_degrees: f32,
     counter: Option<CounterGenerator>,
+}
+
+impl Source {
+    fn default_for(canvas_size: CanvasSize) -> Self {
+        Self {
+            path: PathBuf::new(),
+            visual: VideoItemContent::Media,
+            audio: AudioSource::Media,
+            width: canvas_size.width,
+            height: canvas_size.height,
+            speed: Fraction::from(1_u64),
+            pitch_preserved: true,
+            video_track_id: 0,
+            audio_track_id: 0,
+            source_duration: None,
+            reverse_origin_frame: None,
+            rotation_degrees: 0.0,
+            counter: None,
+        }
+    }
+
+    fn source_frame(&self, entry_in: i64, overflow_message: &str) -> Result<i64, ImportError> {
+        match self.reverse_origin_frame {
+            Some(origin) => origin
+                .checked_sub(entry_in)
+                .ok_or_else(|| invalid(overflow_message)),
+            None => Ok(entry_in),
+        }
+    }
+
+    fn clip_timing(
+        &self,
+        start_frame: i64,
+        duration_frames: i64,
+        entry_in: i64,
+        fps: Fraction,
+    ) -> Result<(Time, Time, Time, Time), ImportError> {
+        let source_frame = self.source_frame(entry_in, "reverse clip source offset overflowed")?;
+        let speed = self.speed.abs();
+        Ok((
+            math::time(start_frame, fps),
+            math::time(start_frame + duration_frames, fps),
+            math::source_time(source_frame, speed, fps),
+            self.source_duration
+                .unwrap_or_else(|| math::source_time(duration_frames, speed, fps)),
+        ))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -810,59 +808,55 @@ enum CounterSound {
     FrameZero,
 }
 
+fn mlt_service<'a>(node: Element<'a>) -> Option<&'a str> {
+    node.property("mlt_service")
+        .or_else(|| node.attribute("mlt_service"))
+}
+
 fn generator_source(
-    producer: &Element,
+    producer: Element<'_>,
     path: &Path,
     fps: Fraction,
-) -> Result<Option<GeneratorSource>, Box<dyn Error + Send + Sync>> {
+) -> Result<Option<GeneratorSource>, ImportError> {
     let service = producer.property("mlt_service").unwrap_or_default();
     if matches!(service, "xml" | "consumer")
         && path
             .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case("mlt"))
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| v.eq_ignore_ascii_case("mlt"))
     {
-        let root = xml::parse(path).map_err(invalid)?;
-        let mut generators = root
-            .children
-            .iter()
-            .filter(|node| matches!(node.name.as_str(), "producer" | "chain"))
-            .filter(|node| {
-                node.property("mlt_service")
-                    .or_else(|| node.attribute("mlt_service"))
-                    .is_some()
-            });
-        let Some(generator) = generators.next() else {
-            return Ok(None);
+        let source = xml::read_file(path).map_err(invalid)?;
+        let xml = xml::parse_str(&source)
+            .map_err(|error| invalid(format!("Could not parse {}: {error}", path.display())))?;
+        let mut generators = xml
+            .root_element()
+            .children()
+            .filter(|n| matches!(n.tag_name().name(), "producer" | "chain"))
+            .filter(|n| mlt_service(*n).is_some());
+        return match (generators.next(), generators.next()) {
+            (Some(generator), None) => classify_generator(generator, fps),
+            _ => Ok(None),
         };
-        if generators.next().is_some() {
-            return Ok(None);
-        }
-        return classify_generator(generator, fps);
     }
     classify_generator(producer, fps)
 }
 
 fn classify_generator(
-    producer: &Element,
+    producer: Element<'_>,
     fps: Fraction,
-) -> Result<Option<GeneratorSource>, Box<dyn Error + Send + Sync>> {
-    let service = producer
-        .property("mlt_service")
-        .or_else(|| producer.attribute("mlt_service"))
-        .unwrap_or_default();
-    Ok(match service {
+) -> Result<Option<GeneratorSource>, ImportError> {
+    Ok(match mlt_service(producer).unwrap_or_default() {
         "frei0r.test_pat_B" => Some(GeneratorSource::ColorBars),
         "noise" => Some(GeneratorSource::WhiteNoise),
         "count" => {
             let length = producer
                 .property("length")
-                .map(|value| math::parse_frame(value, fps).map_err(invalid))
+                .map(|v| math::parse_frame(v, fps).map_err(invalid))
                 .transpose()?
                 .or_else(|| {
                     producer
                         .attribute("out")
-                        .and_then(|value| math::parse_frame(value, fps).ok())
+                        .and_then(|v| math::parse_frame(v, fps).ok())
                         .and_then(|out| out.checked_add(1))
                 })
                 .ok_or_else(|| invalid("counter generator has no duration"))?;
@@ -891,8 +885,8 @@ fn classify_generator(
                 clock_background: producer.property("background").unwrap_or("clock") == "clock",
                 drop_frame: producer
                     .property("drop")
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .is_some_and(|value| value != 0),
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .is_some_and(|v| v != 0),
             }))
         }
         _ => None,
@@ -903,25 +897,20 @@ fn counter_visual(
     counter: CounterGenerator,
     canvas_size: CanvasSize,
     fps: Fraction,
-) -> Result<VideoItemContent, Box<dyn Error + Send + Sync>> {
-    let initial_position = counter_position(counter, 0)
+) -> Result<VideoItemContent, ImportError> {
+    let initial = counter_position(counter, 0)
         .ok_or_else(|| invalid("counter initial position overflowed"))?;
     let mut item = VideoItem::text_item(canvas_size, Time::ZERO, Time::ZERO);
     let VideoItemContent::Text(text) = &mut item.content else {
         unreachable!("text item constructor must create text content");
     };
-    text.text = TimelineValue::new_const(counter_text(counter, initial_position, fps)?);
-    text.text.expression = Some(TimelineExpression {
-        id: Uuid::new_v4(),
-        enabled: true,
-        source: counter_expression(counter),
-    });
+    text.text = TimelineValue::new_const(counter_text(counter, initial, fps)?);
+    text.text.expression = Some(TimelineExpression::new(counter_expression(counter), true));
     text.font_size = TimelineValue::new_const(
-        canvas_size
+        (canvas_size
             .height
             .saturating_mul(COUNTER_FONT_HEIGHT_PERCENT)
-            .checked_div(PERCENT)
-            .unwrap_or(0) as f32,
+            / PERCENT) as f32,
     );
     text.font_weight = TimelineValue::new_const(400.0);
     text.color = TimelineValue::new_const(Color::<u8>::BLACK);
@@ -950,34 +939,31 @@ fn counter_text(
     counter: CounterGenerator,
     position: i64,
     fps: Fraction,
-) -> Result<String, Box<dyn Error + Send + Sync>> {
+) -> Result<String, ImportError> {
     if matches!(counter.style, CounterStyle::Frames) {
         return Ok(position.to_string());
     }
-    let timecode = panko_core::smpte_timecode(position, fps, counter.drop_frame)
+    let tc = panko_core::smpte_timecode(position, fps, counter.drop_frame)
         .ok_or_else(|| invalid("could not format counter timecode"))?;
     Ok(match counter.style {
         CounterStyle::Frames => unreachable!(),
-        CounterStyle::Timecode => panko_core::format_smpte_timecode(timecode),
-        CounterStyle::Clock => format!(
-            "{:02}:{:02}:{:02}",
-            timecode.hours, timecode.minutes, timecode.seconds
-        ),
-        CounterStyle::Seconds => timecode.seconds.to_string(),
-        CounterStyle::SecondsPlusOne => (timecode.seconds + 1).to_string(),
+        CounterStyle::Timecode => panko_core::format_smpte_timecode(tc),
+        CounterStyle::Clock => format!("{:02}:{:02}:{:02}", tc.hours, tc.minutes, tc.seconds),
+        CounterStyle::Seconds => tc.seconds.to_string(),
+        CounterStyle::SecondsPlusOne => (tc.seconds + 1).to_string(),
     })
 }
 
 fn counter_expression(counter: CounterGenerator) -> String {
-    let position = if counter.direction == CounterDirection::Down {
+    let pos = if counter.direction == CounterDirection::Down {
         format!("{} - frame_index(time, fps)", counter.length - 1)
     } else {
         "frame_index(time, fps)".to_owned()
     };
-    let drop_frame = counter.drop_frame;
+    let drop = counter.drop_frame;
     let value = match counter.style {
         CounterStyle::Frames => "str(frame)".to_owned(),
-        CounterStyle::Timecode => format!("timecode(frame, fps, {drop_frame})"),
+        CounterStyle::Timecode => format!("timecode(frame, fps, {drop})"),
         style => {
             let text = match style {
                 CounterStyle::Clock => {
@@ -987,66 +973,40 @@ fn counter_expression(counter: CounterGenerator) -> String {
                 CounterStyle::SecondsPlusOne => "str(parts.seconds + 1)",
                 _ => unreachable!(),
             };
-            format!("let parts = timecode_parts(frame, fps, {drop_frame})\n{text}")
+            format!("let parts = timecode_parts(frame, fps, {drop})\n{text}")
         }
     };
-    format!("let frame = {position}\n{value}")
+    format!("let frame = {pos}\n{value}")
 }
 
-fn sequence_by_uuid(root: &Element, uuid: Uuid) -> Option<&Element> {
-    root.children_named("tractor").find(|tractor| {
-        tractor
-            .property("kdenlive:uuid")
-            .and_then(|value| parse_uuid(value).ok())
-            == Some(uuid)
-    })
+fn sequence_by_uuid<'a>(root: Element<'a>, uuid: Uuid) -> Option<Element<'a>> {
+    xml::children(root, "tractor")
+        .find(|t| t.property("kdenlive:uuid").and_then(|v| parse_uuid(v).ok()) == Some(uuid))
 }
 
-fn sequence_duration(
-    tractor: &Element,
-    fps: Fraction,
-) -> Result<i64, Box<dyn Error + Send + Sync>> {
-    if let Some(duration) = tractor.property("kdenlive:maxduration") {
-        return math::parse_frame(duration, fps).map_err(invalid);
+fn sequence_duration(tractor: Element<'_>, fps: Fraction) -> Result<i64, ImportError> {
+    match tractor.property("kdenlive:maxduration") {
+        Some(d) => math::parse_frame(d, fps).map_err(invalid),
+        None => element_duration(tractor, fps),
     }
-    element_duration(tractor, fps)
 }
 
-fn element_duration(node: &Element, fps: Fraction) -> Result<i64, Box<dyn Error + Send + Sync>> {
+fn element_duration(node: Element<'_>, fps: Fraction) -> Result<i64, ImportError> {
     if let Some(length) = node.attribute("length") {
         return math::parse_frame(length, fps).map_err(invalid);
     }
     let start = math::parse_frame(node.attribute("in").unwrap_or("0"), fps).map_err(invalid)?;
-    let end_value = node
+    let out = node
         .attribute("out")
         .ok_or_else(|| invalid("timeline element has no out point"))?;
-    let end = math::parse_frame(end_value, fps).map_err(invalid)?;
-    Ok(end - start + 1)
+    Ok(math::parse_frame(out, fps).map_err(invalid)? - start + 1)
 }
 
-fn entry_in(entry: &Element, fps: Fraction) -> Result<i64, Box<dyn Error + Send + Sync>> {
+fn entry_in(entry: Element<'_>, fps: Fraction) -> Result<i64, ImportError> {
     math::parse_frame(entry.attribute("in").unwrap_or("0"), fps).map_err(invalid)
 }
 
-fn frame_time(frame: i64, fps: Fraction) -> Time {
-    source_time(frame, Fraction::from(1_u64), fps)
-}
-
-fn source_time(frame: i64, speed: Fraction, fps: Fraction) -> Time {
-    let magnitude = Fraction::from(frame.unsigned_abs()) * speed / fps;
-    Time {
-        seconds: if frame < 0 { -magnitude } else { magnitude },
-    }
-}
-
-fn parse_fraction(value: &str) -> Result<Fraction, Box<dyn Error + Send + Sync>> {
-    value
-        .trim()
-        .parse::<Fraction>()
-        .map_err(|error| invalid(error.to_string()))
-}
-
-fn parse_mlt_color(value: &str) -> Result<Color<u8>, Box<dyn Error + Send + Sync>> {
+fn parse_mlt_color(value: &str) -> Result<Color<u8>, ImportError> {
     let hex = value
         .trim()
         .trim_start_matches("0x")
@@ -1054,25 +1014,15 @@ fn parse_mlt_color(value: &str) -> Result<Color<u8>, Box<dyn Error + Send + Sync
     if hex.len() != 8 {
         return Err(invalid("MLT color must contain RGBA bytes"));
     }
-    Ok(Color::<u8>::from_rgba(
-        u8::from_str_radix(&hex[0..2], 16)?,
-        u8::from_str_radix(&hex[2..4], 16)?,
-        u8::from_str_radix(&hex[4..6], 16)?,
-        u8::from_str_radix(&hex[6..8], 16)?,
-    ))
+    let [r, g, b, a] = u32::from_str_radix(hex, 16)?.to_be_bytes();
+    Ok(Color::<u8>::from_rgba(r, g, b, a))
 }
 
-fn parse_uuid(value: &str) -> Result<Uuid, Box<dyn Error + Send + Sync>> {
+fn parse_uuid(value: &str) -> Result<Uuid, ImportError> {
     Ok(Uuid::parse_str(value.trim_matches(['{', '}']))?)
 }
 
-fn property_u32(element: &Element, names: &[&str]) -> Option<u32> {
-    names
-        .iter()
-        .find_map(|name| element.property(name).and_then(|value| value.parse().ok()))
-}
-
-fn positive_u64(value: Option<&str>, name: &str) -> Result<u64, Box<dyn Error + Send + Sync>> {
+fn positive_u64(value: Option<&str>, name: &str) -> Result<u64, ImportError> {
     let value = value
         .ok_or_else(|| invalid(format!("missing {name}")))?
         .parse::<u64>()?;
@@ -1082,12 +1032,7 @@ fn positive_u64(value: Option<&str>, name: &str) -> Result<u64, Box<dyn Error + 
     Ok(value)
 }
 
-fn positive_u32(value: Option<&str>, name: &str) -> Result<u32, Box<dyn Error + Send + Sync>> {
-    let value = positive_u64(value, name)?;
-    Ok(value.try_into()?)
-}
-
-fn invalid(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
+fn invalid(message: impl Into<String>) -> ImportError {
     Box::new(io::Error::new(io::ErrorKind::InvalidData, message.into()))
 }
 

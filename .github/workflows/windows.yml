@@ -1,15 +1,15 @@
-name: Windows Dev build
+name: Windows build
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     paths:
       - ".github/workflows/windows.yml"
       - ".github/workflows/publish-zip.yml"
       - ".github/actions/cache-cargo/**"
       - ".github/actions/release-cache/**"
       - ".github/actions/setup-windows/**"
-      - ".github/scripts/publish-prerelease.sh"
+      - ".github/scripts/**"
       - "packaging/windows/**"
       - "packaging/windows-ffmpeg.py"
       - "packaging/native_sources.py"
@@ -19,12 +19,12 @@ on:
       - "core/**"
       - "editor/**"
       - "external/**"
+      - "packaging/winit.py"
       - "vendor/**"
       - "Cargo.lock"
       - "Cargo.toml"
       - "Makefile"
       - "rust-toolchain.toml"
-      - "!editor/crates/ebi/crates/ebi-presenter/**"
       - "!editor/crates/ika/crates/ika-video/src/browser.rs"
       - "!editor/crates/ebi/crates/ebi-web/**"
       - "!editor/crates/ebi/editors/**"
@@ -43,6 +43,8 @@ permissions:
 
 env:
   TZ: UTC
+  SHRIMPLY_RELEASE_CHANNEL: ${{ github.ref == 'refs/heads/main' && 'tumbleweed' || 'dev' }}
+  ARTIFACT_NAME: ${{ github.ref == 'refs/heads/main' && 'shrimply-windows-x86_64' || 'shrimply-dev-windows-x86_64' }}
 
 jobs:
   build:
@@ -74,30 +76,30 @@ jobs:
 
       - name: Package portable application
         shell: powershell
-        env:
-          SHRIMPLY_DEV_BUILD: "1"
         run: make windows-package
 
-      - name: Verify the packaged Dev version
+      - name: Verify the portable application
         shell: powershell
+        working-directory: dist/${{ env.ARTIFACT_NAME }}
         run: |
-          if (!(Test-Path .\dist\shrimply-windows-x86_64\shrimply-red-worker.exe)) {
-            throw "The Windows package is missing the RED decoder worker"
+          foreach ($file in "shrimply-red-worker.exe", "shrimply-braw-worker.exe", "resources/manim-worker/uv.lock") {
+            if (!(Test-Path $file -PathType Leaf)) { throw "The Windows package is missing $file" }
           }
-          if (!(Test-Path .\dist\shrimply-windows-x86_64\shrimply-braw-worker.exe)) {
-            throw "The Windows package is missing the Blackmagic RAW decoder worker"
+          if (Test-Path .\uv.exe) {
+            throw "Manim should provision uv on demand"
           }
-          $version = & .\dist\shrimply-windows-x86_64\shrimply.exe --version
+          $version = & .\shrimply.exe --version
           $hash = $env:GITHUB_SHA.Substring(0, 7)
-          if ($LASTEXITCODE -ne 0 -or $version -notmatch "^shrimply dev-.+-\($hash\)$") {
+          $channel = $env:SHRIMPLY_RELEASE_CHANNEL
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch "^shrimply $channel-.+-\($hash\)$") {
             throw "Unexpected Shrimply version: $version"
           }
 
       - name: Upload portable ZIP
         uses: actions/upload-artifact@v7
         with:
-          name: shrimply-windows-x86_64
-          path: dist/shrimply-windows-x86_64.zip
+          name: ${{ env.ARTIFACT_NAME }}
+          path: dist/${{ env.ARTIFACT_NAME }}.zip
           if-no-files-found: error
 
       - name: Upload build diagnostics
@@ -115,5 +117,7 @@ jobs:
     uses: ./.github/workflows/publish-zip.yml
     permissions:
       contents: write
+      pull-requests: read
     with:
-      artifact: shrimply-windows-x86_64
+      artifact: ${{ github.ref == 'refs/heads/main' && 'shrimply-windows-x86_64' || 'shrimply-dev-windows-x86_64' }}
+      channel: ${{ github.ref == 'refs/heads/main' && 'tumbleweed' || 'dev' }}

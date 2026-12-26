@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Project, atomic_file, decode_shrimp, encode_shrimp, is_project_path};
+use super::{Project, atomic_file, decode_shrimp, encode_shrimp, is_snapshot_path};
 
 const SNAPSHOT_LIMIT: usize = 20;
 
@@ -14,7 +14,10 @@ pub fn create_project_file(path: &Path, project: &Project) -> Result<(), String>
 pub fn create_new_project_file(path: &Path, project: &Project) -> Result<(), String> {
     let bytes = encode_project(path, project)?;
     atomic_file::create(path, &bytes)
-        .map_err(|error| format!("could not create {}: {error}", path.display()))
+        .map_err(|error| format!("could not create {}: {error}", path.display()))?;
+    #[cfg(target_os = "android")]
+    super::publish_document(path)?;
+    Ok(())
 }
 
 pub(super) fn read_project(path: &Path) -> Result<(Project, String), String> {
@@ -30,11 +33,14 @@ pub(super) fn read_project(path: &Path) -> Result<(Project, String), String> {
 
 pub(super) fn write_project(path: &Path, project: &Project) -> Result<String, String> {
     let bytes = encode_project(path, project)?;
-    write_checkpoint(path, &bytes)
+    let digest = write_checkpoint(path, &bytes)?;
+    #[cfg(target_os = "android")]
+    super::publish_document(path)?;
+    Ok(digest)
 }
 
 pub(super) fn encode_project(path: &Path, project: &Project) -> Result<Vec<u8>, String> {
-    if !is_project_path(path) {
+    if !is_snapshot_path(path) {
         return Err("projects can only be saved as .shrimp files".into());
     }
     encode_shrimp(&project_for_storage(path, project)?)
@@ -73,7 +79,7 @@ pub(super) fn write_snapshot(path: &Path, project: &Project) -> Result<PathBuf, 
     Ok(snapshot)
 }
 
-fn project_for_storage(path: &Path, project: &Project) -> Result<Project, String> {
+pub fn project_for_storage(path: &Path, project: &Project) -> Result<Project, String> {
     let mut project = project.clone();
     project.ensure_ids();
     project.index_assets()?;

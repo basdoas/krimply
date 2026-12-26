@@ -1,52 +1,34 @@
 //! Pure raster memoization uses the shared byte/entry-bounded resource cache.
 use super::*;
-use std::sync::{
-    Mutex, OnceLock,
-    atomic::{AtomicU64, Ordering},
-};
-const MAX_ENTRIES: usize = 1024;
-const ENTRY_BYTES: usize = 512;
-type Cache = crate::cache::Cache<String, super::Texture>;
+use crate::cache::SharedCache;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CACHE: SharedCache<String, Texture> = SharedCache::new(MAX_BYTES, 1024);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static RASTERIZATIONS: AtomicU64 = AtomicU64::new(0);
-fn cache() -> &'static Mutex<Cache> {
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Cache::new(MAX_BYTES, MAX_ENTRIES)))
-}
+
 pub(super) fn key(operation: Op, args: &Arguments) -> Result<String, String> {
     let value = Value::Record(args.clone());
-    let mut writer = shrimply_resource_pipeline::fingerprint::Writer::default();
-    serde_json::to_writer(
-        &mut writer,
-        &(operation, crate::value_key::ValueKey(&value)),
-    )
-    .map_err(|error| format!("texture cache key: {error}"))?;
-    Ok(writer.finish())
+    crate::digest_json(&(operation, crate::value_key::ValueKey(&value)))
+        .map_err(|e| format!("texture cache key: {e}"))
 }
-pub(super) fn get(key: &String) -> Option<Arc<super::Texture>> {
-    let value = cache()
-        .lock()
-        .expect("texture resource cache poisoned")
-        .get(key);
-    if value.is_some() {
+
+pub(super) fn get(key: &String) -> Option<Arc<Texture>> {
+    CACHE.get(key).inspect(|_| {
         HITS.fetch_add(1, Ordering::Relaxed);
-    }
-    value
+    })
 }
-pub(super) fn publish(key: String, texture: Arc<super::Texture>) -> Arc<super::Texture> {
+
+pub(super) fn publish(key: String, texture: Arc<Texture>) -> Arc<Texture> {
     RASTERIZATIONS.fetch_add(1, Ordering::Relaxed);
-    let mut cache = cache().lock().expect("texture resource cache poisoned");
-    if let Some(existing) = cache.get(&key) {
-        return existing;
-    }
     let bytes = texture
         .pixels()
         .len()
         .saturating_add(std::mem::size_of_val(texture.as_ref()))
-        .saturating_add(ENTRY_BYTES);
-    cache.insert(key, texture.clone(), bytes);
-    texture
+        .saturating_add(512);
+    CACHE.insert(key, texture, bytes)
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct CacheStats {
     pub bytes: usize,
@@ -54,11 +36,9 @@ pub struct CacheStats {
     pub hits: u64,
     pub rasterizations: u64,
 }
+
 pub fn cache_stats() -> CacheStats {
-    let (bytes, entries) = cache()
-        .lock()
-        .expect("texture resource cache poisoned")
-        .usage();
+    let (bytes, entries) = CACHE.usage();
     CacheStats {
         bytes,
         entries,
@@ -66,10 +46,8 @@ pub fn cache_stats() -> CacheStats {
         rasterizations: RASTERIZATIONS.load(Ordering::Relaxed),
     }
 }
+
 #[cfg(test)]
 pub(super) fn clear() {
-    cache()
-        .lock()
-        .expect("texture resource cache poisoned")
-        .clear();
+    CACHE.clear();
 }

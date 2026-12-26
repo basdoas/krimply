@@ -1,6 +1,6 @@
 //! Compact execution winners; repeated clocks never expand into individual cycles.
 use super::{Fraction, TimeMapEntry, math};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, mem::size_of, sync::Arc};
 
 type Key = (usize, usize);
 type Events<T, P = usize> = BTreeMap<P, Vec<(bool, T)>>;
@@ -21,6 +21,7 @@ struct Clock {
     phases: Runs<usize, Fraction>,
     points: BTreeMap<Fraction, Key>,
 }
+
 #[derive(Clone, Default)]
 struct Runs<T, P = usize> {
     starts: Vec<P>,
@@ -29,16 +30,17 @@ struct Runs<T, P = usize> {
 impl<T, P: Ord> Runs<T, P> {
     fn get(&self, frame: P) -> Option<&T> {
         self.starts
-            .partition_point(|start| *start <= frame)
+            .partition_point(|s| *s <= frame)
             .checked_sub(1)
-            .map(|index| &self.values[index])
+            .map(|i| &self.values[i])
     }
 }
+
 impl Default for Index {
     fn default() -> Self {
         Self {
             count: Some(0),
-            rate: Fraction::from(0),
+            rate: 0.into(),
             dense: Arc::default(),
             base: Runs::default(),
             clocks: Vec::new(),
@@ -46,52 +48,47 @@ impl Default for Index {
         }
     }
 }
+
 impl Index {
     pub(super) fn count(&self) -> Option<usize> {
         self.count
     }
+
     pub(super) fn at<'a>(
         &'a self,
         frame: usize,
         entries: &'a imbl::Vector<Arc<TimeMapEntry>>,
     ) -> Option<&'a TimeMapEntry> {
-        if self.count.is_some_and(|count| frame >= count) {
+        if self.count.is_some_and(|c| frame >= c) {
             return None;
         }
         if !self.dense.is_empty() {
             return self.dense[frame].as_deref();
         }
         let time = math::arithmetic("/", Fraction::from(frame as u64), self.rate).ok()?;
-        let mut winner = self
-            .base
-            .get(frame)
-            .copied()
-            .filter(|index| *index != MISSING);
-        if let Some(active) = self.active.get(frame) {
-            for index in active {
-                let clock = &self.clocks[*index];
-                if time < clock.cycle.start() || clock.cycle.until().is_some_and(|end| time > end) {
-                    continue;
-                }
-                let phase = clock.cycle.time(time).ok()?;
-                for candidate in [
-                    clock.phases.get(phase).copied(),
-                    clock.points.get(&phase).map(|key| key.0),
-                ]
-                .into_iter()
-                .flatten()
-                .filter(|index| *index != MISSING)
-                {
-                    if winner.is_none_or(|previous| {
-                        key(&entries[candidate], candidate) > key(&entries[previous], previous)
-                    }) {
-                        winner = Some(candidate);
-                    }
+        let mut winner = self.base.get(frame).copied().filter(|&i| i != MISSING);
+        for &index in self.active.get(frame).into_iter().flatten() {
+            let clock = &self.clocks[index];
+            if time < clock.cycle.start() || clock.cycle.until().is_some_and(|e| time > e) {
+                continue;
+            }
+            let phase = clock.cycle.time(time).ok()?;
+            for cand in [
+                clock.phases.get(phase).copied(),
+                clock.points.get(&phase).map(|k| k.0),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&i| i != MISSING)
+            {
+                if winner.is_none_or(|prev| key(&entries[cand], cand) > key(&entries[prev], prev)) {
+                    winner = Some(cand);
                 }
             }
         }
         entries.get(winner?).map(AsRef::as_ref)
     }
+
     pub(super) fn build(
         entries: &imbl::Vector<Arc<TimeMapEntry>>,
         count: Option<usize>,
@@ -115,8 +112,8 @@ impl Index {
             if let Some(cycle) = entry.clock.as_deref() {
                 let group = event_index
                     .groups()
-                    .binary_search_by_key(&(cycle.start(), cycle.end(), cycle.until()), |group| {
-                        (group.start, group.end, group.until)
+                    .binary_search_by_key(&(cycle.start(), cycle.end(), cycle.until()), |g| {
+                        (g.start, g.end, g.until)
                     })
                     .map_err(
                         |_| "time map source clock is absent from its canonical event index",
@@ -130,16 +127,12 @@ impl Index {
                         .and_modify(|old| *old = (*old).max(key(entry, index)))
                         .or_insert(key(entry, index));
                 } else {
-                    groups[group]
-                        .1
-                        .entry(entry.start)
-                        .or_default()
-                        .push((true, key(entry, index)));
-                    groups[group]
-                        .1
-                        .entry(end)
-                        .or_default()
-                        .push((false, key(entry, index)));
+                    push_span(
+                        &mut groups[group].1,
+                        entry.start,
+                        Some(end),
+                        key(entry, index),
+                    );
                 }
             } else {
                 add(&mut base, entry, rate, index)?;
@@ -150,28 +143,23 @@ impl Index {
         let mut active = Events::new();
         for (cycle, events, points) in groups {
             let cycle = cycle.ok_or("time map event clock has no source provenance")?;
-            let index = clocks.len();
             let start = frame_at(cycle.start(), rate)?;
             let end = cycle
                 .until()
-                .map(|end| frame_at(end, rate))
+                .map(|e| frame_at(e, rate))
                 .transpose()?
-                .map(|end| end.saturating_add(1));
-            let end = match (end, count) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if end.is_none_or(|end| start < end) {
-                active.entry(start).or_default().push((true, index));
-                if let Some(end) = end {
-                    active.entry(end).or_default().push((false, index));
-                }
+                .map(|e| e.saturating_add(1))
+                .into_iter()
+                .chain(count)
+                .min();
+            if end.is_none_or(|e| start < e) {
+                push_span(&mut active, start, end, clocks.len());
             }
             charge(
                 &mut budget,
-                points.len().saturating_mul(
-                    std::mem::size_of::<(Fraction, Key)>() + 4 * std::mem::size_of::<usize>(),
-                ),
+                points
+                    .len()
+                    .saturating_mul(size_of::<(Fraction, Key)>() + 4 * size_of::<usize>()),
             )?;
             clocks.push(Clock {
                 cycle,
@@ -181,17 +169,11 @@ impl Index {
         }
         charge(
             &mut budget,
-            clocks
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Clock>()),
+            clocks.capacity().saturating_mul(size_of::<Clock>()),
         )?;
-        let active = sweep(
-            active,
-            count,
-            &mut budget,
-            |set| set.clone(),
-            |set| set.len().saturating_mul(std::mem::size_of::<usize>() * 4),
-        )?;
+        let active = sweep(active, count, &mut budget, Clone::clone, |s| {
+            s.len().saturating_mul(size_of::<usize>() * 4)
+        })?;
         let mut index = Self {
             count,
             rate,
@@ -201,31 +183,35 @@ impl Index {
             active,
         };
         // Small timelines retain direct frame lookup. Large timelines retain only event runs.
-        let dense_bytes = count
-            .and_then(|count| count.checked_mul(std::mem::size_of::<Option<Arc<TimeMapEntry>>>()));
-        if let Some(count) = count
-            .filter(|_| index.clocks.is_empty() && dense_bytes.is_some_and(|bytes| bytes <= budget))
+        let dense_bytes = count.and_then(|c| c.checked_mul(size_of::<Option<Arc<TimeMapEntry>>>()));
+        if let Some(count) =
+            count.filter(|_| index.clocks.is_empty() && dense_bytes.is_some_and(|b| b <= budget))
         {
             let mut dense = vec![None; count];
             for (run, start) in index.base.starts.iter().copied().enumerate() {
                 let end = index.base.starts.get(run + 1).copied().unwrap_or(count);
-                let winner = index.base.values[run];
-                dense[start..end].fill((winner != MISSING).then(|| entries[winner].clone()));
+                let w = index.base.values[run];
+                dense[start..end].fill((w != MISSING).then(|| entries[w].clone()));
             }
-            index.dense = dense.into();
-            index.base = Runs::default();
-            index.clocks.clear();
-            index.active = Runs::default();
+            (index.dense, index.base, index.active) =
+                (dense.into(), Runs::default(), Runs::default());
         }
         Ok(index)
     }
 }
+
 fn key(entry: &TimeMapEntry, index: usize) -> Key {
     (index, entry.statement)
 }
 fn frame_at(time: Fraction, rate: Fraction) -> Result<usize, String> {
     usize::try_from(math::frame_count(time, rate)?)
         .map_err(|_| "time map frame exceeds address space".into())
+}
+fn push_span<T: Copy, P: Ord>(events: &mut Events<T, P>, start: P, end: Option<P>, item: T) {
+    events.entry(start).or_default().push((true, item));
+    if let Some(end) = end {
+        events.entry(end).or_default().push((false, item));
+    }
 }
 fn add(
     events: &mut Events<Key>,
@@ -234,30 +220,23 @@ fn add(
     index: usize,
 ) -> Result<(), String> {
     let start = frame_at(entry.start, rate)?;
-    let Some(end) = entry.end else {
-        events
-            .entry(start)
-            .or_default()
-            .push((true, key(entry, index)));
-        return Ok(());
-    };
-    let mut end_frame = frame_at(end, rate)?;
-    if entry.start == end {
-        if math::arithmetic("/", Fraction::from(start as u64), rate)? != entry.start {
-            return Ok(());
+    let end = match entry.end {
+        None => None,
+        Some(end) if entry.start == end => {
+            if math::arithmetic("/", Fraction::from(start as u64), rate)? != entry.start {
+                return Ok(());
+            }
+            Some(start.checked_add(1).ok_or("time map boundary overflow")?)
         }
-        end_frame = start.checked_add(1).ok_or("time map boundary overflow")?;
-    }
-    if end_frame > start {
-        events
-            .entry(start)
-            .or_default()
-            .push((true, key(entry, index)));
-        events
-            .entry(end_frame)
-            .or_default()
-            .push((false, key(entry, index)));
-    }
+        Some(end) => {
+            let end_frame = frame_at(end, rate)?;
+            if end_frame <= start {
+                return Ok(());
+            }
+            Some(end_frame)
+        }
+    };
+    push_span(events, start, end, key(entry, index));
     Ok(())
 }
 fn winners<P: Ord + Copy>(
@@ -269,7 +248,7 @@ fn winners<P: Ord + Copy>(
         events,
         count,
         budget,
-        |set| set.iter().next_back().map_or(MISSING, |key| key.0),
+        |s| s.iter().next_back().map_or(MISSING, |k| k.0),
         |_| 0,
     )
 }
@@ -286,21 +265,20 @@ fn sweep<K: Ord + Copy, V: PartialEq, P: Ord + Copy>(
         values: Vec::new(),
     };
     for (frame, changes) in events {
-        if count.is_some_and(|count| frame >= count) {
+        if count.is_some_and(|c| frame >= c) {
             break;
         }
-        for (_, key) in changes.iter().filter(|(add, _)| !*add) {
-            active.remove(key);
+        for (_, k) in changes.iter().filter(|(a, _)| !*a) {
+            active.remove(k);
         }
-        for (_, key) in changes.into_iter().filter(|(add, _)| *add) {
-            active.insert(key);
+        for (_, k) in changes.into_iter().filter(|(a, _)| *a) {
+            active.insert(k);
         }
         let current = value(&active);
         if runs.values.last() != Some(&current) {
             charge(
                 budget,
-                (if runs.values.is_empty() { 4 } else { 2 })
-                    * (std::mem::size_of::<P>() + std::mem::size_of::<V>())
+                (if runs.values.is_empty() { 4 } else { 2 }) * (size_of::<P>() + size_of::<V>())
                     + extra(&active),
             )?;
             runs.starts.push(frame);
@@ -310,6 +288,6 @@ fn sweep<K: Ord + Copy, V: PartialEq, P: Ord + Copy>(
     Ok(runs)
 }
 fn charge(budget: &mut usize, bytes: usize) -> Result<(), String> {
-    *budget=budget.checked_sub(bytes).ok_or("time map execution index exceeds its byte budget; reduce concurrent source events or increase the host's time-map limit")?;
+    *budget = budget.checked_sub(bytes).ok_or("time map execution index exceeds its byte budget; reduce concurrent source events or increase the host's time-map limit")?;
     Ok(())
 }

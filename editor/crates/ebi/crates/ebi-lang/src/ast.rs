@@ -10,6 +10,8 @@ pub struct Module {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Statement {
+    #[serde(default)]
+    pub exported: bool,
     pub kind: StatementKind,
     pub span: Span,
     /// Exact identifier location for editor navigation and inferred-type hints.
@@ -252,87 +254,92 @@ impl Expr {
             span,
         }
     }
-    pub fn visit<'a>(&'a self, visitor: &mut impl FnMut(&'a Expr)) {
+    pub(crate) fn name(name: impl Into<String>, span: Span) -> Self {
+        Self::new(ExprKind::Name(name.into()), span)
+    }
+    pub(crate) fn string(value: impl Into<String>, span: Span) -> Self {
+        Self::new(ExprKind::String(value.into()), span)
+    }
+    pub(crate) fn list(items: Vec<Expr>, span: Span) -> Self {
+        Self::new(ExprKind::List(items), span)
+    }
+    pub(crate) fn call(callee: Expr, args: CallArguments, span: Span) -> Self {
+        Self::new(
+            ExprKind::Call {
+                callee: Box::new(callee),
+                types: Vec::new(),
+                args,
+                markup: None,
+            },
+            span,
+        )
+    }
+    pub fn visit<'a>(&'a self, visitor: &mut (impl FnMut(&'a Expr) + ?Sized)) {
         self.visit_while(&mut |expr| {
             visitor(expr);
             true
         });
     }
     pub fn visit_while<'a>(&'a self, visitor: &mut impl FnMut(&'a Expr) -> bool) {
-        self.visit_while_mode(visitor, true);
-    }
-    fn visit_while_mode<'a>(&'a self, visitor: &mut impl FnMut(&'a Expr) -> bool, _jobs: bool) {
         if !visitor(self) {
             return;
         }
         match &self.kind {
             ExprKind::Unary(_, value)
             | ExprKind::Member(value, _)
-            | ExprKind::Reflect { value, .. } => value.visit_while_mode(visitor, _jobs),
+            | ExprKind::Reflect { value, .. } => value.visit_while(visitor),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-                a.visit_while_mode(visitor, _jobs);
-                b.visit_while_mode(visitor, _jobs);
+                a.visit_while(visitor);
+                b.visit_while(visitor);
             }
             ExprKind::Conditional { condition, yes, no } => {
                 for value in [condition, yes, no] {
-                    value.visit_while_mode(visitor, _jobs);
+                    value.visit_while(visitor);
                 }
             }
             ExprKind::Call { callee, args, .. } => {
-                callee.visit_while_mode(visitor, _jobs);
+                callee.visit_while(visitor);
                 for (_, value) in args.iter() {
-                    value.visit_while_mode(visitor, _jobs);
+                    value.visit_while(visitor);
                 }
             }
             ExprKind::Template(parts) => {
                 for part in parts {
                     if let ebi_core::TemplatePart::Hole { value, format, .. } = part {
-                        value.visit_while_mode(visitor, _jobs);
+                        value.visit_while(visitor);
                         if let Some(format) = format {
-                            format.visit_while_mode(visitor, _jobs)
+                            format.visit_while(visitor);
                         }
                     }
                 }
             }
             ExprKind::List(values) => {
                 for value in values {
-                    value.visit_while_mode(visitor, _jobs)
+                    value.visit_while(visitor);
                 }
             }
             ExprKind::Record(values) => {
                 for (_, value) in values {
-                    value.visit_while_mode(visitor, _jobs)
+                    value.visit_while(visitor);
                 }
             }
             ExprKind::Dict(values) => {
                 for (key, value) in values {
-                    key.visit_while_mode(visitor, _jobs);
-                    value.visit_while_mode(visitor, _jobs);
+                    key.visit_while(visitor);
+                    value.visit_while(visitor);
                 }
             }
             _ => {}
         }
     }
-    /// Visit syntax inside function values as well as executable expressions.
-    pub fn visit_all<'a>(&'a self, visitor: &mut dyn FnMut(&'a Expr)) {
-        self.visit_mode(visitor, true, true);
-    }
-    fn visit_mode<'a>(
-        &'a self,
-        visitor: &mut dyn FnMut(&'a Expr),
-        definitions: bool,
-        nested: bool,
-    ) {
-        self.visit_while_mode(
-            &mut |expr| {
-                visitor(expr);
-                if definitions && let ExprKind::Function(declaration) = &expr.kind {
-                    declaration.walk_expressions(visitor, true, true);
-                }
-                true
-            },
-            nested,
-        );
+    fn visit_mode<'a>(&'a self, visitor: &mut dyn FnMut(&'a Expr), definitions: bool) {
+        self.visit_while(&mut |expr| {
+            visitor(expr);
+            if definitions && let ExprKind::Function(declaration) = &expr.kind {
+                declaration.walk_expressions(visitor, true, true);
+            }
+            true
+        });
     }
     pub fn qualified_name(&self) -> Option<String> {
         match &self.kind {
@@ -341,22 +348,6 @@ impl Expr {
             _ => None,
         }
     }
-}
-/// Value dependencies preserve member paths across imported module boundaries.
-pub fn value_references(expr: &Expr, names: &mut std::collections::BTreeSet<String>) {
-    expr.visit_while(&mut |node| {
-        if let ExprKind::Function(declaration) = &node.kind {
-            function_references(declaration, names);
-            return false;
-        }
-        if matches!(node.kind, ExprKind::Name(_) | ExprKind::Member(..))
-            && let Some(name) = node.qualified_name()
-        {
-            names.insert(name);
-            return false;
-        }
-        true
-    });
 }
 pub fn referenced_names(expr: &Expr, names: &mut std::collections::BTreeSet<String>) {
     expr.visit(&mut |node| {
@@ -367,33 +358,53 @@ pub fn referenced_names(expr: &Expr, names: &mut std::collections::BTreeSet<Stri
         }
     });
 }
+pub(crate) fn span_key(span: Span) -> (usize, usize) {
+    (span.start, span.end)
+}
+
 impl Statement {
-    /// Visit every declaration and executable statement, including function bodies.
-    pub fn visit<'a>(&'a self, visitor: &mut impl FnMut(&'a Statement)) {
-        visitor(self);
+    pub(crate) fn try_visit_child_blocks<'a, E>(
+        &'a self,
+        mut visitor: impl FnMut(&'a [Statement]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut err = None;
+        self.visit_child_blocks(|body| {
+            if err.is_none()
+                && let Err(e) = visitor(body)
+            {
+                err = Some(e);
+            }
+        });
+        err.map_or(Ok(()), Err)
+    }
+    pub(crate) fn visit_child_blocks<'a>(&'a self, mut visitor: impl FnMut(&'a [Statement])) {
         match &self.kind {
             StatementKind::Function { body, .. }
             | StatementKind::For { body, .. }
-            | StatementKind::Repeat { body, .. } => {
-                for statement in body {
-                    statement.visit(visitor);
-                }
-            }
+            | StatementKind::Repeat { body, .. } => visitor(body),
             StatementKind::If { yes, no, .. } => {
-                for statement in yes.iter().chain(no) {
-                    statement.visit(visitor);
-                }
+                visitor(yes);
+                visitor(no);
             }
             StatementKind::Match { cases, .. } => {
-                for statement in cases.iter().flat_map(|case| &case.body) {
-                    statement.visit(visitor);
+                for case in cases {
+                    visitor(&case.body);
                 }
             }
             _ => {}
         }
     }
+    /// Visit every declaration and executable statement, including function bodies.
+    pub fn visit<'a>(&'a self, visitor: &mut impl FnMut(&'a Statement)) {
+        visitor(self);
+        self.visit_child_blocks(|block| {
+            for statement in block {
+                statement.visit(visitor);
+            }
+        });
+    }
     /// Visit executable expressions, excluding nested function declarations.
-    pub fn visit_expressions<'a>(&'a self, visitor: &mut impl FnMut(&'a Expr)) {
+    pub fn visit_expressions<'a>(&'a self, visitor: &mut dyn FnMut(&'a Expr)) {
         self.walk_expressions(visitor, false, true);
     }
     /// Visit all expression syntax, including named and anonymous function bodies.
@@ -414,57 +425,30 @@ impl Statement {
             StatementKind::Bind { value, .. }
             | StatementKind::Assign { value, .. }
             | StatementKind::Expr(value)
-            | StatementKind::Return(Some(value)) => value.visit_mode(visitor, definitions, nested),
-            StatementKind::Return(None) => {}
-            StatementKind::If { condition, yes, no } => {
-                condition.visit_mode(visitor, definitions, nested);
-                for statement in yes.iter().chain(no) {
-                    if nested {
-                        statement.walk_expressions(visitor, definitions, true);
-                    }
-                }
+            | StatementKind::Return(Some(value))
+            | StatementKind::If {
+                condition: value, ..
             }
-            StatementKind::For { iterable, body, .. } => {
-                iterable.visit_mode(visitor, definitions, nested);
-                for statement in body {
-                    if nested {
-                        statement.walk_expressions(visitor, definitions, true);
-                    }
-                }
+            | StatementKind::For {
+                iterable: value, ..
             }
-            StatementKind::Repeat { count, body } => {
-                count.visit_mode(visitor, definitions, nested);
-                for statement in body {
-                    if nested {
-                        statement.walk_expressions(visitor, definitions, true);
-                    }
-                }
-            }
-            StatementKind::Match { value, cases } => {
-                value.visit_mode(visitor, definitions, nested);
-                for case in cases {
-                    for statement in &case.body {
-                        if nested {
-                            statement.walk_expressions(visitor, definitions, true);
-                        }
-                    }
-                }
-            }
-            StatementKind::Function {
-                parameters, body, ..
-            } if definitions => {
+            | StatementKind::Repeat { count: value, .. }
+            | StatementKind::Match { value, .. } => value.visit_mode(visitor, definitions),
+            StatementKind::Function { parameters, .. } if definitions => {
                 for parameter in parameters {
                     if let Some(default) = &parameter.default {
-                        default.visit_mode(visitor, true, nested);
-                    }
-                }
-                for statement in body {
-                    if nested {
-                        statement.walk_expressions(visitor, true, true);
+                        default.visit_mode(visitor, true);
                     }
                 }
             }
             _ => {}
+        }
+        if nested && (definitions || !matches!(self.kind, StatementKind::Function { .. })) {
+            self.visit_child_blocks(|block| {
+                for statement in block {
+                    statement.walk_expressions(visitor, definitions, true);
+                }
+            });
         }
     }
 }
@@ -486,13 +470,7 @@ pub fn function_references(
                 names.insert(name.clone());
             }
         });
-        statement.visit_expressions(&mut |expr| {
-            if let ExprKind::Function(declaration) = &expr.kind {
-                function_references(declaration, names);
-            } else if let ExprKind::Name(name) = &expr.kind {
-                names.insert(name.clone());
-            }
-        });
+        statement.visit_expressions(&mut |expr| referenced_names(expr, names));
     }
     for parameter in parameters {
         names.remove(&parameter.name);

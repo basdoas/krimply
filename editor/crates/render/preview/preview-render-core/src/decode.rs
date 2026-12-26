@@ -1,11 +1,12 @@
-use ffmpeg_next::{self as ffmpeg, util::format::pixel::Pixel};
+use ffmpeg_next::format::Pixel;
 use ika::image::Raster;
 use panko_core::Time;
 use shrimply_preview_provider_nori::accuracy::CompositeAccuracy;
 use shrimply_project_document::project::AssetSnapshot;
-use shrimply_video_decoder::RgbFrameConverter;
+#[cfg(not(target_os = "android"))]
+use shrimply_video_decoder::DecoderBackend;
 use shrimply_video_decoder::{
-    DecodeControl, DecodeMode, DecodeOutcome, DecodedVisual, DecoderBackend, VideoDecoderSession,
+    DecodeControl, DecodeMode, DecodeOutcome, DecodedVisual, RgbFrameConverter, VideoDecoderSession,
 };
 use shrimply_visual_frame::VideoFrame;
 use std::{
@@ -16,58 +17,38 @@ use std::{
 #[derive(Clone)]
 pub enum DecodedImage {
     Raster(Raster),
-    #[cfg(any(
-        target_os = "linux",
-        windows,
-        target_os = "macos",
-        target_os = "android"
-    ))]
     Video(Arc<VideoFrame>),
 }
 
 impl DecodedImage {
+    pub fn size(&self) -> [u32; 2] {
+        match self {
+            Self::Raster(image) => image.size(),
+            Self::Video(video) => [video.native().width(), video.native().height()],
+        }
+    }
+
     pub fn width(&self) -> i32 {
-        match self {
-            Self::Raster(image) => image.size()[0] as i32,
-            #[cfg(any(
-                target_os = "linux",
-                windows,
-                target_os = "macos",
-                target_os = "android"
-            ))]
-            Self::Video(video) => video.native().width() as i32,
-        }
+        self.size()[0] as i32
     }
+
     pub fn height(&self) -> i32 {
-        match self {
-            Self::Raster(image) => image.size()[1] as i32,
-            #[cfg(any(
-                target_os = "linux",
-                windows,
-                target_os = "macos",
-                target_os = "android"
-            ))]
-            Self::Video(video) => video.native().height() as i32,
-        }
+        self.size()[1] as i32
     }
+
     pub fn source(&self) -> crate::Source {
         match self {
             Self::Raster(image) => crate::Source::Image(image.clone()),
-            #[cfg(any(
-                target_os = "linux",
-                windows,
-                target_os = "macos",
-                target_os = "android"
-            ))]
             Self::Video(video) => crate::Source::Video(video.clone()),
         }
     }
 }
 
-const RGBA_CHANNELS: usize = 4;
 const SCRUB_CACHE_BYTES_PER_DECODER: u64 = 32 * 1024 * 1024;
 // Retained hardware surfaces also consume slots in the codec's native frame pool.
 const SCRUB_CACHE_FRAME_LIMIT: usize = 4;
+#[cfg(target_os = "android")]
+const ANDROID_DECODER_POOL_IMAGES: u32 = SCRUB_CACHE_FRAME_LIMIT as u32 + 6;
 
 struct CachedFrame {
     start: Time,
@@ -102,21 +83,26 @@ impl Decoder {
         reduced_raw: bool,
     ) -> Result<Self, String> {
         let cancellation = DecodeControl::new(epoch, cancellation);
-        let session = if reduced_raw {
-            VideoDecoderSession::open_preview(
-                snapshot,
-                track,
-                select_backend,
-                Some(cancellation.clone()),
-            )
+        let open = if reduced_raw {
+            VideoDecoderSession::open_preview
         } else {
-            VideoDecoderSession::open_preferred(
-                snapshot,
-                track,
-                select_backend,
-                Some(cancellation.clone()),
-            )
-        }?;
+            VideoDecoderSession::open_preferred
+        };
+        let session = open(
+            snapshot,
+            track,
+            |_parameters: &ffmpeg_next::codec::Parameters| {
+                #[cfg(target_os = "android")]
+                {
+                    ika_video_render::android_image::decoder_backend(ANDROID_DECODER_POOL_IMAGES)
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    DecoderBackend::hardware_for_readback(_parameters)
+                }
+            },
+            Some(cancellation.clone()),
+        )?;
         Ok(Self {
             session,
             scaler: None,
@@ -135,6 +121,18 @@ impl Decoder {
         self.playback_target = None;
     }
 
+    pub(super) fn prefetch(&mut self, generation: u64) -> Result<(), String> {
+        if self
+            .playback_target
+            .as_ref()
+            .is_some_and(|p| p.generation == generation && p.advancing)
+            && !self.cancellation.superseded()
+        {
+            self.session.prefetch_raw_packet()?;
+        }
+        Ok(())
+    }
+
     pub fn image(
         &mut self,
         time: Time,
@@ -147,33 +145,27 @@ impl Decoder {
             self.playback_target = None;
             return Err("preview request superseded".into());
         }
-        let previous_target = self
+        let previous = self
             .playback_target
             .take()
-            .filter(|previous| previous.generation == generation);
-        let advancing = previous_target
-            .as_ref()
-            .is_some_and(|previous| time > previous.time);
-        if accuracy.realtime_playback() {
+            .filter(|prev| prev.generation == generation);
+        let advancing = previous.as_ref().is_some_and(|prev| time > prev.time);
+        if accuracy.continuous_playback() {
             self.playback_target = Some(PlaybackTarget {
                 time,
                 generation,
                 advancing,
             });
         }
-        if let Some(cached) = self.history.iter().find(|frame| {
-            frame.start <= time
-                && time < frame.end
-                && (frame.content_accurate || !accuracy.content_accurate())
+        if let Some(cached) = self.history.iter().find(|f| {
+            f.start <= time && time < f.end && (f.content_accurate || !accuracy.content_accurate())
         }) {
             return Ok(Some((cached.start, cached.image.clone(), false)));
         }
         let mode = if accuracy.continuous_playback() {
             if accuracy.content_accurate() {
                 DecodeMode::ContinuousAccurate
-            } else if advancing && previous_target.is_some_and(|previous| previous.advancing) {
-                // Two advances distinguish forward playback from an isolated
-                // upward wrap in a reversed clip.
+            } else if advancing && previous.is_some_and(|prev| prev.advancing) {
                 DecodeMode::ContinuousProgress
             } else {
                 DecodeMode::Continuous
@@ -185,13 +177,12 @@ impl Decoder {
         } else {
             DecodeMode::BestEffort
         };
-        let outcome = self.session.frame(
+        let (frame, progress) = match self.session.frame(
             time,
             self.current.as_ref().map(|(frame, _)| frame.clone()),
             [Some(&self.cancellation), Some(&control)],
             mode,
-        )?;
-        let (frame, progress) = match outcome {
+        )? {
             DecodeOutcome::Frame(Some(frame)) => (frame, false),
             DecodeOutcome::Progress(frame) => (frame, true),
             DecodeOutcome::Frame(None) => return Ok(None),
@@ -207,103 +198,96 @@ impl Decoder {
                 .1
                 .prepare_android(|| self.cancellation.superseded() || control.superseded())?;
         }
-        let image = if let Some(((_, previous), image)) = &self.current
-            && Arc::ptr_eq(previous, &frame.1)
+        let image = if let Some(((_, prev), image)) = &self.current
+            && Arc::ptr_eq(prev, &frame.1)
         {
             image.clone()
         } else {
             self.image_for_frame(&frame.1)?
         };
-        if let Some(end) = self.session.next_frame_time().filter(|end| *end > frame.0) {
-            let content_accurate = !mode.allow_reduced_resolution();
-            let should_insert = match self
-                .history
-                .iter()
-                .position(|cached| cached.start == frame.0)
-            {
-                Some(existing) if content_accurate && !self.history[existing].content_accurate => {
-                    let old = self
-                        .history
-                        .remove(existing)
-                        .expect("existing scrub cache entry");
-                    self.history_bytes -= old.bytes;
-                    true
-                }
-                Some(_) => false,
-                None => true,
-            };
-            if should_insert {
-                let bytes = u64::try_from(image.width()).expect("positive image width")
-                    * u64::try_from(image.height()).expect("positive image height")
-                    * RGBA_CHANNELS as u64;
-                #[cfg(target_os = "android")]
-                let bytes = match &image {
-                    DecodedImage::Video(frame) => frame.bytes(),
-                    DecodedImage::Raster(_) => bytes,
-                };
-                if bytes <= SCRUB_CACHE_BYTES_PER_DECODER {
-                    while self.history_bytes + bytes > SCRUB_CACHE_BYTES_PER_DECODER
-                        || self.history.len() >= SCRUB_CACHE_FRAME_LIMIT
-                    {
-                        let old = self
-                            .history
-                            .pop_front()
-                            .expect("scrub cache accounts for retained frames");
-                        self.history_bytes -= old.bytes;
-                    }
-                    self.history.push_back(CachedFrame {
-                        start: frame.0,
-                        end,
-                        image: image.clone(),
-                        bytes,
-                        content_accurate,
-                    });
-                    self.history_bytes += bytes;
-                }
-            }
-        }
+        self.cache_frame(frame.0, &image, !mode.allow_reduced_resolution());
         let position = frame.0;
         self.current = Some((frame, image.clone()));
         Ok(Some((position, image, progress)))
     }
 
+    fn cache_frame(&mut self, start: Time, image: &DecodedImage, content_accurate: bool) {
+        let Some(end) = self.session.next_frame_time().filter(|end| *end > start) else {
+            return;
+        };
+        if let Some(existing) = self.history.iter().position(|c| c.start == start) {
+            if !content_accurate || self.history[existing].content_accurate {
+                return;
+            }
+            self.history_bytes -= self.history.remove(existing).expect("cached entry").bytes;
+        }
+        let bytes = match image {
+            DecodedImage::Video(frame) => frame.bytes(),
+            DecodedImage::Raster(raster) => raster.byte_size() as u64,
+        };
+        if bytes > SCRUB_CACHE_BYTES_PER_DECODER {
+            return;
+        }
+        while self.history_bytes + bytes > SCRUB_CACHE_BYTES_PER_DECODER
+            || self.history.len() >= SCRUB_CACHE_FRAME_LIMIT
+        {
+            self.history_bytes -= self.history.pop_front().expect("scrub cache frame").bytes;
+        }
+        self.history.push_back(CachedFrame {
+            start,
+            end,
+            image: image.clone(),
+            bytes,
+            content_accurate,
+        });
+        self.history_bytes += bytes;
+    }
+
     fn image_for_frame(&mut self, source: &Arc<VideoFrame>) -> Result<DecodedImage, String> {
+        let frame = source.native();
         if matches!(
-            source.native().format(),
-            Pixel::CUDA | Pixel::VAAPI | Pixel::VULKAN | Pixel::VIDEOTOOLBOX | Pixel::MEDIACODEC
+            frame.format(),
+            Pixel::CUDA
+                | Pixel::QSV
+                | Pixel::AMF_SURFACE
+                | Pixel::D3D11
+                | Pixel::VAAPI
+                | Pixel::VULKAN
+                | Pixel::VIDEOTOOLBOX
+                | Pixel::MEDIACODEC
         ) {
             shrimply_profiling::increment("Video decode / Hardware frames for preview");
             return Ok(DecodedImage::Video(source.clone()));
         }
+        #[cfg(target_os = "android")]
+        if self.session.uses_mediacodec() {
+            shrimply_profiling::increment("Video decode / MediaCodec buffer frames for preview");
+            if frame.format() == Pixel::NV12 {
+                return Ok(DecodedImage::Video(source.clone()));
+            }
+            return self.raster(source);
+        }
         shrimply_profiling::increment("Video decode / Software frames for preview");
+        // Upload supported software planes directly. Negative strides need
+        // swscale's bottom-up handling before exposing byte slices.
+        if matches!(
+            (frame.format(), frame.planes()),
+            (Pixel::YUV420P, 3) | (Pixel::UYVY422, 1)
+        ) && !frame.is_interlaced()
+            && (0..frame.planes()).all(|i| i32::try_from(frame.stride(i)).is_ok())
+        {
+            return Ok(DecodedImage::Video(source.clone()));
+        }
+        self.raster(source)
+    }
+
+    fn raster(&mut self, source: &VideoFrame) -> Result<DecodedImage, String> {
         let frame = source.native();
         let scaler = match &mut self.scaler {
             Some(scaler) => scaler,
             empty @ None => empty.insert(RgbFrameConverter::new(Pixel::RGBA)?),
         };
-        let pixels = scaler.rgba(frame, 0)?;
+        let pixels = scaler.rgba_arc(frame, 0)?;
         Raster::from_rgba8([frame.width(), frame.height()], pixels).map(DecodedImage::Raster)
     }
-}
-
-fn select_backend(_parameters: &ffmpeg::codec::Parameters) -> Result<DecoderBackend, String> {
-    #[cfg(target_os = "android")]
-    {
-        android_decoder_backend()
-    }
-    #[cfg(any(target_os = "linux", windows))]
-    {
-        ika_video_render::decoder_backend(Some(_parameters))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        DecoderBackend::videotoolbox()
-    }
-}
-
-#[cfg(target_os = "android")]
-pub(crate) fn android_decoder_backend() -> Result<DecoderBackend, String> {
-    // Keep space for the session's current, lookahead and in-flight frames.
-    const DECODER_WORKING_FRAMES: usize = 4;
-    ika_video_render::decoder_backend((SCRUB_CACHE_FRAME_LIMIT + DECODER_WORKING_FRAMES) as u32)
 }

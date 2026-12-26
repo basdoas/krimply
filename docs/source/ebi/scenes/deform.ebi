@@ -1,0 +1,44 @@
+let ax = NumberPlane(
+    x_range = [-3, 3, 0.5],
+    y_range = [-2, 2, 0.5],
+    x_length = 264pt,
+    y_length = 176pt
+)
+fn twist(x: Number, y: Number): List<Number, 2> {
+    let angle = 2.4 / (1 + x * x + y * y)
+    return [x * cos(angle) - y * sin(angle), x * sin(angle) + y * cos(angle)]
+}
+fn orbit(t: Number, phase: Number): List<Number, 2> {
+    let a = t + phase
+    return [2.5 * cos(a), 1.5 * sin(2 * a)]
+}
+
+mut amount = 0
+mut phase = 0
+let square = [[-1, -1], [1, -1], [1, 1], [-1, 1]]
+
+ax.deform_grid(twist, progress = amount, stroke_width = 0.8pt, fill = Color("blue3"))
+ax.deform_path(
+    twist,
+    points = square,
+    closed = true,
+    progress = amount,
+    stroke_width = 2pt,
+    fill = Color("yellow2")
+)
+ax.plot_parametric_curve(
+    orbit,
+    t_range = [-0.35 * TAU, 0],
+    parameter = phase,
+    stroke_width = 2.5pt,
+    fill = Color("orange2")
+)
+ax.scatter([orbit(0, phase)], radius = 3.5pt, fill = Color("orange2"))
+
+<Animation>
+    <Animation flow="sequence">
+        {animate(amount, to = 1, duration = 2s, ease = "smootherstep")}
+        {animate(amount, to = 0, duration = 2s, ease = "smootherstep")}
+    </Animation>
+    {animate(phase, to = TAU, duration = 4s, ease = "linear")}
+</Animation>

@@ -4,7 +4,6 @@ use shrimply_project_document::{
     AudioItem, AudioSource, FontFamily, LiveInput, Project, ProjectItem, Time, TrackAddress,
     VideoItem, VideoItemContent,
 };
-use shrimply_property_model::timeline_value::TimelineValue;
 const DEFAULT_GENERATOR_GAIN_DB: f32 = -12.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,8 +17,11 @@ pub enum TrackAddAction {
     Scene3d,
     VideoGeneration,
     LiveVideo,
+    Browser,
+    WebAnimation,
     TextToSpeech,
     AudioGenerator,
+    AudioGeneration,
     LiveMicrophone,
 }
 
@@ -36,8 +38,11 @@ impl TrackAddAction {
             Self::Scene3d => "3D Scene",
             Self::VideoGeneration => "Video Generation",
             Self::LiveVideo => "Live Video",
+            Self::Browser => "Browser…",
+            Self::WebAnimation => "Web Animation…",
             Self::TextToSpeech => "Text to Speech",
             Self::AudioGenerator => "Audio Generator",
+            Self::AudioGeneration => "Audio Generation",
             Self::LiveMicrophone => "Live Microphone",
         }
     }
@@ -53,8 +58,11 @@ impl TrackAddAction {
             Self::Scene3d => "3d-box-symbolic",
             Self::VideoGeneration => "magic-wand-symbolic",
             Self::LiveVideo => "video-camera-symbolic",
+            Self::Browser => "network-server-symbolic",
+            Self::WebAnimation => "code-symbolic",
             Self::TextToSpeech => "font-x-generic-symbolic",
             Self::AudioGenerator => "sound-symbolic",
+            Self::AudioGeneration => "magic-wand-symbolic",
             Self::LiveMicrophone => "audio-input-microphone-symbolic",
         }
     }
@@ -76,6 +84,10 @@ pub const fn track_add_menu(kind: TrackKind) -> &'static [TrackAddMenuEntry] {
             Action(Import),
             Separator,
             Action(LiveVideo),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            Action(Browser),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            Action(WebAnimation),
             Separator,
             Action(Text),
             Action(Shape),
@@ -91,6 +103,7 @@ pub const fn track_add_menu(kind: TrackKind) -> &'static [TrackAddMenuEntry] {
             Separator,
             Action(TextToSpeech),
             Action(AudioGenerator),
+            Action(AudioGeneration),
         ],
     }
 }
@@ -98,6 +111,7 @@ pub const fn track_add_menu(kind: TrackKind) -> &'static [TrackAddMenuEntry] {
 pub struct TrackAddSettings<'a> {
     pub default_visual_duration: Time,
     pub default_text_font_family: &'a FontFamily,
+    pub input: Option<&'a str>,
 }
 
 pub fn prepare_track_add(
@@ -121,20 +135,10 @@ pub fn prepare_track_add(
     };
     let frame_step = project.frame_step();
     let start = position.snapped(frame_step);
-    let Some((occupied, next_start)) = project.track(&track_address).map(|track| match track {
-        shrimply_project_document::project::TrackRef::Comment(track) => {
-            track_span(track.items.iter().map(|item| (item.start, item.end)), start)
-        }
-        shrimply_project_document::project::TrackRef::Caption(track) => {
-            track_span(track.items.iter().map(|item| (item.start, item.end)), start)
-        }
-        shrimply_project_document::project::TrackRef::Video(track) => {
-            track_span(track.items.iter().map(|item| (item.start, item.end)), start)
-        }
-        shrimply_project_document::project::TrackRef::Audio(track) => {
-            track_span(track.items.iter().map(|item| (item.start, item.end)), start)
-        }
-    }) else {
+    let Some((occupied, next_start)) = project
+        .track(&track_address)
+        .map(|track| track_span(track.items().map(|item| item.times()), start))
+    else {
         return Ok(None);
     };
     if occupied {
@@ -150,59 +154,68 @@ pub fn prepare_track_add(
         return Ok(None);
     }
 
-    let canvas_size = project.canvas_size;
-    let item =
-        match action {
-            TrackAddAction::Comment => ProjectItem::Comment(
-                shrimply_project_document::CommentItem::new(start, end, String::new()),
-            ),
-            TrackAddAction::Text => {
-                let mut item = VideoItem::text_item(canvas_size, start, end);
-                if let VideoItemContent::Text(text) = &mut item.content {
-                    text.font_families = vec![settings.default_text_font_family.clone()];
-                }
-                ProjectItem::Video(Box::new(item))
-            }
-            TrackAddAction::Shape => {
-                ProjectItem::Video(Box::new(VideoItem::shape_item(canvas_size, start, end)))
-            }
-            TrackAddAction::Paint => {
-                ProjectItem::Video(Box::new(VideoItem::paint_item(canvas_size, start, end)))
-            }
-            TrackAddAction::Background => ProjectItem::Video(Box::new(VideoItem::background_item(
-                canvas_size,
+    let video = |item| ProjectItem::Video(Box::new(item));
+    let audio = |item| ProjectItem::Audio(Box::new(item));
+    let canvas = project.canvas_size;
+    let item = match action {
+        TrackAddAction::Comment => {
+            ProjectItem::Comment(shrimply_project_document::CommentItem::new(
                 start,
                 end,
-            ))),
-            TrackAddAction::Scene3d => {
-                ProjectItem::Video(Box::new(VideoItem::obj_scene_item(canvas_size, start, end)))
+                settings.input.unwrap_or_default().to_owned(),
+            ))
+        }
+        TrackAddAction::Text => {
+            let mut item = VideoItem::text_item(canvas, start, end);
+            if let VideoItemContent::Text(text) = &mut item.content {
+                text.font_families = vec![settings.default_text_font_family.clone()];
             }
-            TrackAddAction::VideoGeneration => ProjectItem::Video(Box::new(
-                VideoItem::video_generation_item(canvas_size, start, end),
-            )),
-            TrackAddAction::LiveVideo => ProjectItem::Video(Box::new(VideoItem::live_video_item(
-                canvas_size,
+            video(item)
+        }
+        TrackAddAction::Shape => video(VideoItem::shape_item(canvas, start, end)),
+        TrackAddAction::Paint => video(VideoItem::paint_item(canvas, start, end)),
+        TrackAddAction::Background => video(VideoItem::background_item(canvas, start, end)),
+        TrackAddAction::Scene3d => video(VideoItem::obj_scene_item(canvas, start, end)),
+        TrackAddAction::VideoGeneration => {
+            video(VideoItem::video_generation_item(canvas, start, end))
+        }
+        TrackAddAction::Browser | TrackAddAction::WebAnimation => {
+            let url = settings
+                .input
+                .ok_or("Enter a webpage URL")?
+                .to_owned()
+                .try_into()?;
+            video(VideoItem::web_item(
+                canvas,
                 start,
                 end,
-                LiveInput::screen(),
-            ))),
-            TrackAddAction::TextToSpeech => ProjectItem::Audio(Box::new(
-                AudioItem::builder(start, end)
-                    .source(AudioSource::Tts(Box::default()))
-                    .build(),
-            )),
-            TrackAddAction::AudioGenerator => {
-                let mut item = AudioItem::builder(start, end)
-                    .source(AudioSource::Generator(Box::default()))
-                    .build();
-                item.gain.decibels = TimelineValue::new_const(DEFAULT_GENERATOR_GAIN_DB);
-                ProjectItem::Audio(Box::new(item))
-            }
-            TrackAddAction::LiveMicrophone => ProjectItem::Audio(Box::new(
-                AudioItem::live_audio_item(start, end, LiveInput::default()),
-            )),
-            TrackAddAction::Import => unreachable!(),
-        };
+                url,
+                action == TrackAddAction::Browser,
+            ))
+        }
+        TrackAddAction::LiveVideo => video(VideoItem::live_video_item(
+            canvas,
+            start,
+            end,
+            LiveInput::screen(),
+        )),
+        TrackAddAction::TextToSpeech => audio(
+            AudioItem::builder(start, end)
+                .source(AudioSource::Tts(Box::default()))
+                .build(),
+        ),
+        TrackAddAction::AudioGenerator => audio(
+            AudioItem::builder(start, end)
+                .source(AudioSource::Generator(Box::default()))
+                .gain_db(DEFAULT_GENERATOR_GAIN_DB)
+                .build(),
+        ),
+        TrackAddAction::AudioGeneration => audio(AudioItem::audio_generation_item(start, end)),
+        TrackAddAction::LiveMicrophone => {
+            audio(AudioItem::live_audio_item(start, end, LiveInput::default()))
+        }
+        TrackAddAction::Import => unreachable!(),
+    };
     Ok(Some((track_address, item)))
 }
 
@@ -214,29 +227,24 @@ pub fn insert_track_add(
     action: TrackAddAction,
     position: Time,
     settings: TrackAddSettings<'_>,
-    comment: Option<&str>,
 ) -> Result<Option<shrimply_project_document::ItemAddress>, String> {
-    let Some((track, mut item)) = prepare_track_add(project, key, action, position, settings)?
-    else {
+    let Some((track, item)) = prepare_track_add(project, key, action, position, settings)? else {
         return Ok(None);
     };
-    if let (ProjectItem::Comment(item), Some(text)) = (&mut item, comment) {
-        text.clone_into(&mut item.text);
-    }
     Ok(project.insert_item(&track, item))
 }
 
 fn track_span(items: impl Iterator<Item = (Time, Time)>, start: Time) -> (bool, Option<Time>) {
-    let items = items.collect::<Vec<_>>();
-    (
-        items
-            .iter()
-            .any(|(item_start, item_end)| start >= *item_start && start < *item_end),
-        items
-            .iter()
-            .filter_map(|(item_start, _)| (*item_start > start).then_some(*item_start))
-            .min(),
-    )
+    items.fold((false, None), |(occupied, next), (item_start, item_end)| {
+        (
+            occupied || (start >= item_start && start < item_end),
+            if item_start > start {
+                Some(next.map_or(item_start, |cur: Time| cur.min(item_start)))
+            } else {
+                next
+            },
+        )
+    })
 }
 
 #[cfg(test)]
@@ -272,6 +280,7 @@ mod tests {
                     *action,
                     Time::ZERO,
                     TrackAddSettings {
+                        input: Some("http://localhost:5173/"),
                         default_visual_duration: Time::from_seconds(3),
                         default_text_font_family: &FontFamily::Local {
                             name: shrimply_project_document::DEFAULT_TEXT_FONT_FAMILY.into(),
@@ -296,6 +305,7 @@ mod tests {
                         *action,
                         Time::ZERO,
                         TrackAddSettings {
+                            input: Some("http://localhost:5173/"),
                             default_visual_duration: Time::from_seconds(3),
                             default_text_font_family: &FontFamily::Local {
                                 name: shrimply_project_document::DEFAULT_TEXT_FONT_FAMILY.into()

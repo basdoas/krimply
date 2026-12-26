@@ -1,64 +1,49 @@
 <p align="center">
   <img src="assets/icons/dev.shrimply.Shrimply.svg" alt="Shrimply logo" width="128">
+  <p align="center">
+      <a href="https://trendshift.io/repositories/197189?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-197189" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/197189/daily?language=Rust" alt="soirihiroka%2Fshrimply | Trendshift" width="250" height="55"/></a>
+  </p>
+
 </p>
 
 
-# Krimply
+# Shrimply
 
-**you're telling me a krimp made this video?!**
-brah wtf is a krimp
+**you're telling me a shrimp made this video?! Σ( ﾟдﾟ)**
 
+<img width="1150" height="791" alt="image" src="https://github.com/user-attachments/assets/97bbadac-d930-46ae-9df8-033bd81ab6ce" />
 
-Krimply is a simple yet powerful cross-platform video editor.
-
-**Krimply is a fork off [shrimply](https://github.com/soirihiroka/shrimply/)**
+Shrimply is a simple yet powerful cross-platform video editor.
 
 System requirements:
-- GPU: Nvidia (Turing - Blackwell) | Intel (Linux GTK) | Apple Silicon GPU
+- GPU: NVIDIA (Turing–Blackwell) | AMD or Intel with Vulkan 1.3 (Linux) | Metal GPU (macOS)
 - OS: Fedora 44 or equivalent | macOS 15+ | Windows 10+ (Community support)
-- CPU: X86-64 (Linux/Windows) | Apple Silicon (macOS)
-- Display environment: Wayland is required for Linux
+- CPU: X86-64 (Linux/Windows/macOS) | Apple Silicon (macOS)
 
-However, if you noticed any performance/correctness issue, please open issues in [main project (recomended)](https://github.com/soirihiroka/shrimply/issues) or [this project](https://github.com/basdoas/krimply/issues).
+For Android requirements and platform-specific installation steps, see
+[Editor Installation](docs/source/editor/install.md).
 
-See the original program shrimply's [documentation](https://shrimply.pages.dev) for more.
+Platform support status:
 
-## Install
+<img width="300" height="396" alt="platformsupport-" src="https://github.com/user-attachments/assets/2631184e-ad24-4cb5-80ff-d2af377933ca" />
 
-Updates are delivered automatically through Discover, `flatpak update`, or `dnf upgrade`.
+Shrimply is by large a personal software, which means you should expect:
 
-### Flatpak (any Linux distro)
+- Major changes in behavior
+- Extremely frequent updates when I am editing a video
+- Slop
+- Undocumented footguns
+- Lack of QA on machines that I don't have
 
-```sh
-flatpak install --user https://basdoas.github.io/krimply/krimply.flatpakref
-```
+However, if you noticed any performance/correctness issue, please open [issues](https://github.com/soirihiroka/shrimply/issues). I will look into it.
 
-Update later with `flatpak update --user io.github.basdoas.Krimply` (or via Discover).
-
-### Fedora DNF (Fedora 44 / 45)
-
-Enable [RPM Fusion](https://rpmfusion.org/Configuration) (free & nonfree) first, then add the Krimply repository and install:
-
-```sh
-sudo dnf config-manager addrepo --from-repofile=https://basdoas.github.io/krimply/krimply.repo
-sudo dnf install krimply
-```
-
-## Building
-
-The KDE Breeze-styled Nori frontend is Krimply's main Linux application:
-
-- Build and run: `make dev-nori` (or `make run`)
-- Install: `make install-nori`
-- GTK frontend (still available): `make dev` / `make install`
-
-On Fedora, install the system dependencies first with `make deps-fedora`.
+See the [documentation](https://shrimply.pages.dev/docs/) for more.
 
 ## Contributing
 
 Contributions are welcome.
 
-- Report and investigate in [main (recomended)](https://github.com/soirihiroka/shrimply/issues) [fork](https://github.com/basdoas/krimply/issues)
+- Report and investigate [issues](https://github.com/soirihiroka/shrimply/issues)
 - Improve the documentation
 - Translate the interface
 - Test editing workflows and project importers
@@ -77,5 +62,9 @@ SDK](https://developer.nvidia.com/designworks/optix/download), [Optical Flow
 SDK](https://developer.nvidia.com/optical-flow-sdk), and [Video Codec
 SDK](https://developer.nvidia.com/video-codec-sdk), as well as separately
 licensed model weights. Those components retain their own license terms; see
-the [license documentation](docs/source/licenses.rst) and
+the [license documentation](docs/source/licenses.md) and
 [third-party notices](THIRDPARTY.md) for details.
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=soirihiroka/shrimply&type=Date)](https://www.star-history.com/#soirihiroka/shrimply&Date)

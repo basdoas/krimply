@@ -4,8 +4,9 @@ use std::borrow::Cow;
 rust_i18n::i18n!("locales", fallback = "en");
 
 const DEFAULT_LOCALE: &str = "en";
-const SUPPORTED_LOCALES: [&str; 15] = [
+const SUPPORTED_LOCALES: &[&str] = &[
     "en", "es", "fr", "de", "ja", "zh-CN", "zh-TW", "ko", "pt", "ru", "tr", "it", "id", "pl", "ar",
+    "vi", "hi", "he",
 ];
 
 pub fn init_system_locale() {
@@ -27,6 +28,10 @@ pub fn init_locales(candidates: &[String]) {
         .find(|locale| SUPPORTED_LOCALES.contains(&locale.as_str()))
         .unwrap_or_else(|| DEFAULT_LOCALE.to_string());
     rust_i18n::set_locale(&locale);
+}
+
+pub fn current_locale() -> String {
+    rust_i18n::locale().to_string()
 }
 
 pub fn text(key: &str) -> Cow<'_, str> {
@@ -59,6 +64,9 @@ fn normalize_locale(locale: &str) -> String {
             "zh-CN"
         }
         .to_string();
+    }
+    if language == "iw" {
+        return "he".to_string();
     }
     language.to_string()
 }

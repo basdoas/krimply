@@ -1,4 +1,4 @@
-use crate::{Args, diagnostic, progress_observer};
+use crate::{Args, diagnostic, read_path_bounded};
 use ebi_core::{Diagnostic, Value};
 use ebi_data::inspect::{Node, inspect};
 use ebi_lang::{
@@ -14,21 +14,16 @@ use std::{
 
 mod terminal;
 
-pub(crate) fn run(args: &Args, entry: &str, mut sources: FileSources) -> Result<u8, String> {
-    let mut engine = Engine::new(args.viewport()).with_result();
-    args.configure(&mut engine);
-    engine.set_progress_observer(progress_observer(args.progress));
+pub(crate) async fn run(args: &Args, entry: &str, mut sources: FileSources) -> Result<u8, String> {
+    let mut engine = args.engine().with_result();
     if args.path.as_os_str() == "-" {
-        let mut bytes = Vec::new();
-        io::stdin()
-            .take(engine.limits.max_source_bytes as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("cannot read Ebi source from stdin: {error}"))?;
+        let bytes = read_path_bounded(&args.path, engine.limits.max_source_bytes)?;
         sources = sources.with_entry(entry, bytes);
     }
-    let prepared = engine
-        .prepare_json(entry, &sources, &args.sets)
-        .map_err(|error| diagnostic(&error, args.json))?;
+    let prepared = sources
+        .evaluate(|sources| engine.prepare_json(entry, sources, &args.sets))
+        .await
+        .map_err(|e| diagnostic(&e, args.json))?;
     let result = inspect(&prepared.result, engine.limits.data);
     if args.json {
         println!("{}", serde_json::json!({"ok": true, "result": result}));
@@ -38,55 +33,50 @@ pub(crate) fn run(args: &Args, entry: &str, mut sources: FileSources) -> Result<
     Ok(0)
 }
 
-pub(crate) fn repl() -> Result<u8, String> {
+pub(crate) async fn repl() -> Result<u8, String> {
     const ENTRY: &str = "<repl>";
     let mut engine = Engine::default().with_repl();
     let files = FileSources::new(".")?;
-    let stdin = io::stdin();
-    let stdout = io::stdout();
+    let (stdin, stdout) = (io::stdin(), io::stdout());
     let interactive = stdin.is_terminal()
         && stdout.is_terminal()
-        && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
-    let mut input = stdin.lock();
-    let mut output = stdout.lock();
-    let mut editor = terminal::Editor::default();
-    let mut source = String::new();
-    let mut pending = String::new();
-    let mut incomplete: Option<Diagnostic> = None;
-    let mut failed = false;
-    let source_limit = engine.limits.max_source_bytes;
-    let line_io = |error: io::Error| format!("Ebi REPL: {error}");
+        && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+    let (mut input, mut output) = (stdin.lock(), stdout.lock());
+    let (mut editor, mut source, mut pending) =
+        (terminal::Editor::default(), String::new(), String::new());
+    let (mut incomplete, mut failed) = (None::<Diagnostic>, false);
+    let limit = engine.limits.max_source_bytes;
+    let line_io = |e: io::Error| format!("Ebi REPL: {e}");
 
     loop {
-        let line = if interactive {
+        let read = if interactive {
             let prompt = if pending.is_empty() { "> " } else { "... " };
             editor.read_line(&mut input, &mut output, prompt, |line, cursor| {
-                let prefix_len = source.len() + pending.len();
-                if prefix_len + line.len() >= source_limit {
+                let prefix = source.len() + pending.len();
+                if prefix + line.len() >= limit {
                     return None;
                 }
                 let text = format!("{source}{pending}{line}");
-                let mut completion = expression_completion(
+                let mut c = expression_completion(
                     &text,
-                    prefix_len + cursor,
+                    prefix + cursor,
                     std::iter::empty(),
                     false,
                     CompletionScope::Script,
                     None,
                 )?;
-                completion.replacement.start =
-                    completion.replacement.start.checked_sub(prefix_len)?;
-                completion.replacement.end -= prefix_len;
-                Some(completion)
+                c.replacement.start = c.replacement.start.checked_sub(prefix)?;
+                c.replacement.end -= prefix;
+                Some(c)
             })
         } else {
             let mut line = String::new();
             input
                 .by_ref()
-                .take(source_limit as u64 + 1)
+                .take(limit as u64 + 1)
                 .read_line(&mut line)
-                .map(|bytes| {
-                    if bytes == 0 {
+                .map(|n| {
+                    if n == 0 {
                         terminal::Input::Eof
                     } else {
                         line.truncate(line.trim_end_matches(['\r', '\n']).len());
@@ -95,7 +85,7 @@ pub(crate) fn repl() -> Result<u8, String> {
                 })
         }
         .map_err(line_io)?;
-        let line = match line {
+        let line = match read {
             terminal::Input::Line(line) => line,
             terminal::Input::Eof => {
                 if let Some(error) = incomplete {
@@ -122,8 +112,7 @@ pub(crate) fn repl() -> Result<u8, String> {
                 _ => {}
             }
         }
-
-        if source.len() + pending.len() + line.len() >= source_limit {
+        if source.len() + pending.len() + line.len() >= limit {
             eprintln!("{ENTRY}: source byte limit exceeded; use .reset to clear the session");
             pending.clear();
             incomplete = None;
@@ -140,10 +129,8 @@ pub(crate) fn repl() -> Result<u8, String> {
                     && (error.span.start == pending.len()
                         || error
                             .message
-                            .starts_with("unterminated string; expected closing \"\"\"")
-                        || error
-                            .message
-                            .starts_with("unterminated string; expected closing '''")) =>
+                            .strip_prefix("unterminated string; expected closing ")
+                            .is_some_and(|r| r.starts_with("\"\"\"") || r.starts_with("'''"))) =>
             {
                 incomplete = Some(error);
                 pending.push('\n');
@@ -158,14 +145,16 @@ pub(crate) fn repl() -> Result<u8, String> {
                 let previous = source.len();
                 source.push_str(&pending);
                 let sources = files.clone().with_entry(ENTRY, source.as_bytes().to_vec());
-                match engine.prepare(ENTRY, &sources, &BTreeMap::new()) {
-                    Ok(prepared) => {
-                        if !matches!(prepared.result, Value::Unit) {
-                            let result = inspect(&prepared.result, engine.limits.data);
-                            writeln!(output, "{}", Printable(&result)).map_err(line_io)?;
-                            output.flush().map_err(line_io)?;
-                        }
+                match sources
+                    .evaluate(|sources| engine.prepare(ENTRY, sources, &BTreeMap::new()))
+                    .await
+                {
+                    Ok(prepared) if !matches!(prepared.result, Value::Unit) => {
+                        let result = inspect(&prepared.result, engine.limits.data);
+                        writeln!(output, "{}", Printable(&result)).map_err(line_io)?;
+                        output.flush().map_err(line_io)?;
                     }
+                    Ok(_) => {}
                     Err(error) => {
                         source.truncate(previous);
                         eprintln!("{error}");
@@ -183,6 +172,21 @@ pub(crate) fn repl() -> Result<u8, String> {
 
 struct Printable<'a>(&'a Node);
 
+fn write_joined<T>(
+    f: &mut Formatter<'_>,
+    items: &[T],
+    sep: &str,
+    mut write_item: impl FnMut(&mut Formatter<'_>, &T) -> fmt::Result,
+) -> fmt::Result {
+    for (i, item) in items.iter().enumerate() {
+        if i != 0 {
+            f.write_str(sep)?;
+        }
+        write_item(f, item)?;
+    }
+    Ok(())
+}
+
 impl Display for Printable<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self.0 {
@@ -199,12 +203,9 @@ impl Display for Printable<'_> {
                 omitted,
             } => {
                 write!(f, "{label} {{")?;
-                for (index, (key, value)) in entries.iter().enumerate() {
-                    if index != 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{key:?}: {}", Printable(value))?;
-                }
+                write_joined(f, entries, ", ", |f, (k, v)| {
+                    write!(f, "{k:?}: {}", Printable(v))
+                })?;
                 if *omitted != 0 {
                     write!(f, ", … {omitted} more")?;
                 }
@@ -215,26 +216,11 @@ impl Display for Printable<'_> {
                 rows,
                 truncated,
             } => {
-                writeln!(
-                    f,
-                    "{}",
-                    columns
-                        .iter()
-                        .map(|name| format!("{name:?}"))
-                        .collect::<Vec<_>>()
-                        .join("\t")
-                )?;
-                for (index, row) in rows.iter().enumerate() {
-                    if index != 0 {
-                        writeln!(f)?;
-                    }
-                    for (column, cell) in row.iter().enumerate() {
-                        if column != 0 {
-                            f.write_str("\t")?;
-                        }
-                        write!(f, "{}", Printable(cell))?;
-                    }
-                }
+                write_joined(f, columns, "\t", |f, name| write!(f, "{name:?}"))?;
+                writeln!(f)?;
+                write_joined(f, rows, "\n", |f, row| {
+                    write_joined(f, row, "\t", |f, cell| write!(f, "{}", Printable(cell)))
+                })?;
                 if *truncated {
                     f.write_str("\n…")?;
                 }

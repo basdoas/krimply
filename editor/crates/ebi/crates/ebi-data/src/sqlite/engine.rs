@@ -1,6 +1,6 @@
 use super::{Execution, Limits, Request, Type, Value, quote, sql_type, validate_row_type};
-use crate::validate;
-use ebi_core::{Fraction, Number, math};
+use crate::{consume, validate};
+use ebi_core::{Fraction, math};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
@@ -49,6 +49,68 @@ impl turso_core::IO for QueryIo {
 
     fn file_id(&self, path: &str) -> turso_core::Result<turso_core::io::FileId> {
         self.0.file_id(path)
+    }
+}
+
+fn count_instructions(db: &Connection, limits: Limits) -> Arc<AtomicU64> {
+    let steps = Arc::new(AtomicU64::new(0));
+    let used = steps.clone();
+    let max = limits.max_sql_steps;
+    db.set_progress_handler(
+        1,
+        Some(Box::new(move || {
+            used.fetch_add(1, Ordering::Relaxed) >= max
+        })),
+    );
+    steps
+}
+
+/// Open a local SQLite snapshot with the same in-memory IO and deterministic
+/// clock as Ebi queries. No host path or extension loading is needed.
+pub async fn query_snapshot(
+    bytes: Vec<u8>,
+    sql: &str,
+    mut visit: impl FnMut(&turso_core::Row) -> Result<(), String>,
+    mut cooperate: impl AsyncFnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    use turso_core::{Buffer, Completion, IO, OpenFlags};
+    if !bytes.starts_with(b"SQLite format 3\0") || bytes.len() < 100 {
+        return Err("Invalid SQLite snapshot".into());
+    }
+    let io = Arc::new(QueryIo::default());
+    let path = "snapshot.sqlite";
+    let file = io
+        .open_file(path, OpenFlags::Create, false)
+        .map_err(err_str)?;
+    let write = file
+        .pwrite(
+            0,
+            Arc::new(Buffer::new(bytes)),
+            Completion::new_write(|_| {}),
+        )
+        .map_err(err_str)?;
+    io.wait_for_completion(write).map_err(err_str)?;
+    let db = Engine::open(io, path, OpenOptions::new(Arc::new(SqliteDialect)))
+        .and_then(|engine| engine.connect())
+        .map_err(err_str)?;
+    db.set_temp_store(turso_core::TempStore::Memory);
+    db.set_query_only(true);
+    count_instructions(&db, Limits::default());
+    let mut statement = db.prepare(sql).map_err(err_str)?;
+    loop {
+        use turso_core::StepResult;
+        match statement.step().map_err(err_str)? {
+            StepResult::Done => return Ok(()),
+            StepResult::Row => visit(statement.row().expect("row step"))?,
+            StepResult::IO | StepResult::Sleep { .. } | StepResult::Yield => {
+                statement._io().step().map_err(err_str)?;
+            }
+            StepResult::Busy => return Err("SQLite snapshot busy".into()),
+            StepResult::Interrupt => {
+                return Err("SQLite snapshot query exceeded its instruction budget".into());
+            }
+        }
+        cooperate().await?;
     }
 }
 
@@ -120,66 +182,61 @@ fn row_values(
     match (ty, item) {
         (Type::Record(_), Value::Record(fields)) => columns
             .iter()
-            .map(|(column, _, _)| {
-                input(fields.get(column).ok_or_else(|| {
-                    format!("SQL input '{name}' row {index}: missing column '{column}'")
-                })?)
+            .map(|(col, _, _)| {
+                let val = fields.get(col).ok_or_else(|| {
+                    format!("SQL input '{name}' row {index}: missing column '{col}'")
+                })?;
+                input(val)
             })
             .collect(),
         (Type::Dict, Value::Dict(fields)) => columns
             .iter()
-            .map(|(column, _, _)| {
+            .map(|(col, _, _)| {
                 fields
-                    .get(column)
-                    .map_or(Ok(Sql::Null), |value| json_input(value))
-                    .map_err(|error| {
-                        format!("SQL input '{name}' row {index}, column '{column}': {error}")
-                    })
+                    .get(col)
+                    .map_or(Ok(Sql::Null), |v| json_input(v))
+                    .map_err(|e| format!("SQL input '{name}' row {index}, column '{col}': {e}"))
             })
             .collect(),
         (Type::Record(_) | Type::Dict, _) => Err(format!(
             "SQL input '{name}' row {index}: expected {ty}, found {}",
             item.ty()
         )),
-        _ => Ok(vec![input(item).map_err(|error| {
-            format!("SQL input '{name}' item {index}: {error}")
-        })?]),
+        _ => {
+            Ok(vec![input(item).map_err(|e| {
+                format!("SQL input '{name}' item {index}: {e}")
+            })?])
+        }
     }
 }
 
 fn output(value: &Sql, ty: &Type, limits: Limits) -> Result<Value, String> {
-    if let Type::RefinedNumeric(domain) = ty {
-        let value = output(value, &Type::Numeric(domain.unit), limits)?;
-        ebi_core::validate_value(ty, &value)?;
-        return Ok(value);
-    }
     if let Type::Option(inner) = ty {
         return if matches!(value, Sql::Null) {
             Ok(Value::None)
         } else {
-            output(value, inner, limits).map(|v| Value::Some(std::sync::Arc::new(v)))
+            output(value, inner, limits).map(Value::some)
         };
     }
     match (ty, value) {
         (_, Sql::Null) => Err(format!(
             "SQL returned NULL for {ty}; use Option<{ty}> for nullable columns"
         )),
-        (Type::Bool, Sql::Numeric(Numeric::Integer(v))) if matches!(v, 0 | 1) => {
-            Ok(Value::Bool(*v == 1))
-        }
+        (Type::Bool, Sql::Numeric(Numeric::Integer(v @ (0 | 1)))) => Ok(Value::Bool(*v == 1)),
         (ty, Sql::Text(v)) if Type::String.accepts(ty) => {
             let value = Value::String(v.as_str().into());
             ebi_core::validate_value(ty, &value)?;
             Ok(value)
         }
-        (Type::Numeric(unit), Sql::Numeric(Numeric::Integer(v))) => Ok(Value::Number(Number {
-            value: Fraction::from(*v),
-            unit: *unit,
-        })),
-        (Type::Numeric(unit), Sql::Numeric(Numeric::Float(v))) => Ok(Value::Number(Number {
-            value: math::from_f64(f64::from(*v))?,
-            unit: *unit,
-        })),
+        (ty, Sql::Numeric(n)) if let Some(unit) = ty.numeric_unit() => {
+            let frac = match n {
+                Numeric::Integer(v) => Fraction::from(*v),
+                Numeric::Float(v) => math::from_f64(f64::from(*v))?,
+            };
+            let value = Value::num(frac, unit);
+            ebi_core::validate_value(ty, &value)?;
+            Ok(value)
+        }
         (Type::Fraction, Sql::Text(v)) => {
             validate(&serde_json::Value::String(v.as_str().into()), ty, limits)
         }
@@ -207,7 +264,7 @@ fn read_only(sql: &str, limits: Limits) -> Result<Cmd, String> {
     let mut previous: Option<&[u8]> = None;
     let mut depth = 0;
     for token in Lexer::new(sql.as_bytes()) {
-        let token = token.map_err(|error| error.to_string())?;
+        let token = token.map_err(err_str)?;
         match token.token_type {
             TK_NONE => continue,
             TK_CTIME_KW => return Err("SQL cannot read the current date or time".into()),
@@ -223,33 +280,30 @@ fn read_only(sql: &str, limits: Limits) -> Result<Cmd, String> {
                         name
                     };
                     let name = String::from_utf8_lossy(name).to_ascii_lowercase();
-                    if name.starts_with("pragma_")
-                        || matches!(
-                            name.as_str(),
-                            "random"
-                                | "randomblob"
-                                | "load_extension"
-                                | "date"
-                                | "time"
-                                | "datetime"
-                                | "julianday"
-                                | "unixepoch"
-                                | "strftime"
-                                | "timediff"
-                                | "uuid"
-                                | "uuid4"
-                                | "uuid4_str"
-                                | "uuid7"
-                                | "uuid7_str"
-                                | "gen_random_uuid"
-                                | "attach"
-                                | "detach"
-                                // These can allocate a requested size in one VM instruction.
-                                | "zeroblob"
-                                | "printf"
-                                | "format"
-                        )
-                    {
+                    const FORBIDDEN: &[&str] = &[
+                        "random",
+                        "randomblob",
+                        "load_extension",
+                        "date",
+                        "time",
+                        "datetime",
+                        "julianday",
+                        "unixepoch",
+                        "strftime",
+                        "timediff",
+                        "uuid",
+                        "uuid4",
+                        "uuid4_str",
+                        "uuid7",
+                        "uuid7_str",
+                        "gen_random_uuid",
+                        "attach",
+                        "detach",
+                        "zeroblob",
+                        "printf",
+                        "format",
+                    ];
+                    if name.starts_with("pragma_") || FORBIDDEN.contains(&name.as_str()) {
                         return Err(format!(
                             "SQL function '{name}' is unavailable in read-only queries"
                         ));
@@ -262,17 +316,38 @@ fn read_only(sql: &str, limits: Limits) -> Result<Cmd, String> {
         previous = Some(token.value);
     }
     let mut parser = Parser::new(sql.as_bytes());
-    let cmd = parser.next_cmd().map_err(|error| error.to_string())?;
-    if parser
-        .next_cmd()
-        .map_err(|error| error.to_string())?
-        .is_some()
-    {
+    let cmd = parser.next_cmd().map_err(err_str)?;
+    if parser.next_cmd().map_err(err_str)?.is_some() {
         return Err("SQL queries do not accept multiple statements".into());
     }
     match cmd {
         Some(cmd @ Cmd::Stmt(Stmt::Select(_))) => Ok(cmd),
         _ => Err("query requires one read-only SELECT or WITH statement".into()),
+    }
+}
+
+fn check_columns(
+    count: usize,
+    limits: Limits,
+    message: impl FnOnce() -> String,
+) -> Result<(), String> {
+    (count <= limits.max_values.min(2000))
+        .then_some(())
+        .ok_or_else(message)
+}
+
+fn bind_map(parameters: Option<&Value>) -> Result<BTreeMap<String, Sql>, String> {
+    match parameters {
+        Some(Value::Record(fields)) => fields
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), input(v)?)))
+            .collect(),
+        Some(Value::Dict(fields)) => fields
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), json_input(v)?)))
+            .collect(),
+        None => Ok(BTreeMap::new()),
+        _ => Err("SQL params require Dict or a named record".into()),
     }
 }
 
@@ -315,7 +390,7 @@ impl Database {
             OpenOptions::new(Arc::new(SqliteDialect)),
         )
         .and_then(|engine| engine.connect())
-        .map_err(|error| error.to_string())?;
+        .map_err(err_str)?;
         db.set_dqs_dml(false);
         db.set_temp_store(turso_core::TempStore::Memory);
         let run = |sql: &str| db.execute(sql).map_err(|error| format!("SQLite: {error}"));
@@ -325,15 +400,7 @@ impl Database {
             "PRAGMA max_page_count={}",
             (limits.max_bytes / PAGE_BYTES).max(1)
         ))?;
-        let steps = Arc::new(AtomicU64::new(0));
-        let used = steps.clone();
-        let max = limits.max_sql_steps;
-        db.set_progress_handler(
-            1,
-            Some(Box::new(move || {
-                used.fetch_add(1, Ordering::Relaxed) >= max
-            })),
-        );
+        let steps = count_instructions(&db, limits);
         let mut cells = limits.max_values;
         run("BEGIN")?;
         for (name, table) in tables {
@@ -347,9 +414,9 @@ impl Database {
                 ));
             };
             let columns = columns(name, items)?;
-            if columns.len() > limits.max_values.min(2000) {
-                return Err(format!("SQL input '{name}' exceeds column budget"));
-            }
+            check_columns(columns.len(), limits, || {
+                format!("SQL input '{name}' exceeds column budget")
+            })?;
             let definitions = columns
                 .iter()
                 .map(|(name, storage, nullable)| {
@@ -370,16 +437,18 @@ impl Database {
                 quote(name),
                 vec!["?"; columns.len()].join(",")
             );
-            let mut statement = db.prepare(&insert).map_err(|error| error.to_string())?;
+            let mut statement = db.prepare(&insert).map_err(err_str)?;
             for (index, row) in items.iter().enumerate() {
-                cells = cells
-                    .checked_sub(columns.len() + 1)
-                    .ok_or("SQL input value budget exceeded")?;
+                consume(
+                    &mut cells,
+                    columns.len() + 1,
+                    "SQL input value budget exceeded",
+                )?;
                 let values = row_values(name, index, row, &items.element_type, &columns)?;
                 for (index, value) in (1..).zip(values) {
                     statement
                         .bind_at(NonZeroUsize::new(index).unwrap(), value)
-                        .map_err(|error| error.to_string())?;
+                        .map_err(err_str)?;
                 }
                 statement
                     .run_ignore_rows()
@@ -388,15 +457,13 @@ impl Database {
             }
         }
         run("COMMIT")?;
-        let mut page_count = db
-            .prepare("PRAGMA page_count")
-            .map_err(|error| error.to_string())?;
+        let mut page_count = db.prepare("PRAGMA page_count").map_err(err_str)?;
         let pages = page_count
             .run_one_step_blocking(|| Ok(()), || Ok(()))
-            .map_err(|error| error.to_string())?
+            .map_err(err_str)?
             .ok_or("SQLite did not report a page count")?
             .get::<i64>(0)
-            .map_err(|error| error.to_string())?;
+            .map_err(err_str)?;
         let bytes = usize::try_from(pages)
             .unwrap_or(usize::MAX)
             .saturating_mul(PAGE_BYTES);
@@ -441,14 +508,12 @@ impl Database {
         let steps = &self.steps;
         let prepared = (|| -> Result<Value, String> {
             let template_parameters = matches!(parameters,Some(Value::Record(fields)) if fields.keys().any(|name|name.starts_with(ebi_core::sql::PARAMETER_PREFIX)));
-            let query = read_only(sql, limits).and_then(|cmd| {
-                db.prepare_translated_cmd(cmd, sql)
-                    .map_err(|error| error.to_string())
-            });
+            let query = read_only(sql, limits)
+                .and_then(|cmd| db.prepare_translated_cmd(cmd, sql).map_err(err_str));
             let mut statement = query.map_err(|error|if template_parameters{format!("SQL: {error}. Interpolation holes bind scalar values; use SqlIdent(name) for table/column names, and place value holes outside SQL quotes and comments")}else{format!("SQL: {error}")})?;
-            if statement.num_columns() > limits.max_values.min(2000) {
-                return Err("SQL result column budget exceeded".into());
-            }
+            check_columns(statement.num_columns(), limits, || {
+                "SQL result column budget exceeded".into()
+            })?;
             let columns = (0..statement.num_columns())
                 .map(|index| statement.get_column_name(index).into_owned())
                 .collect::<Vec<_>>();
@@ -473,18 +538,7 @@ impl Database {
                     columns.len()
                 ));
             }
-            let parameters = match parameters {
-                Some(Value::Record(fields)) => fields
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), input(v)?)))
-                    .collect::<Result<BTreeMap<_, _>, String>>()?,
-                Some(Value::Dict(fields)) => fields
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), json_input(v)?)))
-                    .collect::<Result<_, String>>()?,
-                None => BTreeMap::new(),
-                _ => return Err("SQL params require Dict or a named record".into()),
-            };
+            let parameters = bind_map(parameters)?;
             let mut bound = BTreeSet::new();
             for index in 1..=statement.parameters_count() {
                 let index = NonZeroUsize::new(index).unwrap();
@@ -494,9 +548,7 @@ impl Database {
                     .and_then(|name| name.strip_prefix(':').map(str::to_owned))
                     .ok_or("SQL parameters must use :name, not positional ? parameters")?;
                 let value = parameters.get(&name).ok_or_else(|| format!("missing SQL parameter :{name}; use {{value}} interpolation in a Template instead of a separate params argument"))?;
-                statement
-                    .bind_at(index, value.clone())
-                    .map_err(|error| error.to_string())?;
+                statement.bind_at(index, value.clone()).map_err(err_str)?;
                 bound.insert(name);
             }
             if parameters.keys().any(|k| !bound.contains(k)) {
@@ -505,52 +557,57 @@ impl Database {
                 );
             }
             let mut rows = vec![];
-            let mut bytes = 0usize;
+            let mut remaining_bytes = limits.max_bytes;
             while let Some(row) = statement
                 .run_one_step_blocking(|| Ok(()), || Ok(()))
                 .map_err(|e| format!("SQL execution: {e}"))?
             {
-                cells = cells
-                    .checked_sub(columns.len() + 1)
-                    .ok_or("SQL result value budget exceeded")?;
-                let mut fields = BTreeMap::new();
-                let mut unstructured = ebi_core::Dict::new();
+                consume(
+                    &mut cells,
+                    columns.len() + 1,
+                    "SQL result value budget exceeded",
+                )?;
                 for (i, name) in columns.iter().enumerate() {
-                    let value = row.get_value(i);
-                    let length = match value {
+                    let length = match row.get_value(i) {
                         Sql::Text(v) => v.as_str().len(),
                         Sql::Blob(v) => v.len(),
                         _ => std::mem::size_of::<f64>(),
                     };
-                    bytes = bytes
-                        .checked_add(length + name.len())
-                        .filter(|n| *n <= limits.max_bytes)
-                        .ok_or("SQL result byte budget exceeded")?;
-                    if *row_type.as_ref() == Type::Dict {
-                        unstructured.insert(name.clone(), dynamic(value)?.into());
-                    } else {
-                        let ty = match row_type.as_ref() {
-                            Type::Record(types) => &types[name],
-                            ty => ty,
-                        };
-                        fields.insert(
-                            name.clone(),
-                            output(value, ty, limits).map_err(|error| {
-                                format!("SQL row {}, column '{name}': {error}", rows.len())
-                            })?,
-                        );
-                    }
+                    consume(
+                        &mut remaining_bytes,
+                        length.saturating_add(name.len()),
+                        "SQL result byte budget exceeded",
+                    )?;
                 }
-                rows.push(if *row_type.as_ref() == Type::Dict {
-                    Value::Dict(unstructured)
-                } else if matches!(row_type.as_ref(), Type::Record(_)) {
-                    Value::Record(fields.into())
-                } else {
-                    fields
-                        .pop_first()
-                        .expect("validated scalar SQL result column")
-                        .1
-                });
+                let row_index = rows.len();
+                let item = match row_type.as_ref() {
+                    Type::Dict => Value::Dict(
+                        columns
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                Ok((name.clone(), Arc::new(dynamic(row.get_value(i))?)))
+                            })
+                            .collect::<Result<_, String>>()?,
+                    ),
+                    Type::Record(types) => Value::record(
+                        columns
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                output(row.get_value(i), &types[name], limits)
+                                    .map(|v| (name.clone(), v))
+                                    .map_err(|e| {
+                                        format!("SQL row {row_index}, column '{name}': {e}")
+                                    })
+                            })
+                            .collect::<Result<Vec<_>, String>>()?,
+                    ),
+                    ty => output(row.get_value(0), ty, limits).map_err(|e| {
+                        format!("SQL row {row_index}, column '{}': {e}", columns[0])
+                    })?,
+                };
+                rows.push(item);
             }
             if let Type::List(_, length) = result
                 && !length.allows(rows.len())
@@ -588,14 +645,10 @@ pub fn query(
 #[derive(Default)]
 pub struct Databases {
     entries: ebi_core::cache::Cache<String, std::sync::Mutex<Database>>,
-    capacity: (usize, usize),
 }
 impl Databases {
     pub fn configure(&mut self, bytes: usize, entries: usize) {
-        if self.capacity != (bytes, entries) {
-            self.entries = ebi_core::cache::Cache::new(bytes, entries);
-            self.capacity = (bytes, entries);
-        }
+        self.entries.configure(bytes, entries);
     }
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -628,4 +681,8 @@ impl Databases {
             instructions,
         })
     }
+}
+
+fn err_str(e: impl std::fmt::Display) -> String {
+    e.to_string()
 }

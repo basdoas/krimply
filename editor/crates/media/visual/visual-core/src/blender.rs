@@ -1,59 +1,106 @@
+use shrimply_resource_pipeline::process::ProcessTask;
+use std::{path::PathBuf, task::Poll};
+
+use ika::image::Raster;
 use panko_core::Fraction;
 use shrimply_asset::{Asset, AssetSnapshot};
 use shrimply_project_document::project::{
-    BlenderPreviewDownsample, BlenderRenderMethod, CanvasSize, VideoItem, VideoItemContent,
+    BlenderItem, BlenderRenderMethod, CanvasSize, VideoItem, VideoItemContent,
     generated_source_time_at,
 };
-use std::{
-    path::PathBuf,
-    sync::{Arc, mpsc},
-};
-
-pub fn loading_pixels(size: CanvasSize) -> Result<Vec<u8>, String> {
-    use panko::Color;
-
-    ika::loading_screen::render(
-        [size.width, size.height],
-        shrimply_i18n::text("Starting Blender…").as_ref(),
-        Color::new(104, 51, 12, 255),
-        Color::new(255, 174, 85, 255),
-    )
-}
-
-pub struct Frame {
-    pub pixels: Arc<[u8]>,
-    pub width: u32,
-    pub height: u32,
-    pub display_scale: panko::Vec2,
-}
 
 pub enum Status {
     Empty,
     Loading,
-    Ready(Arc<Frame>),
+    Ready(Raster),
+}
+
+#[derive(Default)]
+enum State<S: Send + 'static> {
+    #[default]
+    Idle,
+    Opening(ProcessTask<S>),
+    Ready(Box<S>),
+    Failed(String),
+}
+
+// Only the owner schedules cleanup. The detached state must drop normally
+// when the background task releases it.
+pub(crate) struct SessionHandle<S: Send + 'static>(State<S>);
+
+impl<S: Send + 'static> Default for SessionHandle<S> {
+    fn default() -> Self {
+        Self(State::Idle)
+    }
+}
+
+impl<S: Send + 'static> SessionHandle<S> {
+    pub(crate) fn ready(&self) -> Option<&S> {
+        match &self.0 {
+            State::Ready(session) => Some(session),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn close(&mut self) {
+        let session = std::mem::take(&mut self.0);
+        // Session teardown terminates and reaps the child process.
+        if matches!(session, State::Ready(_) | State::Opening(_)) {
+            shrimply_rpc::spawn_blocking(move || drop(session));
+        }
+    }
+
+    pub(crate) fn poll_ready(
+        &mut self,
+        label: &'static str,
+        wake: Option<&crate::generated::SourceWake>,
+        open: impl FnOnce() -> Result<Box<dyn FnOnce() -> Result<S, String> + Send>, String>,
+    ) -> Result<Option<&mut S>, String> {
+        let mut open = Some(open);
+        loop {
+            match &mut self.0 {
+                State::Idle => {
+                    let task_fn = open.take().expect("open closure used once")()?;
+                    self.0 =
+                        State::Opening(shrimply_dependency_queue::enqueue_cpu(label, move |_| {
+                            task_fn()
+                        }));
+                }
+                State::Opening(task) => match task.poll_with_wake(wake) {
+                    Poll::Ready(Ok(s)) => self.0 = State::Ready(Box::new(s)),
+                    Poll::Ready(Err(e)) => self.0 = State::Failed(e),
+                    Poll::Pending => return Ok(None),
+                },
+                State::Failed(e) => return Err(e.clone()),
+                State::Ready(session) => return Ok(Some(session)),
+            }
+        }
+    }
+}
+
+impl<S: Send + 'static> Drop for SessionHandle<S> {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 pub struct Source {
     file: Asset,
     snapshot: AssetSnapshot,
-    scene: String,
-    view_layer: String,
-    camera: String,
-    render_method: BlenderRenderMethod,
-    preview_render_method: BlenderRenderMethod,
-    preview_downsample: BlenderPreviewDownsample,
+    settings: BlenderItem,
     canvas_size: CanvasSize,
     binary: Option<PathBuf>,
-    session: SessionState,
-    frame: Option<Arc<Frame>>,
+    session: SessionHandle<shrimply_blender_core::Session>,
+    frame: Option<Raster>,
     rendered: Option<(Fraction, shrimply_blender_core::RenderMethod, CanvasSize)>,
 }
 
-enum SessionState {
-    Idle,
-    Opening(mpsc::Receiver<Result<shrimply_blender_core::Session, String>>),
-    Ready(shrimply_blender_core::Session),
-    Failed(String),
+fn pick<'a>(preferred: &'a str, fallback: &'a str) -> &'a str {
+    if preferred.is_empty() {
+        fallback
+    } else {
+        preferred
+    }
 }
 
 impl Source {
@@ -65,15 +112,10 @@ impl Source {
         Ok(Self {
             file: item.file.clone(),
             snapshot: item.file.snapshot()?,
-            scene: blender.scene.clone(),
-            view_layer: blender.view_layer.clone(),
-            camera: blender.camera.clone(),
-            render_method: blender.render_method,
-            preview_render_method: blender.preview_render_method,
-            preview_downsample: blender.preview_downsample,
+            settings: (**blender).clone(),
             canvas_size,
             binary: shrimply_blender_core::binary(),
-            session: SessionState::Idle,
+            session: SessionHandle::default(),
             frame: None,
             rendered: None,
         })
@@ -85,6 +127,7 @@ impl Source {
         canvas_size: CanvasSize,
         position: panko_core::Time,
         content_accurate: bool,
+        wake: Option<&crate::generated::SourceWake>,
     ) -> Result<Status, String> {
         if !self.matches(item, canvas_size) {
             *self = Self::new(item, canvas_size)?;
@@ -95,82 +138,40 @@ impl Source {
         let Some(source_time) = generated_source_time_at(item, position) else {
             return Ok(Status::Empty);
         };
-        let binary = self
-            .binary
-            .clone()
-            .ok_or("Choose a compatible Blender binary in Preferences")?;
-        if matches!(self.session, SessionState::Idle) {
-            let blend = self.snapshot.path().to_path_buf();
-            let (sender, receiver) = mpsc::channel();
-            std::thread::Builder::new()
-                .name("blender-startup".into())
-                .spawn(move || {
-                    let _ = sender.send(shrimply_blender_core::Session::open(&binary, &blend));
-                })
-                .map_err(|error| format!("Could not start Blender worker: {error}"))?;
-            self.session = SessionState::Opening(receiver);
+        let blend = self.snapshot.path().to_path_buf();
+        let binary = self.binary.clone();
+        let Some(session) = self.session.poll_ready("Open Blender", wake, move || {
+            let binary = binary.ok_or("Choose a compatible Blender binary in Preferences")?;
+            Ok(Box::new(move || {
+                shrimply_blender_core::Session::open(&binary, &blend)
+            }))
+        })?
+        else {
             return Ok(Status::Loading);
-        }
-        let opened = match &self.session {
-            SessionState::Opening(receiver) => match receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Empty) => return Ok(Status::Loading),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Some(Err("Blender startup worker stopped unexpectedly".into()))
-                }
-            },
-            _ => None,
-        };
-        if let Some(opened) = opened {
-            self.session = match opened {
-                Ok(session) => SessionState::Ready(session),
-                Err(error) => SessionState::Failed(error),
-            };
-        }
-        if let SessionState::Failed(error) = &self.session {
-            return Err(error.clone());
-        }
-        let SessionState::Ready(session) = &mut self.session else {
-            return Err("Blender session entered an invalid state".into());
         };
         let scene = session
             .metadata()
             .scenes
             .iter()
-            .find(|scene| blender.scene.is_empty() || scene.name == blender.scene)
+            .find(|s| blender.scene.is_empty() || s.name == blender.scene)
             .ok_or_else(|| format!("Blender scene {:?} was not found", blender.scene))?;
-        let scene_name = if blender.scene.is_empty() {
-            scene.name.clone()
-        } else {
-            blender.scene.clone()
-        };
-        let view_layer = if blender.view_layer.is_empty() {
-            scene.active_view_layer.clone()
-        } else {
-            blender.view_layer.clone()
-        };
-        let camera = if blender.camera.is_empty() {
-            scene.active_camera.clone()
-        } else {
-            blender.camera.clone()
-        };
+        let scene_name = pick(&blender.scene, &scene.name).to_owned();
+        let view_layer = pick(&blender.view_layer, &scene.active_view_layer).to_owned();
+        let camera = pick(&blender.camera, &scene.active_camera).to_owned();
         if view_layer.is_empty() || camera.is_empty() {
             return Err(format!(
                 "Blender scene {scene_name:?} has no view layer or camera"
             ));
         }
+        use shrimply_blender_core::RenderMethod as Dst;
         let method = match if content_accurate {
             blender.render_method
         } else {
             blender.preview_render_method
         } {
-            BlenderRenderMethod::Solid => shrimply_blender_core::RenderMethod::Solid,
-            BlenderRenderMethod::MaterialPreview => {
-                shrimply_blender_core::RenderMethod::MaterialPreview
-            }
-            BlenderRenderMethod::SceneRenderer => {
-                shrimply_blender_core::RenderMethod::SceneRenderer
-            }
+            BlenderRenderMethod::Solid => Dst::Solid,
+            BlenderRenderMethod::MaterialPreview => Dst::MaterialPreview,
+            BlenderRenderMethod::SceneRenderer => Dst::SceneRenderer,
         };
         let downsample = if content_accurate {
             1
@@ -197,7 +198,7 @@ impl Source {
         }) {
             Ok(rendered) => rendered,
             Err(error) => {
-                self.session = SessionState::Idle;
+                self.session.close();
                 self.frame = None;
                 self.rendered = None;
                 return Err(error);
@@ -206,22 +207,7 @@ impl Source {
         if rendered.width != render_size.width || rendered.height != render_size.height {
             return Err("Blender returned a frame with the wrong dimensions".into());
         }
-        let expected = usize::try_from(u64::from(rendered.width) * u64::from(rendered.height))
-            .ok()
-            .and_then(|pixels| pixels.checked_mul(size_of::<u32>()))
-            .ok_or("Blender frame size overflow")?;
-        if rendered.pixels.len() != expected {
-            return Err("Blender returned a frame with the wrong byte length".into());
-        }
-        let frame = Arc::new(Frame {
-            pixels: rendered.pixels.into(),
-            width: rendered.width,
-            height: rendered.height,
-            display_scale: panko::Vec2::new(
-                canvas_size.width as f32 / rendered.width as f32,
-                canvas_size.height as f32 / rendered.height as f32,
-            ),
-        });
+        let frame = Raster::from_rgba8([rendered.width, rendered.height], rendered.pixels)?;
         self.rendered = Some((source_time.seconds, method, render_size));
         self.frame = Some(frame.clone());
         Ok(Status::Ready(frame))
@@ -233,12 +219,7 @@ impl Source {
         };
         self.file == item.file
             && self.snapshot.is_current()
-            && self.scene == blender.scene
-            && self.view_layer == blender.view_layer
-            && self.camera == blender.camera
-            && self.render_method == blender.render_method
-            && self.preview_render_method == blender.preview_render_method
-            && self.preview_downsample == blender.preview_downsample
+            && self.settings == **blender
             && self.canvas_size == canvas_size
             && self.binary == shrimply_blender_core::binary()
     }

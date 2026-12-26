@@ -6,6 +6,8 @@
 #include <libavutil/common.h>
 #include <libavutil/display.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/log.h>
+#include <libavutil/mem.h>
 #include <libswscale/swscale.h>
 #include <errno.h>
 #include <math.h>
@@ -101,6 +103,8 @@ static int is_braw_tag(uint32_t tag) {
 }
 
 EMSCRIPTEN_KEEPALIVE IkaVideo *ika_video_open(int source, double length) {
+    // Browser stderr reports even informational custom I/O notices as errors.
+    av_log_set_level(AV_LOG_WARNING);
     const int io_bytes = 64 * 1024;
     IkaVideo *video = av_mallocz(sizeof(*video));
     if (!video)
@@ -186,6 +190,9 @@ fail:
     return NULL;
 }
 
+EMSCRIPTEN_KEEPALIVE int ika_video_has_audio(const IkaVideo *v) {
+    return av_find_best_stream(v->format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) >= 0;
+}
 EMSCRIPTEN_KEEPALIVE int ika_video_width(const IkaVideo *v) { return v->stream->codecpar->width; }
 EMSCRIPTEN_KEEPALIVE int ika_video_height(const IkaVideo *v) { return v->stream->codecpar->height; }
 EMSCRIPTEN_KEEPALIVE int ika_video_rotation(const IkaVideo *v) { return v->rotation; }
@@ -214,14 +221,35 @@ EMSCRIPTEN_KEEPALIVE int ika_video_premultiplied(const IkaVideo *v) {
 EMSCRIPTEN_KEEPALIVE const uint8_t *ika_video_config(const IkaVideo *v) { return v->stream->codecpar->extradata; }
 EMSCRIPTEN_KEEPALIVE int ika_video_config_size(const IkaVideo *v) { return v->stream->codecpar->extradata_size; }
 
-EMSCRIPTEN_KEEPALIVE int ika_video_seek(IkaVideo *video, double microseconds) {
+static double presentation_us(const IkaVideo *video, int64_t pts) {
+    if (pts == AV_NOPTS_VALUE)
+        return NAN;
+    return (double)av_rescale_q(pts - video->first_pts, video->stream->time_base, AV_TIME_BASE_Q);
+}
+
+static int64_t seek_timestamp(const IkaVideo *video, double microseconds) {
     // Rounding up can skip the containing frame when the next tick is a keyframe.
     const int64_t position = av_rescale_q_rnd((int64_t)microseconds, AV_TIME_BASE_Q,
                                               video->stream->time_base, AV_ROUND_DOWN);
     if (position > INT64_MAX - FFMAX(video->first_pts, 0))
+        return AV_NOPTS_VALUE;
+    return video->first_pts + position;
+}
+
+EMSCRIPTEN_KEEPALIVE int ika_video_can_advance(const IkaVideo *video, double previous, double target) {
+    const int64_t end = seek_timestamp(video, target);
+    if (end == AV_NOPTS_VALUE)
+        return 0;
+    const AVIndexEntry *entry = avformat_index_get_entry_from_timestamp(
+        video->stream, end, AVSEEK_FLAG_BACKWARD);
+    return entry && presentation_us(video, entry->timestamp) > previous;
+}
+
+EMSCRIPTEN_KEEPALIVE int ika_video_seek(IkaVideo *video, double microseconds) {
+    const int64_t position = seek_timestamp(video, microseconds);
+    if (position == AV_NOPTS_VALUE)
         return AVERROR(EINVAL);
-    const int result = av_seek_frame(video->format, video->stream->index,
-                                    video->first_pts + position, AVSEEK_FLAG_BACKWARD);
+    const int result = av_seek_frame(video->format, video->stream->index, position, AVSEEK_FLAG_BACKWARD);
     if (result >= 0) {
         av_packet_unref(video->packet);
         video->eof = 0;
@@ -242,11 +270,6 @@ EMSCRIPTEN_KEEPALIVE int ika_video_packet(IkaVideo *video) {
     return result == AVERROR_EOF ? 0 : result;
 }
 
-static double presentation_us(const IkaVideo *video, int64_t pts) {
-    if (pts == AV_NOPTS_VALUE)
-        return NAN;
-    return (double)av_rescale_q(pts - video->first_pts, video->stream->time_base, AV_TIME_BASE_Q);
-}
 EMSCRIPTEN_KEEPALIVE double ika_packet_time(const IkaVideo *v) {
     int64_t pts = v->packet->pts;
     if (pts == AV_NOPTS_VALUE &&
@@ -310,6 +333,31 @@ EMSCRIPTEN_KEEPALIVE void ika_frame_release(AVFrame *frame) { av_frame_free(&fra
 EMSCRIPTEN_KEEPALIVE double ika_frame_time(const IkaVideo *v, const AVFrame *frame) {
     return presentation_us(v, frame->best_effort_timestamp);
 }
+// Match libswscale's BT.601 default when the stream omits the matrix.
+// The shader reads four chroma samples per word. Other layouts and color
+// spaces stay on the general swscale path.
+EMSCRIPTEN_KEEPALIVE int ika_frame_i420(IkaVideo *video, const AVFrame *frame, uint8_t *bytes, int capacity) {
+    if (frame->width != ika_video_width(video) || frame->height != ika_video_height(video))
+        return AVERROR_INVALIDDATA;
+    if (frame->format != AV_PIX_FMT_YUV420P || frame->width % 8 || frame->height % 2 ||
+        (frame->flags & AV_FRAME_FLAG_INTERLACED) ||
+        (frame->colorspace != AVCOL_SPC_BT709 && frame->colorspace != AVCOL_SPC_BT470BG &&
+         frame->colorspace != AVCOL_SPC_SMPTE170M && frame->colorspace != AVCOL_SPC_UNSPECIFIED) ||
+        (frame->color_primaries != AVCOL_PRI_BT709 && frame->color_primaries != AVCOL_PRI_BT470BG &&
+         frame->color_primaries != AVCOL_PRI_SMPTE170M && frame->color_primaries != AVCOL_PRI_UNSPECIFIED) ||
+        (frame->color_trc != AVCOL_TRC_BT709 && frame->color_trc != AVCOL_TRC_SMPTE170M &&
+         frame->color_trc != AVCOL_TRC_UNSPECIFIED))
+        return 0;
+    if (capacity < 16)
+        return AVERROR(ENOMEM);
+    uint32_t header[] = {frame->width, frame->height, frame->height,
+                         4u | (frame->color_range == AVCOL_RANGE_JPEG) | ((frame->colorspace != AVCOL_SPC_BT709) << 1)};
+    memcpy(bytes, header, sizeof(header));
+    int size = av_image_copy_to_buffer(bytes + 16, capacity - 16, (const uint8_t *const *)frame->data,
+                                       frame->linesize, frame->format, frame->width, frame->height, 1);
+    return size < 0 ? size : size + 16;
+}
+
 EMSCRIPTEN_KEEPALIVE int ika_frame_rgba(IkaVideo *video, const AVFrame *frame, uint8_t *bytes, int capacity) {
     if (frame->width != ika_video_width(video) || frame->height != ika_video_height(video))
         return AVERROR_INVALIDDATA;

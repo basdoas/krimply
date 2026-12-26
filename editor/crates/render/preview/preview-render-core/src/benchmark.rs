@@ -17,6 +17,26 @@ use std::{
 
 const WORKER_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_FRAMES: u64 = 120;
+const MAX_SCRUB_FRAMES: u64 = 120;
+
+fn scrub_schedule(count: u64) -> Vec<u64> {
+    let n = count.min(MAX_SCRUB_FRAMES) as usize;
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut order = Vec::with_capacity(n);
+    let mut prev = u64::MAX;
+    for _ in 0..n {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut target = (state >> 16) % count;
+        if target == prev {
+            target = (target + 1) % count;
+        }
+        prev = target;
+        order.push(target);
+    }
+    order
+}
 
 pub struct Report<F> {
     pub text: String,
@@ -58,77 +78,6 @@ enum Event<F> {
     Render(VideoEvent<F>),
 }
 
-/// Real native clips, kept in memory: benchmark fixtures never edit project files.
-pub fn scene(mut project: Project, kind: &str) -> Result<Project, String> {
-    use shrimply_project_document::{Time, VideoItem, VisualTrack};
-    use shrimply_property_model::timeline_value::{
-        TimelineBase, TimelineCurveKeyframe, TimelineValue,
-    };
-    let (animated, kind) = kind
-        .strip_prefix("animated-")
-        .map_or((false, kind), |kind| (true, kind));
-    let (video, text, shape) = match kind {
-        "project" => return Ok(project),
-        "text" => (false, true, false),
-        "shape" => (false, false, true),
-        "video-text" => (true, true, false),
-        "video-shape" => (true, false, true),
-        "text-shape" => (false, true, true),
-        _ => {
-            return Err(
-                "Scene must be project, text, shape, video-text, video-shape or text-shape".into(),
-            );
-        }
-    };
-    let end = project.duration();
-    project.audio_tracks.clear();
-    project.caption_tracks.clear();
-    if !video {
-        project.video_tracks.clear();
-    }
-    let first_generated = project.video_tracks.len();
-    if text {
-        project.video_tracks.push(VisualTrack {
-            items: vec![VideoItem::text_item(project.canvas_size, Time::ZERO, end)],
-            ..Default::default()
-        });
-    }
-    if shape {
-        project.video_tracks.push(VisualTrack {
-            items: vec![VideoItem::shape_item(project.canvas_size, Time::ZERO, end)],
-            ..Default::default()
-        });
-    }
-    for (index, track) in project.video_tracks[first_generated..]
-        .iter_mut()
-        .enumerate()
-    {
-        let item = &mut track.items[0];
-        if text && shape {
-            item.transform.position = TimelineValue::new_const(panko::vec2(
-                (index + 1) as f32 * project.canvas_size.width as f32 / 3.0,
-                project.canvas_size.height as f32 / 2.0,
-            ));
-        }
-        if animated {
-            item.transform.rotation_degrees.base = TimelineBase::Keyframes(
-                [(Time::ZERO, 0.0), (end, 360.0)]
-                    .into_iter()
-                    .map(|(time, value)| TimelineCurveKeyframe {
-                        id: uuid::Uuid::new_v4(),
-                        time,
-                        value,
-                        interpolation_to_next: shrimply_project_document::Interpolation::Linear,
-                    })
-                    .collect(),
-            );
-        }
-    }
-    project.ensure_ids();
-    project.validate()?;
-    Ok(project)
-}
-
 pub fn run<F: Send + 'static>(
     project: Project,
     count: u64,
@@ -158,48 +107,63 @@ pub fn run<F: Send + 'static>(
         let mut report = String::new();
         let mut passes = Vec::new();
         let mut completed_frame = None;
-        for pass in ["Cold", "Warm"] {
+        for (pass, accuracy, schedule) in [
+            (
+                "Cold",
+                CompositeAccuracy::CONTINUOUS_FULLY_ACCURATE,
+                (0..count).collect::<Vec<_>>(),
+            ),
+            (
+                "Warm",
+                CompositeAccuracy::CONTINUOUS_FULLY_ACCURATE,
+                (0..count).collect::<Vec<_>>(),
+            ),
+            (
+                "Scrub",
+                CompositeAccuracy::TIME_ACCURATE,
+                scrub_schedule(count),
+            ),
+        ] {
+            let pass_frames = schedule.len() as u64;
             shrimply_profiling::clear();
             let started = Instant::now();
-            let mut samples = Vec::new();
-            let mut intervals = Vec::new();
+            let (mut samples, mut intervals) = (Vec::new(), Vec::new());
             let mut last_completed = None;
             let mut first_frame = Duration::ZERO;
             let mut cleared_frames = 0;
             let mut submitted = None;
-            let send_frame = |index| {
-                let position = time_from_frame(index, fps).ok_or("Invalid frame position")?;
+            let send_frame = |frame_index| {
+                let position = time_from_frame(frame_index, fps).ok_or("Invalid frame position")?;
                 commands
-                    .send(VideoCommand::Render {
-                        position,
-                        accuracy: CompositeAccuracy::CONTINUOUS_FULLY_ACCURATE,
-                    })
+                    .send(VideoCommand::Render { position, accuracy })
                     .map_err(|e| e.to_string())
             };
             let mut frame_started = Instant::now();
-            send_frame(0)?;
-            for index in 0..count {
-                let position = time_from_frame(index, fps).ok_or("Invalid frame position")?;
+            send_frame(schedule[0])?;
+            for (step, &frame_index) in schedule.iter().enumerate() {
+                let position = time_from_frame(frame_index, fps).ok_or("Invalid frame position")?;
+                let next_index = schedule.get(step + 1).copied();
                 let deadline = frame_started + WORKER_TIMEOUT;
                 let mut next_started = None;
                 let mut notification = submitted.take();
                 loop {
-                    let event = if let Some(position) = notification.take() {
-                        Event::Submitted(position)
+                    let event = if let Some(pos) = notification.take() {
+                        Event::Submitted(pos)
                     } else {
                         let timeout = deadline
                             .checked_duration_since(Instant::now())
-                            .ok_or_else(|| format!("{pass} frame {index} timed out"))?;
+                            .ok_or_else(|| format!("{pass} frame {frame_index} timed out"))?;
                         events
                             .recv_timeout(timeout)
-                            .map_err(|error| format!("{pass} frame {index}: {error}"))?
+                            .map_err(|e| format!("{pass} frame {frame_index}: {e}"))?
                     };
                     match event {
                         Event::Submitted(rendered) if rendered == position => {
-                            // Keep one successor in flight without superseding the current render.
-                            if index + 1 < count && next_started.is_none() {
+                            if let Some(next) = next_index
+                                && next_started.is_none()
+                            {
                                 next_started = Some(Instant::now());
-                                send_frame(index + 1)?;
+                                send_frame(next)?;
                             }
                         }
                         Event::Submitted(rendered)
@@ -208,8 +172,16 @@ pub fn run<F: Send + 'static>(
                             submitted = Some(rendered);
                         }
                         Event::Render(
-                            VideoEvent::Error(error) | VideoEvent::RenderError { error, .. },
-                        ) => return Err(error),
+                            VideoEvent::Error(e) | VideoEvent::RenderError { error: e, .. },
+                        ) => {
+                            return Err(e);
+                        }
+                        Event::Render(VideoEvent::Frame {
+                            position: rendered,
+                            settled: false,
+                            loading: false,
+                            ..
+                        }) if rendered == position => return Err("Benchmark media offline".into()),
                         Event::Render(VideoEvent::Frame {
                             position: rendered,
                             frame,
@@ -236,13 +208,14 @@ pub fn run<F: Send + 'static>(
                 } else {
                     first_frame = completed.duration_since(started);
                 }
-                if index + 1 < count {
-                    frame_started = if let Some(started) = next_started {
-                        started
-                    } else {
-                        let started = Instant::now();
-                        send_frame(index + 1)?;
-                        started
+                if let Some(next) = next_index {
+                    frame_started = match next_started {
+                        Some(started) => started,
+                        None => {
+                            let started = Instant::now();
+                            send_frame(next)?;
+                            started
+                        }
                     };
                 }
             }
@@ -251,13 +224,13 @@ pub fn run<F: Send + 'static>(
             samples.sort_unstable();
             intervals.sort_unstable();
             let rate = frame_rate_from_duration(elapsed).ok_or("Empty benchmark duration")?
-                * Fraction::from(count);
+                * Fraction::from(pass_frames);
             let steady_rate = frame_rate_from_duration(steady).ok_or("Empty steady duration")?
-                * Fraction::from(count - 1);
+                * Fraction::from(pass_frames - 1);
             let profile = shrimply_profiling::report_json();
-            let measurement = Pass {
+            let m = Pass {
                 pass,
-                frames: count,
+                frames: pass_frames,
                 cleared_frames,
                 elapsed_ns: elapsed.as_nanos(),
                 fps: rate.to_string(),
@@ -269,10 +242,14 @@ pub fn run<F: Send + 'static>(
                 max_ns: *samples.last().expect("frame samples"),
                 profile: serde_json::from_str(&profile).expect("serialized profiling report"),
             };
-            writeln!(report, "pipeline pass={pass} frames={count} elapsed_ns={} fps={rate} steady_fps={steady_rate} first_frame_ns={} p50_ns={} p95_ns={} p95_delivery_interval_ns={} max_ns={} cleared_frames={cleared_frames}",
-                measurement.elapsed_ns, measurement.first_frame_ns, measurement.p50_ns, measurement.p95_ns, measurement.p95_delivery_interval_ns, measurement.max_ns).expect("write benchmark report");
+            writeln!(
+                report,
+                "pipeline pass={pass} frames={pass_frames} elapsed_ns={} fps={rate} steady_fps={steady_rate} first_frame_ns={} p50_ns={} p95_ns={} p95_delivery_interval_ns={} max_ns={} cleared_frames={cleared_frames}",
+                m.elapsed_ns, m.first_frame_ns, m.p50_ns, m.p95_ns, m.p95_delivery_interval_ns, m.max_ns
+            )
+            .expect("write benchmark report");
             writeln!(report, "profile pass={pass} {profile}").expect("write profile");
-            passes.push(measurement);
+            passes.push(m);
         }
         Ok(Report {
             text: report,
@@ -280,7 +257,6 @@ pub fn run<F: Send + 'static>(
             frame: completed_frame,
         })
     })();
-    // Stop on errors as well; never leave a benchmark renderer running in the app.
     let _ = commands.send(VideoCommand::Stop);
     drop(commands);
     let deadline = Instant::now() + WORKER_TIMEOUT;
@@ -289,13 +265,13 @@ pub fn run<F: Send + 'static>(
             .checked_duration_since(Instant::now())
             .ok_or("GPU worker shutdown timed out")?;
         match events.recv_timeout(timeout) {
-            Ok(Event::Render(VideoEvent::Error(error) | VideoEvent::RenderError { error, .. }))
+            Ok(Event::Render(VideoEvent::Error(e) | VideoEvent::RenderError { error: e, .. }))
                 if result.is_ok() =>
             {
-                result = Err(error)
+                result = Err(e);
             }
             Ok(_) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(error) => return Err(format!("GPU worker shutdown: {error}")),
         }
     }

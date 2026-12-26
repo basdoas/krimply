@@ -12,9 +12,8 @@ pub(super) const SHARED_HISTORY_LIMIT: usize = 32;
 pub struct ProjectSession {
     versions: Vec<Arc<Project>>,
     index: usize,
-    revision: u64,
     history_limit: usize,
-    coalesce_group: Option<String>,
+    coalesce_group: Option<Box<str>>,
 }
 
 impl ProjectSession {
@@ -22,12 +21,11 @@ impl ProjectSession {
         Self::at_revision(project, 0, HISTORY_LIMIT)
     }
 
-    pub fn at_revision(project: Arc<Project>, revision: u64, history_limit: usize) -> Self {
+    pub fn at_revision(project: Arc<Project>, _revision: u64, history_limit: usize) -> Self {
         assert!(history_limit > 0);
         Self {
             versions: vec![project],
             index: 0,
-            revision,
             history_limit,
             coalesce_group: None,
         }
@@ -35,10 +33,6 @@ impl ProjectSession {
 
     pub fn current(&self) -> &Arc<Project> {
         &self.versions[self.index]
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.revision
     }
 
     /// Publish a validated project as the next committed version.
@@ -55,9 +49,8 @@ impl ProjectSession {
                 self.versions.remove(0);
             }
             self.index = self.versions.len() - 1;
-            self.coalesce_group = coalesce_group.map(str::to_owned);
+            self.coalesce_group = coalesce_group.map(Into::into);
         }
-        self.advance_revision();
     }
 
     /// Rebase retained author history over a peer revision. Stop history at
@@ -97,7 +90,6 @@ impl ProjectSession {
         self.versions.drain(..first);
         self.index -= first;
         self.finish_coalesced_edit();
-        self.advance_revision();
     }
 
     pub fn finish_coalesced_edit(&mut self) {
@@ -118,7 +110,6 @@ impl ProjectSession {
         self.versions[self.index] = Arc::new(std::mem::replace(project, restored));
         self.index = index;
         self.finish_coalesced_edit();
-        self.advance_revision();
         true
     }
 
@@ -129,26 +120,16 @@ impl ProjectSession {
             self.index.checked_sub(1)
         }
     }
-
-    fn advance_revision(&mut self) {
-        self.revision = self
-            .revision
-            .checked_add(1)
-            .expect("project session revision overflow");
-    }
 }
 
 impl Project {
     pub fn clear_view_state(&mut self) {
+        self.return_to_main();
         self.cursor_position = None;
         self.timeline_zoom = None;
-        self.expanded_sequence_paths.clear();
     }
 
     pub fn copy_view_state_from(&mut self, source: &Self) {
-        self.cursor_position = source.cursor_position;
-        self.timeline_zoom = source.timeline_zoom;
-        self.expanded_sequence_paths
-            .clone_from(&source.expanded_sequence_paths);
+        self.restore_sequence_view(source);
     }
 }

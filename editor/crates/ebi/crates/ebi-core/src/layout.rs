@@ -4,6 +4,7 @@ use crate::{
     Align, Animation, Direction, Element, Fraction, Geometry, Number, PositionMode, Unit, Vec2,
     list_views::{self, ListViews, Selection},
     math::to_f64,
+    timeline_diff,
 };
 use ika::layout::{
     flow,
@@ -55,39 +56,34 @@ impl Animation {
         mut native: impl FnMut(&mut Element, Fraction) -> Result<(), String>,
         mut reuse: impl FnMut(usize, &crate::Layer) -> Option<Element>,
     ) -> Result<Vec<Element>, String> {
-        if !crate::math::finite(&time) || time < Fraction::from(0) {
-            return Err("sample time must be finite and nonnegative".into());
-        }
-        if width <= Fraction::from(0) || height <= Fraction::from(0) {
+        timeline_diff::check_sample_time(time, "sample time")?;
+        if width <= 0.into() || height <= 0.into() {
             return Err("viewport dimensions must be positive".into());
         }
-        let width = to_f64(width)?;
-        let height = to_f64(height)?;
+        let size = [to_f64(width)?, to_f64(height)?];
         let mut sampler = None;
         let mut elements = Vec::new();
         for (index, layer) in self.layers.iter().enumerate() {
             if !layer.visible_at(time)? {
                 continue;
             }
-            if let Some(element) = reuse(index, layer) {
-                elements.push(element);
+            if let Some(el) = reuse(index, layer) {
+                elements.push(el);
                 continue;
             }
-            if sampler.is_none() {
-                let mut frame_sampler = self.reactive.sampler(time)?;
-                frame_sampler.use_shader_images = use_shader_images;
-                sampler = Some(frame_sampler);
-            }
+            let frame_sampler = match &mut sampler {
+                Some(s) => s,
+                None => {
+                    let mut s = self.reactive.sampler(time)?;
+                    s.use_shader_images = use_shader_images;
+                    sampler.insert(s)
+                }
+            };
             let mut element = layer.element.clone();
-            self.sample_in_place(
-                &mut element,
-                time,
-                sampler.as_mut().expect("frame sampler"),
-                &mut |_, _| Ok(()),
-            )?;
+            self.sample_in_place(&mut element, time, frame_sampler, &mut |_, _| Ok(()), false)?;
             tree::resolve(
                 &mut element,
-                [width, height],
+                size,
                 &mut EbiLayout {
                     lists: Some(&self.list_views),
                     native: &mut native,
@@ -101,20 +97,28 @@ impl Animation {
 }
 
 pub fn resolve(element: &mut Element, parent_width: f64, parent_height: f64) -> Result<(), String> {
+    resolve_with(element, [parent_width, parent_height], |_, _| Ok(()))
+}
+
+pub fn resolve_with(
+    element: &mut Element,
+    size: [f64; 2],
+    mut native: impl FnMut(&mut Element, Fraction) -> Result<(), String>,
+) -> Result<(), String> {
     tree::resolve(
         element,
-        [parent_width, parent_height],
+        size,
         &mut EbiLayout {
             lists: None,
-            native: &mut |_, _| Ok(()),
+            native: &mut native,
             time: 0.into(),
         },
     )
 }
 
 pub fn extent(element: &Element) -> Result<(f64, f64), String> {
-    let [width, height] = tree::extent(element, false)?;
-    Ok((width, height))
+    let [w, h] = tree::extent(element, false)?;
+    Ok((w, h))
 }
 
 type MeasureNative<'a> = dyn FnMut(&mut Element, Fraction) -> Result<(), String> + 'a;
@@ -128,9 +132,9 @@ struct EbiLayout<'a> {
 impl EbiLayout<'_> {
     fn selection(&self, id: &str) -> Result<Option<Selection<'_>>, String> {
         self.lists
-            .map(|lists| lists.selection(id, self.time))
+            .map(|l| l.selection(id, self.time))
             .transpose()
-            .map(|selection| selection.flatten().filter(|selection| selection.active))
+            .map(|s| s.flatten().filter(|s| s.active))
     }
 }
 
@@ -138,22 +142,20 @@ impl tree::Host<Element> for EbiLayout<'_> {
     fn measure(&mut self, node: &mut Element) -> Result<(), String> {
         (self.native)(node, self.time)
     }
-
     fn destination_len(&self, id: &str) -> Result<Option<usize>, String> {
-        Ok(self.selection(id)?.map(|selection| selection.to.len()))
+        Ok(self.selection(id)?.map(|s| s.to.len()))
     }
-
     fn list_transition(
         &self,
         id: &str,
     ) -> Result<Option<tree::ListTransition<'_, Element>>, String> {
         self.selection(id)?
-            .map(|selection| {
+            .map(|s| {
                 Ok(tree::ListTransition {
-                    from: list_views::elements(selection.from)?.collect(),
-                    to: list_views::elements(selection.to)?.collect(),
-                    progress: selection.progress,
-                    appearance: selection.appearance,
+                    from: list_views::elements(s.from)?.collect(),
+                    to: list_views::elements(s.to)?.collect(),
+                    progress: s.progress,
+                    appearance: s.appearance,
                 })
             })
             .transpose()
@@ -167,15 +169,12 @@ impl tree::Dimension for Number {
             unit: Unit::Length,
         }
     }
-
     fn value(self) -> Fraction {
         self.value
     }
-
     fn is_points(self) -> bool {
         self.unit == Unit::Length
     }
-
     fn is_percentage(self) -> bool {
         self.unit == Unit::Percent
     }
@@ -201,7 +200,6 @@ impl Node for Element {
     fn id(&self) -> &str {
         &self.id
     }
-
     fn kind(&self) -> tree::Kind {
         match self.geometry.as_ref() {
             Geometry::Box { .. } => tree::Kind::Box,
@@ -212,44 +210,33 @@ impl Node for Element {
             _ => tree::Kind::Other,
         }
     }
-
     fn size(&self) -> [Option<Number>; 2] {
         [self.layout.width, self.layout.height]
     }
-
-    fn set_size(&mut self, [width, height]: [Option<Number>; 2]) {
-        self.layout.width = width;
-        self.layout.height = height;
+    fn set_size(&mut self, [w, h]: [Option<Number>; 2]) {
+        self.layout.width = w;
+        self.layout.height = h;
     }
-
     fn child_count(&self) -> Option<usize> {
-        self.geometry.children().map(|children| children.len())
+        self.geometry.children().map(|c| c.len())
     }
-
     fn children(&self) -> impl Iterator<Item = &Self> {
-        self.geometry
-            .children()
-            .into_iter()
-            .flat_map(|children| children.iter())
+        self.geometry.children().into_iter().flat_map(|c| c.iter())
     }
-
     fn children_mut(&mut self) -> impl Iterator<Item = &mut Self> {
         // Keep empty and leaf geometry shared across sampled frames.
-        let children = if self.child_count().is_some_and(|count| count > 0) {
+        let children = if self.child_count().is_some_and(|n| n > 0) {
             Arc::make_mut(&mut self.geometry).children_mut()
         } else {
             None
         };
-        children
-            .into_iter()
-            .flat_map(|children| children.iter_mut())
+        children.into_iter().flat_map(|c| c.iter_mut())
     }
-
     fn box_style(&self) -> tree::BoxStyle {
         tree::BoxStyle {
             gap: self.layout.gap,
             padding: self.layout.padding,
-            direction: self.layout.direction.map(|direction| match direction {
+            direction: self.layout.direction.map(|d| match d {
                 Direction::Row => flow::Direction::Row,
                 Direction::Column => flow::Direction::Column,
             }),
@@ -259,7 +246,6 @@ impl Node for Element {
             flex: self.layout.flex,
         }
     }
-
     fn child_style(&self) -> tree::ChildStyle<Number> {
         tree::ChildStyle {
             absolute: self.layout.position_mode == PositionMode::Absolute,
@@ -268,7 +254,6 @@ impl Node for Element {
             basis: self.layout.flex_basis,
         }
     }
-
     fn anchor(&self) -> tree::Anchor<Number> {
         tree::Anchor {
             alignment: [self.layout.x_align.into(), self.layout.y_align.into()],
@@ -278,7 +263,6 @@ impl Node for Element {
             horizontal_offset: self.horizontal.offset,
         }
     }
-
     fn set_horizontal_origin(&mut self, origin: Fraction) {
         self.horizontal.origin = Number {
             value: origin,
@@ -286,45 +270,35 @@ impl Node for Element {
         };
         self.horizontal.offset = 0.into();
     }
-
     fn position(&mut self) -> (&mut [f64; 2], bool) {
         (
             &mut self.position.values,
             self.position.unit == Unit::Percent,
         )
     }
-
     fn place(&mut self, position: [f64; 2], in_flow: bool) {
-        self.position = Vec2 {
-            values: position,
-            unit: Unit::Length,
-        };
+        self.position = Vec2::length(position[0], position[1]);
         if in_flow {
             self.layout.x_align = Align::Start;
             self.layout.y_align = Align::Start;
         }
     }
-
     fn text(&self) -> Self::Text {
         (self.layout.text.white_space, self.layout.text.overflow_wrap)
     }
-
-    fn inherit_text(&mut self, (white_space, overflow_wrap): Self::Text) {
-        self.layout.text.white_space = self.layout.text.white_space.or(white_space);
-        self.layout.text.overflow_wrap = self.layout.text.overflow_wrap.or(overflow_wrap);
+    fn inherit_text(&mut self, (ws, ow): Self::Text) {
+        self.layout.text.white_space = self.layout.text.white_space.or(ws);
+        self.layout.text.overflow_wrap = self.layout.text.overflow_wrap.or(ow);
     }
-
     fn constrain_text(&mut self, width: Fraction) {
         self.layout.text.width = Some(width);
     }
-
     fn media_size(&self) -> Option<[Fraction; 2]> {
         match self.geometry.as_ref() {
             Geometry::Media { width, height, .. } => Some([*width, *height]),
             _ => None,
         }
     }
-
     fn resize_media(&mut self) -> Result<(), String> {
         let Geometry::Media {
             asset,
@@ -336,8 +310,8 @@ impl Node for Element {
             return Ok(());
         };
         let mut next = [
-            self.layout.width.map_or(*width, |width| width.value),
-            self.layout.height.map_or(*height, |height| height.value),
+            self.layout.width.map_or(*width, |w| w.value),
+            self.layout.height.map_or(*height, |h| h.value),
         ];
         if !matches!(asset.source(), crate::media::Source::Kernel(_)) {
             let aspect = [asset.width, asset.height];
@@ -355,35 +329,35 @@ impl Node for Element {
         }
         Ok(())
     }
-
     fn scale(&self) -> Fraction {
         self.scale
     }
-
     fn rotation(&self) -> Fraction {
         self.rotation
     }
-
     fn stroke_width(&self) -> Option<Fraction> {
-        self.stroke.as_ref().map(|stroke| stroke.width)
+        self.stroke.as_ref().map(|s| s.width)
     }
-
     fn appearance(&mut self) -> (&mut Fraction, &mut Fraction) {
         (&mut self.opacity, &mut self.scale)
     }
-
     fn bounds_at_origin(
         &self,
         rotation: Fraction,
         scale: f64,
     ) -> Result<([f64; 2], [f64; 2]), String> {
-        let bounds = crate::verify::bounds_at(self, Vec2::zero(Unit::Length), rotation, scale)?;
-        Ok((bounds.min.values, bounds.max.values))
+        let b = crate::verify::bounds_at(self, Vec2::zero(Unit::Length), rotation, scale)?;
+        Ok((b.min.values, b.max.values))
     }
-
+    fn finish_children(&mut self) -> Result<(), String> {
+        if let Some(placement) = self.layout.placement.as_deref() {
+            placement.apply(self)?;
+        }
+        Ok(())
+    }
     fn positioned_bounds(&self) -> Result<([f64; 2], [f64; 2]), String> {
-        let bounds = crate::verify::bounds(self)?;
-        Ok((bounds.min.values, bounds.max.values))
+        let b = crate::verify::bounds(self)?;
+        Ok((b.min.values, b.max.values))
     }
 }
 

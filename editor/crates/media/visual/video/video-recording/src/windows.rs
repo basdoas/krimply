@@ -1,17 +1,18 @@
 use crate::{
-    LiveSessionEvent, LiveVideoConfig, live_preview,
-    screen::ScreenRecorder,
-    writer::{BYTES_PER_PIXEL, CaptureFormat},
+    LiveSessionEvent, LiveVideoConfig,
+    live_preview::{self, BYTES_PER_PIXEL},
+    screen::CaptureRecorder,
+    writer::CaptureFormat,
 };
 
 use ffmpeg::format::Pixel;
 use ffmpeg_next as ffmpeg;
 use panko_core::Fraction;
 
-use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -19,12 +20,12 @@ use std::thread;
 
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCapturePicker,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCapturePicker,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{E_ABORT, ERROR_CANCELLED, HMODULE, HWND};
+use windows::Win32::Foundation::{E_ABORT, ERROR_CANCELLED, HMODULE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -41,8 +42,8 @@ use windows::core::{IInspectable, Interface, Result as WindowsResult};
 use windows_future::{AsyncStatus, IAsyncOperation};
 
 const WGC_FRAME_POOL_SIZE: i32 = 2;
-const CAPTURE_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 const HUNDRED_NANOSECONDS_TO_NANOSECONDS: i64 = 100;
+
 struct CapturedFrame {
     bytes: Vec<u8>,
     width: u32,
@@ -54,53 +55,121 @@ struct CapturedFrame {
 struct Readback {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    capture_device: windows::core::AgileReference<IDirect3DDevice>,
+    pool_size: SizeInt32,
     staging: Option<(D3D11_TEXTURE2D_DESC, ID3D11Texture2D)>,
 }
 
-fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext, IDirect3DDevice), String> {
-    let mut device = None;
-    let mut context = None;
-    unsafe {
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )
+impl Readback {
+    fn new(pool_size: SizeInt32) -> Result<Self, String> {
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        let device = device.ok_or("D3D11 did not return a device")?;
+        let context = context.ok_or("D3D11 did not return an immediate context")?;
+        let dxgi: IDXGIDevice = device.cast().map_err(|e| e.to_string())?;
+        let capture_device: IDirect3DDevice =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+                .and_then(|value| value.cast())
+                .map_err(|e| e.to_string())?;
+        Ok(Self {
+            device,
+            context,
+            capture_device: windows::core::AgileReference::new(&capture_device)
+                .map_err(|e| e.to_string())?,
+            pool_size,
+            staging: None,
+        })
     }
-    .map_err(windows_error)?;
-    let device = device.ok_or("D3D11 did not return a device")?;
-    let context = context.ok_or("D3D11 did not return an immediate context")?;
-    let capture_device = create_capture_device(&device).map_err(windows_error)?;
-    Ok((device, context, capture_device))
-}
-
-fn create_capture_device(device: &ID3D11Device) -> WindowsResult<IDirect3DDevice> {
-    let dxgi: IDXGIDevice = device.cast()?;
-    unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }.and_then(|value| value.cast())
-}
-
-fn read_frame(
-    readback: &Mutex<Readback>,
-    frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
-) -> WindowsResult<CapturedFrame> {
-    let result = read_frame_inner(readback, frame);
-    let _ = frame.Close();
-    result
+    fn read_frame(
+        &mut self,
+        frame: &Direct3D11CaptureFrame,
+        content: SizeInt32,
+        buf: &mut Vec<u8>,
+    ) -> WindowsResult<CapturedFrame> {
+        let width = u32::try_from(content.Width).map_err(|_| E_ABORT)?;
+        let height = u32::try_from(content.Height).map_err(|_| E_ABORT)?;
+        let row_bytes = (width as usize)
+            .checked_mul(BYTES_PER_PIXEL)
+            .ok_or(E_ABORT)?;
+        let stride = i32::try_from(row_bytes).map_err(|_| E_ABORT)?;
+        if width == 0 || height == 0 {
+            return Err(E_ABORT.into());
+        }
+        let surface = frame.Surface()?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+        let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        let mut source_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut source_desc) };
+        if width > source_desc.Width || height > source_desc.Height {
+            return Err(E_ABORT.into());
+        }
+        let needs_staging = self.staging.as_ref().is_none_or(|(desc, _)| {
+            desc.Width != source_desc.Width || desc.Height != source_desc.Height
+        });
+        if needs_staging {
+            let mut desc = source_desc;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.MiscFlags = 0;
+            let mut staging = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut staging))?
+            };
+            self.staging = Some((
+                desc,
+                staging.ok_or_else(|| windows::core::Error::from(E_ABORT))?,
+            ));
+        }
+        let (_, staging) = self.staging.as_ref().expect("staging texture exists");
+        unsafe { self.context.CopyResource(staging, &source) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?
+        };
+        let row_pitch = mapped.RowPitch as usize;
+        let source = unsafe {
+            std::slice::from_raw_parts(mapped.pData.cast::<u8>(), row_pitch * height as usize)
+        };
+        live_preview::copy_strided_into(source, row_pitch, row_bytes, height as usize, buf);
+        unsafe { self.context.Unmap(staging, 0) };
+        let timestamp = frame.SystemRelativeTime().ok().map(|time| {
+            time.duration
+                .saturating_mul(HUNDRED_NANOSECONDS_TO_NANOSECONDS)
+        });
+        Ok(CapturedFrame {
+            bytes: std::mem::take(buf),
+            width,
+            height,
+            stride,
+            timestamp,
+        })
+    }
 }
 
 fn next_capture_frame(
     pool: &Direct3D11CaptureFramePool,
-    pool_size: &Mutex<SizeInt32>,
     readback: &Mutex<Readback>,
+    buf: &mut Vec<u8>,
 ) -> WindowsResult<Option<CapturedFrame>> {
     match pool.TryGetNextFrame() {
-        Ok(frame) => read_frame_and_resize(pool, pool_size, readback, &frame),
+        Ok(frame) => read_frame_and_resize(pool, readback, &frame, buf),
         Err(error) if error.code().is_ok() => Ok(None),
         Err(error) => Err(error),
     }
@@ -108,119 +177,35 @@ fn next_capture_frame(
 
 fn read_frame_and_resize(
     pool: &Direct3D11CaptureFramePool,
-    pool_size: &Mutex<SizeInt32>,
     readback: &Mutex<Readback>,
-    frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
+    frame: &Direct3D11CaptureFrame,
+    buf: &mut Vec<u8>,
 ) -> WindowsResult<Option<CapturedFrame>> {
     let content = frame.ContentSize()?;
-    let current = *pool_size.lock().map_err(|_| E_ABORT)?;
-    if content.Width == current.Width && content.Height == current.Height {
-        return read_frame(readback, frame).map(Some);
-    }
-    let captured = if content.Width > 0
-        && content.Height > 0
-        && content.Width <= current.Width
-        && content.Height <= current.Height
+    let mut rb = readback.lock().map_err(|_| E_ABORT)?;
+    let current = rb.pool_size;
+    let same_size = content.Width == current.Width && content.Height == current.Height;
+    let captured = if same_size
+        || (content.Width > 0
+            && content.Height > 0
+            && content.Width <= current.Width
+            && content.Height <= current.Height)
     {
-        read_frame(readback, frame).map(Some)
+        rb.read_frame(frame, content, buf).map(Some)
     } else {
-        let _ = frame.Close();
         Ok(None)
     };
-    if content.Width > 0 && content.Height > 0 {
-        let device = {
-            let readback = readback.lock().map_err(|_| E_ABORT)?;
-            create_capture_device(&readback.device)?
-        };
+    let _ = frame.Close();
+    if !same_size && content.Width > 0 && content.Height > 0 {
         pool.Recreate(
-            &device,
+            &rb.capture_device.resolve()?,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             WGC_FRAME_POOL_SIZE,
             content,
         )?;
-        *pool_size.lock().map_err(|_| E_ABORT)? = content;
+        rb.pool_size = content;
     }
     captured
-}
-
-fn read_frame_inner(
-    readback: &Mutex<Readback>,
-    frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
-) -> WindowsResult<CapturedFrame> {
-    let content = frame.ContentSize()?;
-    let width = u32::try_from(content.Width).map_err(|_| E_ABORT)?;
-    let height = u32::try_from(content.Height).map_err(|_| E_ABORT)?;
-    if width == 0 || height == 0 {
-        return Err(E_ABORT.into());
-    }
-    let surface = frame.Surface()?;
-    let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-    let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
-    let mut source_desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { source.GetDesc(&mut source_desc) };
-    if width > source_desc.Width || height > source_desc.Height {
-        return Err(E_ABORT.into());
-    }
-    let mut readback = readback.lock().map_err(|_| E_ABORT)?;
-    let needs_staging = readback.staging.as_ref().is_none_or(|(desc, _)| {
-        desc.Width != source_desc.Width || desc.Height != source_desc.Height
-    });
-    if needs_staging {
-        let mut desc = source_desc;
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.BindFlags = 0;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        desc.MiscFlags = 0;
-        let mut staging = None;
-        unsafe {
-            readback
-                .device
-                .CreateTexture2D(&desc, None, Some(&mut staging))?
-        };
-        readback.staging = Some((
-            desc,
-            staging.ok_or_else(|| windows::core::Error::from(E_ABORT))?,
-        ));
-    }
-    let staging = readback
-        .staging
-        .as_ref()
-        .expect("staging texture exists")
-        .1
-        .clone();
-    unsafe { readback.context.CopyResource(&staging, &source) };
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe {
-        readback
-            .context
-            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?
-    };
-    let row_bytes = width as usize * BYTES_PER_PIXEL;
-    let row_pitch = mapped.RowPitch as usize;
-    let mut bytes = vec![0; row_bytes * height as usize];
-    let source = unsafe {
-        std::slice::from_raw_parts(mapped.pData.cast::<u8>(), row_pitch * height as usize)
-    };
-    for row in 0..height as usize {
-        bytes[row * row_bytes..(row + 1) * row_bytes]
-            .copy_from_slice(&source[row * row_pitch..row * row_pitch + row_bytes]);
-    }
-    unsafe { readback.context.Unmap(&staging, 0) };
-    let timestamp = frame.SystemRelativeTime().ok().map(|time| {
-        time.duration
-            .saturating_mul(HUNDRED_NANOSECONDS_TO_NANOSECONDS)
-    });
-    Ok(CapturedFrame {
-        bytes,
-        width,
-        height,
-        stride: i32::try_from(row_bytes).map_err(|_| E_ABORT)?,
-        timestamp,
-    })
-}
-
-fn windows_error(error: windows::core::Error) -> String {
-    error.to_string()
 }
 
 fn picker_cancelled(error: &windows::core::Error) -> bool {
@@ -234,7 +219,7 @@ impl WinrtApartment {
     fn new() -> Result<Self, String> {
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }
             .map(|()| Self(std::marker::PhantomData))
-            .map_err(windows_error)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -251,18 +236,41 @@ enum LiveWindowsCommand {
     Failed(String),
 }
 
+#[derive(Default)]
+struct CaptureInbox {
+    latest: Option<CapturedFrame>,
+    spare_buf: Vec<u8>,
+    commands: VecDeque<LiveWindowsCommand>,
+}
+
+impl CaptureInbox {
+    fn recycle(&mut self, buf: Vec<u8>) {
+        if self.spare_buf.capacity() < buf.capacity() {
+            self.spare_buf = buf;
+        }
+    }
+}
+
+type SharedInbox = Arc<(Mutex<CaptureInbox>, Condvar)>;
+
+fn push_command(inbox: &SharedInbox, command: LiveWindowsCommand) {
+    if let Ok(mut guard) = inbox.0.lock() {
+        guard.commands.push_back(command);
+        inbox.1.notify_one();
+    }
+}
+
 struct LiveSelection {
     operation: IAsyncOperation<GraphicsCaptureItem>,
     config: LiveVideoConfig,
     preview: live_preview::ItemCapture,
-    controls: mpsc::Sender<LiveWindowsCommand>,
-    control_rx: mpsc::Receiver<LiveWindowsCommand>,
+    inbox: SharedInbox,
     events: mpsc::Sender<LiveSessionEvent>,
 }
 
 pub struct LiveScreenSession {
     preview: live_preview::ItemCapture,
-    controls: mpsc::Sender<LiveWindowsCommand>,
+    inbox: SharedInbox,
     events: mpsc::Receiver<LiveSessionEvent>,
     stopped: AtomicBool,
     selection: Mutex<Option<LiveSelection>>,
@@ -273,47 +281,31 @@ impl LiveScreenSession {
     pub fn start(config: LiveVideoConfig) -> Result<Self, String> {
         // The shared coordinator runs on the editor's UI thread.
         let owner = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
-        Self::start_with_owner(config, owner.0 as usize)
-    }
-
-    pub(super) fn start_with_owner(
-        config: LiveVideoConfig,
-        native_window: usize,
-    ) -> Result<Self, String> {
-        if native_window == 0 {
+        if owner.0.is_null() {
             return Err("The Windows capture picker has no owner window".into());
         }
-        let (control_tx, control_rx) = mpsc::channel();
+        let inbox = Arc::new((Mutex::new(CaptureInbox::default()), Condvar::new()));
         let (event_tx, events) = mpsc::channel();
         let winrt = WinrtApartment::new()?;
-        let picker = GraphicsCapturePicker::new().map_err(windows_error)?;
-        let initialize: IInitializeWithWindow = picker.cast().map_err(windows_error)?;
-        unsafe { initialize.Initialize(HWND(native_window as *mut _)) }.map_err(windows_error)?;
-        let operation = picker.PickSingleItemAsync().map_err(windows_error)?;
-        let preview = config.preview();
+        let picker = GraphicsCapturePicker::new().map_err(|e| e.to_string())?;
+        let initialize: IInitializeWithWindow = picker.cast().map_err(|e| e.to_string())?;
+        unsafe { initialize.Initialize(owner) }.map_err(|e| e.to_string())?;
+        let operation = picker.PickSingleItemAsync().map_err(|e| e.to_string())?;
+        let preview = live_preview::ItemCapture::start(config.item_id);
         Ok(Self {
             preview,
-            controls: control_tx.clone(),
+            inbox: inbox.clone(),
             events,
             stopped: AtomicBool::new(false),
             selection: Mutex::new(Some(LiveSelection {
                 operation,
                 config,
                 preview,
-                controls: control_tx,
-                control_rx,
+                inbox,
                 events: event_tx,
             })),
             _winrt: winrt,
         })
-    }
-
-    pub fn begin_recording(&self, fps: Fraction) {
-        let _ = self.controls.send(LiveWindowsCommand::StartRecording(fps));
-    }
-
-    pub fn stop_recording(&self) {
-        let _ = self.controls.send(LiveWindowsCommand::StopRecording);
     }
 
     pub fn stop(&self) {
@@ -323,55 +315,44 @@ impl LiveScreenSession {
             {
                 let _ = selection.operation.Cancel();
             }
-            let _ = self.controls.send(LiveWindowsCommand::Stop);
+            push_command(&self.inbox, LiveWindowsCommand::Stop);
             self.preview.finish();
         }
     }
 
     pub fn try_event(&self) -> Result<LiveSessionEvent, mpsc::TryRecvError> {
         match self.events.try_recv() {
-            Ok(event) => return Ok(event),
             Err(mpsc::TryRecvError::Empty) => {}
-            Err(error) => return Err(error),
+            other => return other,
         }
-        let mut selection = self
+        let mut slot = self
             .selection
             .lock()
             .map_err(|_| mpsc::TryRecvError::Disconnected)?;
-        let Some(pending) = selection.as_ref() else {
+        let Some(pending) = slot.as_ref() else {
             return Err(mpsc::TryRecvError::Empty);
         };
-        match pending.operation.Status() {
-            Ok(AsyncStatus::Started) => Err(mpsc::TryRecvError::Empty),
-            Ok(AsyncStatus::Completed) => {
-                let selection = selection.take().expect("capture selection exists");
+        let status = match pending.operation.Status() {
+            Ok(AsyncStatus::Started) => return Err(mpsc::TryRecvError::Empty),
+            other => other,
+        };
+        let selection = slot.take().expect("capture selection exists");
+        match status {
+            Ok(AsyncStatus::Canceled) => Ok(LiveSessionEvent::Cancelled),
+            Ok(status @ (AsyncStatus::Completed | AsyncStatus::Error)) => {
                 match selection.operation.GetResults() {
-                    Ok(item) => {
+                    Ok(item) if status == AsyncStatus::Completed => {
                         thread::spawn(move || run_live_windows_capture(item, selection));
                         Err(mpsc::TryRecvError::Empty)
                     }
-                    Err(error) if picker_cancelled(&error) => Ok(LiveSessionEvent::Cancelled),
-                    Err(error) => Ok(LiveSessionEvent::Error(windows_error(error))),
-                }
-            }
-            Ok(AsyncStatus::Canceled) => {
-                selection.take();
-                Ok(LiveSessionEvent::Cancelled)
-            }
-            Ok(AsyncStatus::Error) => {
-                let selection = selection.take().expect("capture selection exists");
-                match selection.operation.GetResults() {
-                    Err(error) if picker_cancelled(&error) => Ok(LiveSessionEvent::Cancelled),
-                    Err(error) => Ok(LiveSessionEvent::Error(windows_error(error))),
                     Ok(_) => Ok(LiveSessionEvent::Error(
                         "Windows capture picker reported an error".into(),
                     )),
+                    Err(error) if picker_cancelled(&error) => Ok(LiveSessionEvent::Cancelled),
+                    Err(error) => Ok(LiveSessionEvent::Error(error.to_string())),
                 }
             }
-            Err(error) => {
-                selection.take();
-                Ok(LiveSessionEvent::Error(windows_error(error)))
-            }
+            Err(error) => Ok(LiveSessionEvent::Error(error.to_string())),
             Ok(status) => Ok(LiveSessionEvent::Error(format!(
                 "Windows capture picker returned unknown status {}",
                 status.0
@@ -380,19 +361,19 @@ impl LiveScreenSession {
     }
 }
 
-impl Drop for LiveScreenSession {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
+crate::impl_live_session!(
+    LiveScreenSession,
+    send = |this, cmd| push_command(&this.inbox, cmd),
+    start = |fps| LiveWindowsCommand::StartRecording(fps),
+    stop_recording = LiveWindowsCommand::StopRecording
+);
 
 fn run_live_windows_capture(item: GraphicsCaptureItem, selection: LiveSelection) {
     let LiveSelection {
         operation,
         config,
         preview,
-        controls,
-        control_rx,
+        inbox,
         events,
     } = selection;
     let _winrt = match WinrtApartment::new() {
@@ -404,9 +385,7 @@ fn run_live_windows_capture(item: GraphicsCaptureItem, selection: LiveSelection)
         }
     };
     drop(operation);
-    if let Err(error) =
-        run_live_windows_inner(item, config, preview, controls, control_rx, events.clone())
-    {
+    if let Err(error) = run_live_windows_inner(item, config, preview, inbox, events.clone()) {
         let _ = events.send(LiveSessionEvent::Error(error));
     }
     preview.finish();
@@ -416,74 +395,93 @@ fn run_live_windows_inner(
     item: GraphicsCaptureItem,
     config: LiveVideoConfig,
     preview: live_preview::ItemCapture,
-    controls: mpsc::Sender<LiveWindowsCommand>,
-    control_rx: mpsc::Receiver<LiveWindowsCommand>,
+    inbox: SharedInbox,
     events: mpsc::Sender<LiveSessionEvent>,
 ) -> Result<(), String> {
     ffmpeg::init().map_err(|error| error.to_string())?;
-    let size = item.Size().map_err(windows_error)?;
+    let size = item.Size().map_err(|e| e.to_string())?;
     if size.Width <= 0 || size.Height <= 0 {
         return Err("Windows Graphics Capture selected an empty source".into());
     }
-    let (device, context, capture_device) = create_device()?;
+    let readback = Readback::new(size)?;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &capture_device,
+        &readback
+            .capture_device
+            .resolve()
+            .map_err(|e| e.to_string())?,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
         WGC_FRAME_POOL_SIZE,
         size,
     )
-    .map_err(windows_error)?;
-    let session = pool.CreateCaptureSession(&item).map_err(windows_error)?;
+    .map_err(|e| e.to_string())?;
+    let session = pool
+        .CreateCaptureSession(&item)
+        .map_err(|e| e.to_string())?;
     let _ = session.SetIsCursorCaptureEnabled(config.show_cursor);
-    let readback = Arc::new(Mutex::new(Readback {
-        device,
-        context,
-        staging: None,
-    }));
-    let (frame_tx, frame_rx) = mpsc::sync_channel(WGC_FRAME_POOL_SIZE as usize);
-    let frame_controls = controls.clone();
+    let readback = Arc::new(Mutex::new(readback));
+    let frame_inbox = inbox.clone();
     let frame_readback = readback.clone();
-    let frame_pool_size = Arc::new(Mutex::new(size));
-    let callback_pool_size = frame_pool_size.clone();
     let frame_token = pool
         .FrameArrived(
             &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
                 move |sender, _| {
-                    match sender.ok().and_then(|pool| {
-                        next_capture_frame(pool, &callback_pool_size, &frame_readback)
-                    }) {
-                        Ok(Some(frame)) => {
-                            let _ = frame_tx.try_send(frame);
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            let _ = frame_controls
-                                .send(LiveWindowsCommand::Failed(windows_error(error)));
+                    let mut buf = frame_inbox
+                        .0
+                        .lock()
+                        .map(|mut guard| std::mem::take(&mut guard.spare_buf))
+                        .unwrap_or_default();
+                    let next = sender
+                        .ok()
+                        .and_then(|pool| next_capture_frame(pool, &frame_readback, &mut buf));
+                    if let Ok(mut guard) = frame_inbox.0.lock() {
+                        match next {
+                            Ok(Some(frame)) => {
+                                if let Some(old) = guard.latest.replace(frame) {
+                                    guard.recycle(old.bytes);
+                                }
+                                frame_inbox.1.notify_one();
+                            }
+                            Ok(None) => guard.recycle(buf),
+                            Err(error) => {
+                                guard
+                                    .commands
+                                    .push_back(LiveWindowsCommand::Failed(error.to_string()));
+                                frame_inbox.1.notify_one();
+                            }
                         }
                     }
                     Ok(())
                 },
             ),
         )
-        .map_err(windows_error)?;
-    let closed_controls = controls.clone();
+        .map_err(|e| e.to_string())?;
+    let closed_inbox = inbox.clone();
     let closed_token = item
         .Closed(
             &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-                let _ = closed_controls.send(LiveWindowsCommand::Stop);
+                push_command(&closed_inbox, LiveWindowsCommand::Stop);
                 Ok(())
             }),
         )
-        .map_err(windows_error)?;
-    session.StartCapture().map_err(windows_error)?;
+        .map_err(|e| e.to_string())?;
+    session.StartCapture().map_err(|e| e.to_string())?;
 
-    let mut recorder = ScreenRecorder::new(preview, events);
+    let mut recorder = CaptureRecorder::new(preview, events);
     let mut result = Ok(());
 
     'capture: loop {
-        while let Ok(command) = control_rx.try_recv() {
+        let (commands, frame) = {
+            let mut guard = inbox.0.lock().expect("capture inbox");
+            while guard.commands.is_empty() && guard.latest.is_none() {
+                guard = inbox.1.wait(guard).expect("capture inbox");
+            }
+            (std::mem::take(&mut guard.commands), guard.latest.take())
+        };
+        for command in commands {
             match command {
-                LiveWindowsCommand::StartRecording(fps) => recorder.begin(fps),
+                LiveWindowsCommand::StartRecording(fps) => {
+                    recorder.begin(fps);
+                }
                 LiveWindowsCommand::StopRecording => recorder.finish(),
                 LiveWindowsCommand::Stop => break 'capture,
                 LiveWindowsCommand::Failed(error) => {
@@ -492,23 +490,17 @@ fn run_live_windows_inner(
                 }
             }
         }
-        match frame_rx.recv_timeout(CAPTURE_WAIT_INTERVAL) {
-            Ok(captured) => {
-                let input = CaptureFormat {
-                    pixel: Pixel::BGRA,
-                    width: captured.width,
-                    height: captured.height,
-                    alpha: config.capture_alpha.then_some(true),
-                };
-                recorder.push_frame(
-                    input,
-                    captured.stride,
-                    Cow::Owned(captured.bytes),
-                    captured.timestamp,
-                );
+        if let Some(captured) = frame {
+            let input = CaptureFormat {
+                pixel: Pixel::BGRA,
+                width: captured.width,
+                height: captured.height,
+                alpha: config.capture_alpha.then_some(true),
+            };
+            recorder.push_frame(input, captured.stride, &captured.bytes, captured.timestamp);
+            if let Ok(mut guard) = inbox.0.lock() {
+                guard.recycle(captured.bytes);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 

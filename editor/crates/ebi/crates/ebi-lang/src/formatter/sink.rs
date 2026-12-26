@@ -14,6 +14,7 @@ enum Kind {
     Semicolon,
     Dot,
     Binary,
+    Conditional,
     Unary,
     UnaryWord,
     Comment,
@@ -98,27 +99,31 @@ impl Sink {
     }
 
     pub fn options(&self) -> Option<FormatOptions> {
-        (self.state.suspended == 0).then_some(self.options)
+        self.active().then_some(self.options)
+    }
+    fn active(&self) -> bool {
+        self.state.suspended == 0
     }
 
-    pub fn start_expression(&self) -> Option<usize> {
-        self.options().map(|_| self.docs.len())
+    pub fn start_expression(&self) -> Option<(usize, bool)> {
+        let nested = self.state.last == Some(Kind::Conditional) || self.state.continuation;
+        self.active().then_some((self.docs.len(), nested))
     }
 
-    pub fn end_expression(&mut self, start: Option<usize>) {
-        if let Some(start) = start {
+    pub fn end_expression(&mut self, start: Option<(usize, bool)>) {
+        if let Some((start, nested)) = start {
             let leading = self.docs[start..]
                 .iter()
                 .take_while(|doc| doc.is_line())
                 .count();
-            self.group_from(start + leading);
+            self.group_from(start + leading, nested);
         }
     }
 
-    fn group_from(&mut self, start: usize) {
-        if self.docs.len() > start + 1 {
+    fn group_from(&mut self, start: usize, nested: bool) {
+        if self.docs.len() > start + 1 || nested && self.docs.len() > start {
             let parts = self.docs.split_off(start);
-            self.docs.push(Doc::group(parts));
+            self.docs.push(Doc::group(parts).nest(usize::from(nested)));
         }
     }
 
@@ -156,14 +161,20 @@ impl Sink {
     }
 
     pub fn role(&mut self, role: Role) {
-        if self.state.suspended == 0 {
+        if self.active() {
             self.state.role = Some(role);
         }
     }
 
     pub fn collection(&mut self) {
-        if self.state.suspended == 0 {
+        if self.active() {
             self.state.brace_padding = Some(" ");
+        }
+    }
+
+    pub fn trailing_comma(&mut self) {
+        if self.active() && self.state.last != Some(Kind::Comment) {
+            self.docs.push(Doc::if_break(Doc::text(""), Doc::text(",")));
         }
     }
 
@@ -177,47 +188,48 @@ impl Sink {
 
     pub fn literal(&mut self, text: &str) {
         self.state.suspended -= 1;
-        if self.state.suspended == 0 {
+        if self.active() {
             self.markup(Doc::text(text));
         }
     }
 
     pub fn markup(&mut self, doc: Doc) {
         let space = self.space_before(Kind::Literal);
-        self.gap(space, Kind::Literal);
+        self.gap_with_close(space, Kind::Literal, None);
         self.docs.push(doc.nest(self.depth()));
         self.state.last = Some(Kind::Literal);
         self.state.keyword = None;
     }
 
     pub fn source_line(&mut self) {
-        if self.state.suspended == 0 {
+        if self.active() {
             self.state.source_lines = (self.state.source_lines + 1).min(2);
         }
     }
 
     pub fn statement_boundary(&mut self) {
-        if self.state.suspended == 0 {
+        if self.active() {
             self.state.force_line = true;
         }
     }
 
     pub fn comment(&mut self, text: &str) {
-        if self.state.suspended != 0 {
+        if !self.active() {
             return;
         }
-        self.gap(true, Kind::Comment);
+        self.gap_with_close(true, Kind::Comment, None);
         self.docs.push(Doc::text(text));
         self.state.last = Some(Kind::Comment);
         self.state.force_line = true;
     }
 
     pub fn token(&mut self, text: &str) {
-        if self.state.suspended != 0 {
+        if !self.active() {
             return;
         }
         let role = self.state.role.take();
         let kind = match (text, role) {
+            ("?" | ":", Some(Role::Continuation)) => Kind::Conditional,
             (_, Some(Role::Binary | Role::Continuation)) => Kind::Binary,
             ("not", Some(Role::Unary)) => Kind::UnaryWord,
             (_, Some(Role::Unary)) => Kind::Unary,
@@ -258,6 +270,12 @@ impl Sink {
         } else {
             None
         };
+        if opened.is_some_and(|frame| frame.layout.has_body())
+            && self.state.last == Some(Kind::Comma)
+        {
+            self.docs.pop();
+            self.trailing_comma();
+        }
         let space = self.space_before(kind);
         self.gap_with_close(space, kind, opened);
         self.docs.push(Doc::text(text));
@@ -266,7 +284,7 @@ impl Sink {
             ..
         }) = opened
         {
-            self.group_from(start);
+            self.group_from(start, false);
         }
         if let Kind::Open(token) = kind {
             let padding = self.state.brace_padding.take();
@@ -284,7 +302,7 @@ impl Sink {
         self.state.last = Some(kind);
         self.state.keyword = Keyword::from_name(text);
         self.state.force_line = kind == Kind::Semicolon;
-        self.state.continuation = matches!(role, Some(Role::Continuation));
+        self.state.continuation = kind == Kind::Binary && matches!(role, Some(Role::Continuation));
     }
 
     fn space_before(&self, kind: Kind) -> bool {
@@ -292,7 +310,7 @@ impl Sink {
         let follows_value = matches!(previous, Some(Kind::Word | Kind::Literal | Kind::Close(_)));
         let after_separator = matches!(
             previous,
-            Some(Kind::Binary | Kind::Colon | Kind::Comma | Kind::UnaryWord)
+            Some(Kind::Binary | Kind::Conditional | Kind::Colon | Kind::Comma | Kind::UnaryWord)
         );
         match kind {
             Kind::Close(_)
@@ -304,7 +322,7 @@ impl Sink {
             | Kind::Open(b'<') => false,
             Kind::Open(b'(' | b'[') => after_separator || self.keyword_space(),
             Kind::Open(b'{') => !matches!(previous, None | Some(Kind::Open(_) | Kind::Dot)),
-            Kind::Binary => true,
+            Kind::Binary | Kind::Conditional => true,
             _ => follows_value || after_separator,
         }
     }
@@ -318,17 +336,15 @@ impl Sink {
         })
     }
 
-    fn gap(&mut self, space: bool, kind: Kind) {
-        self.gap_with_close(space, kind, None);
-    }
-
     fn gap_with_close(&mut self, space: bool, kind: Kind, closing: Option<Delimiter>) {
         let lines = std::mem::take(&mut self.state.source_lines);
         let force = std::mem::take(&mut self.state.force_line);
         let continuation = std::mem::take(&mut self.state.continuation);
         let depth = self.depth();
         let previous = self.state.last;
-        let lines = if previous == Some(Kind::Dot) && kind == Kind::Word {
+        let lines = if previous == Some(Kind::Dot) && kind == Kind::Word
+            || previous == Some(Kind::Conditional) && lines == 1 && kind != Kind::Comment
+        {
             0
         } else {
             lines
@@ -344,19 +360,17 @@ impl Sink {
             }
         } else if let Some(frame) = boundary.filter(|frame| frame.layout.has_body()) {
             if closing.is_none() || !is_open(&frame) {
+                let preserve = lines > 0
+                    && (kind == Kind::Comment || frame.token == b'{' && closing.is_none());
                 let flat = match frame.layout {
-                    DelimiterLayout::Group { padding, .. }
-                        if !force && (kind != Kind::Comment || lines == 0) =>
-                    {
-                        Some(padding)
-                    }
+                    DelimiterLayout::Group { padding, .. } if !force && !preserve => Some(padding),
                     _ => None,
                 };
                 line(flat, depth, 1);
             }
         } else if force || lines > 1 || lines > 0 && kind == Kind::Comment {
             line(None, depth, lines.max(1));
-        } else if continuation && kind != Kind::Comment {
+        } else if kind == Kind::Conditional || continuation && kind != Kind::Comment {
             line(Some(" "), depth + 1, 1);
         } else if previous == Some(Kind::Comma)
             && kind != Kind::Comment

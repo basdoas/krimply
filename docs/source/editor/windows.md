@@ -1,43 +1,40 @@
 # Windows
 
-Windows is currently community-supported.
+Windows builds are community-supported.
 
 ## Requirements
 
-* **OS**: Windows 10 or later (x86_64).
-* **GPU**: a compatible NVIDIA GPU (Turing through Blackwell; GTX 900+ may
-  work) with up-to-date NVIDIA drivers.
+- **OS:** Windows 10 or later (x86-64).
+- **GPU:** NVIDIA GPU (Turing through Blackwell; GTX 900+ may work) with current NVIDIA drivers.
+- **Package manager:** [WinGet](https://aka.ms/getwinget) (included with Windows App Installer).
 
-## Install
+## Install with WinGet
 
-### WinGet
+Run the setup script in PowerShell to register the Shrimply WinGet source and
+install Shrimply Tumbleweed (rolling builds from `main`):
 
-Run this one-time setup in an administrator PowerShell window. It checks the
-catalog certificate before trusting it and registers the Shrimply source.
-
-```text
-$catalogCertificate = Join-Path $env:TEMP 'shrimply-winget-catalog.cer'
-Invoke-WebRequest https://soirihiroka.github.io/shrimply-winget/catalog.cer -OutFile $catalogCertificate
-if ((Get-FileHash $catalogCertificate -Algorithm SHA256).Hash -ne '125eb197b73a3c87c3d6fb0b9525f0c1da6736fe8cd248cd452dbe8a86ad7160') {
-    throw 'Shrimply WinGet catalog certificate checksum mismatch.'
-}
-Import-Certificate -FilePath $catalogCertificate -CertStoreLocation Cert:\LocalMachine\TrustedPeople
-winget source add --name shrimply --arg https://soirihiroka.github.io/shrimply-winget/ --type Microsoft.PreIndexed.Package
+```powershell
+irm https://shrimply.pages.dev/install.ps1 | iex
 ```
 
-Then install Shrimply Dev from a regular terminal.
+To install Shrimply Dev (active development builds from `dev`) alongside Tumbleweed (exposes `shrimply-dev`):
 
-```text
-winget install --source shrimply --id Soirihiroka.Shrimply.Dev --exact
+```powershell
+irm https://shrimply.pages.dev/install-dev.ps1 | iex
 ```
 
-To upgrade Shrimply Dev, run the following command.
+Approve the administrator prompt on first install with the same Windows account,
+then open a new terminal to use `shrimply` (or `shrimply-dev`).
 
-```text
+To update to the latest builds:
+
+```powershell
+winget upgrade --source shrimply --id Soirihiroka.Shrimply.Tumbleweed --exact
 winget upgrade --source shrimply --id Soirihiroka.Shrimply.Dev --exact
 ```
 
-### Portable ZIP
+### Portable archive
 
-Download the Windows ZIP from [GitHub Releases](https://github.com/soirihiroka/shrimply/releases),
-extract it, and run `shrimply.exe`.
+Alternatively, download the Windows `.zip` archive (`shrimply-windows-x86_64.zip` for Tumbleweed or `shrimply-dev-windows-x86_64.zip` for Dev) from
+[GitHub Releases](https://github.com/soirihiroka/shrimply/releases), extract it,
+and run `shrimply.exe`.

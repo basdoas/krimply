@@ -1,11 +1,18 @@
-use crate::{edit::MutationResult, preview, protocol::*, query};
+use std::collections::HashSet;
+
 use regex::{Captures, Regex, RegexBuilder};
 use serde_json::json;
 use shrimply_project_document::project::{ItemMut, Project, VideoItemContent};
-use shrimply_property_model::timeline_value::TimelineBase;
-use std::collections::HashSet;
+use shrimply_property_model::{InlineStyle, timeline_value::TimelineBase};
 
-pub fn apply(
+use crate::{edit::MutationResult, protocol::*, query, text};
+
+enum ReplacementPart {
+    Literal(String),
+    Capture(usize),
+}
+
+pub(crate) fn apply(
     project: &mut Project,
     request: &TextReplaceRequest,
 ) -> Result<MutationResult, String> {
@@ -19,97 +26,109 @@ pub fn apply(
     if request
         .range
         .as_ref()
-        .is_some_and(|range| range.end_frame <= range.start_frame)
+        .is_some_and(|r| r.end_frame <= r.start_frame)
     {
         return Err("range must have a positive duration".into());
     }
-    let (regex, replacement, global, sed) = replacement(request)?;
-    let snapshot = preview::saved_snapshot(project.clone(), String::new());
-    let scope = request.scope.clone().unwrap_or_default();
-    let clips = query::all_clips(&snapshot)?.clips;
+    let (regex, parts, global) = replacement(request)?;
     let addresses = if let Some(addresses) = &request.addresses {
-        for address in addresses {
-            query::get_clip(&snapshot, Some(address), None)?;
+        for addr in addresses {
+            if project.item(addr).is_none() {
+                return Err("clip was not found in the live project".into());
+            }
         }
         addresses.clone()
     } else {
-        clips
-            .into_iter()
-            .filter(|clip| {
-                (if request.recursive {
-                    clip.address
-                        .sequence_path()
-                        .starts_with(&scope.sequence_path)
-                } else {
-                    clip.address.sequence_path() == scope.sequence_path
-                }) && request
-                    .track_id
-                    .as_ref()
-                    .is_none_or(|id| clip.address.track_id() == *id)
-                    && request.range.as_ref().is_none_or(|range| {
-                        clip.projected.start.frame < range.end_frame
-                            && clip.projected.end.frame > range.start_frame
-                    })
-            })
-            .map(|clip| clip.address)
-            .collect()
+        query::query_clips_in_project(
+            project,
+            &QueryClipsRequest {
+                all: true,
+                scope: Some(request.scope.clone().unwrap_or_default()),
+                recursive: request.recursive,
+                track_id: request.track_id,
+                range: request.range.clone(),
+                range_match: RangeMatch::Overlaps,
+                ..Default::default()
+            },
+        )?
+        .clips
+        .into_iter()
+        .map(|c| c.address)
+        .collect()
     };
     let mut seen = HashSet::new();
     let mut changed_item_ids = Vec::new();
     let mut diffs = Vec::new();
-    let mut replacements = 0;
-    let mut matched_values = 0;
+    let (mut replacements, mut matched_values) = (0, 0);
     for address in addresses {
-        let model = &address;
-        if !seen.insert((model.kind(), model.track_id(), model.item_id())) {
+        if !seen.insert((address.kind(), address.track_id(), address.item_id())) {
             continue;
         }
         let before = diffs.len();
         {
-            let mut apply_text = |text: &mut String, address: &ClipAddress, property: String| {
-                let count = regex
-                    .find_iter(text)
-                    .take(if global { usize::MAX } else { 1 })
-                    .count();
-                if count == 0 {
-                    return;
-                }
-                matched_values += 1;
-                replacements += count;
-                let substitute = |captures: &Captures<'_>| {
-                    if sed {
-                        expand(&replacement, captures)
+            let mut apply_text =
+                |value: &mut String,
+                 property: String,
+                 mut styles: Option<&mut Vec<InlineStyle>>| {
+                    let mut delta = 0isize;
+                    let mut count = 0;
+                    let sub = |caps: &Captures<'_>| {
+                        count += 1;
+                        let replacement = expand(&parts, caps);
+                        if let Some(styles) = styles.as_deref_mut()
+                            && !styles.is_empty()
+                            && replacement != caps[0]
+                        {
+                            let matched = caps.get(0).expect("regex match");
+                            let start = matched
+                                .start()
+                                .checked_add_signed(delta)
+                                .expect("replacement offset");
+                            InlineStyle::replace_range(
+                                styles,
+                                start..start + matched.len(),
+                                replacement.len(),
+                            );
+                            delta += replacement.len() as isize - matched.len() as isize;
+                        }
+                        replacement
+                    };
+                    let after = if global {
+                        regex.replace_all(value, sub)
                     } else {
-                        replacement.clone()
+                        regex.replace(value, sub)
+                    };
+                    if count == 0 {
+                        return;
+                    }
+                    matched_values += 1;
+                    replacements += count;
+                    if after.as_ref() != value.as_str() {
+                        let after = after.into_owned();
+                        diffs.push(json!({"address": address, "property": property, "before": value, "after": after, "replacements": count}));
+                        *value = after;
                     }
                 };
-                let after = if global {
-                    regex.replace_all(text, substitute)
-                } else {
-                    regex.replace(text, substitute)
-                }
-                .into_owned();
-                if after != *text {
-                    diffs.push(json!({"address": address, "property": property, "before": text, "after": after, "replacements": count}));
-                    *text = after;
-                }
-            };
-
-            match project.item_mut(model).ok_or("text target was not found")? {
-                ItemMut::Comment(item) => apply_text(&mut item.text, &address, "/text".into()),
-                ItemMut::Caption(item) => apply_text(&mut item.text, &address, "/text".into()),
-                ItemMut::Video(item) => {
-                    if let VideoItemContent::Text(text) = &mut item.content {
+            match project
+                .item_mut(&address)
+                .ok_or("text target was not found")?
+            {
+                ItemMut::Comment(i) => apply_text(&mut i.text, "/text".into(), None),
+                ItemMut::Caption(i) => apply_text(&mut i.text, "/text".into(), None),
+                ItemMut::Video(i) => {
+                    if let VideoItemContent::Text(text) = &mut i.content {
                         match &mut text.text.base {
-                            TimelineBase::Const(value) => {
-                                apply_text(value, &address, "/content/text/base/const".into())
-                            }
+                            TimelineBase::Const(v) => apply_text(
+                                v,
+                                "/content/text/base/const".into(),
+                                Some(&mut text.inline_styles),
+                            ),
                             TimelineBase::Keyframes(keys) => {
-                                for (index, key) in keys.iter_mut().enumerate() {
+                                for (idx, k) in keys.iter_mut().enumerate() {
                                     apply_text(
-                                        &mut key.value,
-                                        &address,
-                                        format!("/content/text/base/keyframes/{index}/value"),
+                                        &mut k.value,
+                                        format!("/content/text/base/keyframes/{idx}/value"),
+                                        None,
                                     );
                                 }
                             }
@@ -120,42 +139,43 @@ pub fn apply(
             }
         }
         if diffs.len() != before {
-            changed_item_ids.push(model.item_id());
+            changed_item_ids.push(address.item_id());
         }
     }
     Ok(MutationResult {
         changed_item_ids,
         details: Some(
-            json!({"matched_values":matched_values,"replacements": replacements,"changes":diffs}),
+            json!({"matched_values": matched_values, "replacements": replacements, "changes": diffs}),
         ),
         ..Default::default()
     })
 }
 
-fn replacement(request: &TextReplaceRequest) -> Result<(Regex, String, bool, bool), String> {
-    if let Some(expression) = &request.expression {
+fn replacement(
+    request: &TextReplaceRequest,
+) -> Result<(Regex, Vec<ReplacementPart>, bool), String> {
+    if let Some(expr) = &request.expression {
         if request.find.is_some() || request.replace.is_some() {
             return Err("expression conflicts with find/replace".into());
         }
-        let mut chars = expression.chars();
+        let mut chars = expr.chars();
         if chars.next() != Some('s') {
             return Err("only sed-style substitution is supported".into());
         }
-        let delimiter = chars
+        let delim = chars
             .next()
-            .filter(|ch| ch.is_ascii_punctuation() && *ch != '\\')
+            .filter(|c| c.is_ascii_punctuation() && *c != '\\')
             .ok_or("substitution requires a punctuation delimiter")?;
-        let mut parts = Vec::new();
-        let mut part = String::new();
+        let (mut parts, mut part) = (Vec::new(), String::new());
         while let Some(ch) = chars.next() {
-            if ch == delimiter {
+            if ch == delim {
                 parts.push(std::mem::take(&mut part));
                 if parts.len() == 2 {
                     break;
                 }
             } else if ch == '\\' {
                 let next = chars.next().ok_or("unfinished substitution escape")?;
-                if next == delimiter {
+                if next == delim {
                     if parts.is_empty() {
                         part.push_str(&regex::escape(&next.to_string()));
                     } else {
@@ -176,25 +196,20 @@ fn replacement(request: &TextReplaceRequest) -> Result<(Regex, String, bool, boo
             return Err("expected s/pattern/replacement/gi with a nonempty pattern".into());
         }
         let flags: String = chars.collect();
-        if flags.chars().any(|flag| !matches!(flag, 'g' | 'i')) {
+        if flags.chars().any(|f| !matches!(f, 'g' | 'i')) {
             return Err("only g and i substitution flags are supported".into());
         }
         let regex = RegexBuilder::new(&parts[0])
             .case_insensitive(request.ignore_case || flags.contains('i'))
             .build()
-            .map_err(|error| error.to_string())?;
-        validate_replacement(&parts[1], regex.captures_len())?;
-        Ok((
-            regex,
-            parts[1].clone(),
-            request.global || flags.contains('g'),
-            true,
-        ))
+            .map_err(text)?;
+        let parsed = parse_sed_replacement(&parts[1], regex.captures_len())?;
+        Ok((regex, parsed, request.global || flags.contains('g')))
     } else {
         let find = request
             .find
             .as_ref()
-            .filter(|find| !find.is_empty())
+            .filter(|f| !f.is_empty())
             .ok_or("a nonempty find string is required")?;
         let replace = request
             .replace
@@ -203,47 +218,65 @@ fn replacement(request: &TextReplaceRequest) -> Result<(Regex, String, bool, boo
         let regex = RegexBuilder::new(&regex::escape(find))
             .case_insensitive(request.ignore_case)
             .build()
-            .map_err(|error| error.to_string())?;
-        Ok((regex, replace, request.global, false))
+            .map_err(text)?;
+        Ok((
+            regex,
+            vec![ReplacementPart::Literal(replace)],
+            request.global,
+        ))
     }
 }
 
-fn validate_replacement(replacement: &str, captures: usize) -> Result<(), String> {
+fn parse_sed_replacement(
+    replacement: &str,
+    captures: usize,
+) -> Result<Vec<ReplacementPart>, String> {
+    let (mut parts, mut literal) = (Vec::new(), String::new());
     let mut chars = replacement.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            continue;
+    let flush = |parts: &mut Vec<ReplacementPart>, literal: &mut String| {
+        if !literal.is_empty() {
+            parts.push(ReplacementPart::Literal(std::mem::take(literal)));
         }
-        match chars.next() {
-            Some(digit) if digit.is_ascii_digit() => {
-                if digit.to_digit(10).expect("ASCII digit") as usize >= captures {
-                    return Err(format!("replacement refers to missing capture \\{digit}"));
-                }
-            }
-            Some('&' | '\\') => {}
-            _ => return Err("replacement supports &, \\0 through \\9, \\&, and \\\\ only".into()),
-        }
-    }
-    Ok(())
-}
-
-fn expand(replacement: &str, captures: &Captures<'_>) -> String {
-    let mut result = String::new();
-    let mut chars = replacement.chars();
+    };
     while let Some(ch) = chars.next() {
         match ch {
-            '&' => result.push_str(captures.get(0).expect("whole regex match exists").as_str()),
-            '\\' => match chars.next().expect("replacement escapes were validated") {
-                digit if digit.is_ascii_digit() => {
-                    if let Some(value) =
-                        captures.get(digit.to_digit(10).expect("ASCII digit") as usize)
-                    {
-                        result.push_str(value.as_str());
+            '&' => {
+                flush(&mut parts, &mut literal);
+                parts.push(ReplacementPart::Capture(0));
+            }
+            '\\' => match chars.next() {
+                Some(d) if d.is_ascii_digit() => {
+                    let index = (d as u8 - b'0') as usize;
+                    if index >= captures {
+                        return Err(format!("replacement refers to missing capture \\{d}"));
                     }
+                    flush(&mut parts, &mut literal);
+                    parts.push(ReplacementPart::Capture(index));
                 }
-                literal => result.push(literal),
+                Some(lit @ ('&' | '\\')) => literal.push(lit),
+                _ => {
+                    return Err(
+                        "replacement supports &, \\0 through \\9, \\&, and \\\\ only".into(),
+                    );
+                }
             },
-            literal => result.push(literal),
+            lit => literal.push(lit),
+        }
+    }
+    flush(&mut parts, &mut literal);
+    Ok(parts)
+}
+
+fn expand(parts: &[ReplacementPart], captures: &Captures<'_>) -> String {
+    let mut result = String::new();
+    for part in parts {
+        match part {
+            ReplacementPart::Literal(s) => result.push_str(s),
+            ReplacementPart::Capture(i) => {
+                if let Some(m) = captures.get(*i) {
+                    result.push_str(m.as_str());
+                }
+            }
         }
     }
     result

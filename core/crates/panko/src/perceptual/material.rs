@@ -4,14 +4,12 @@
 //! Ported from Google's Apache-2.0 CAM16/HCT solver and Expressive scheme.
 //! https://github.com/material-foundation/material-color-utilities
 
-use crate::{Color, DMat4, DVec3, DVec4};
 use std::{
-    array,
     f64::consts::{PI, TAU},
     sync::LazyLock,
 };
 
-type Rgb = [f64; 3];
+use crate::{Color, DMat4, DVec3, DVec4};
 
 const LUMINANCE: DVec3 = DVec3::new(0.2126, 0.7152, 0.0722);
 
@@ -68,15 +66,22 @@ static VIEWING: LazyLock<ViewingConditions> = LazyLock::new(|| {
 });
 
 /// Material Expressive color roles at standard contrast.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Expressive {
     pub surface: Color,
+    pub surface_bright: Color,
+    pub surface_container_high: Color,
+    pub surface_container_highest: Color,
+    pub outline: Color,
     pub surface_container: Color,
     pub surface_container_low: Color,
     pub on_surface: Color,
+    pub on_surface_variant: Color,
     pub outline_variant: Color,
     pub primary: Color,
     pub on_primary: Color,
+    pub primary_container: Color,
+    pub on_primary_container: Color,
     pub secondary_container: Color,
     pub on_secondary_container: Color,
 }
@@ -85,32 +90,34 @@ impl Expressive {
     /// The baseline Material seed used when no custom color is supplied.
     pub const DEFAULT_SEED: Color<u8> = Color::from_rgb_u32(0x6750a4);
 
-    /// Generate the light or dark role colors from the seed's sRGB channels.
-    pub fn from_seed(seed: Color<u8>, dark: bool) -> Self {
-        let hue =
-            hue([seed.r, seed.g, seed.b].map(|channel| linearize(f64::from(channel) / 255.0)))
-                .rem_euclid(TAU)
-                .to_degrees();
-        let secondary_rotation = [0.0, 21.0, 51.0, 121.0, 151.0, 191.0, 271.0, 321.0, 360.0]
-            .windows(2)
-            .zip([45.0, 95.0, 45.0, 20.0, 45.0, 90.0, 45.0, 45.0])
-            .find_map(|(range, rotation)| (range[0] < hue && hue < range[1]).then_some(rotation))
-            .unwrap_or(0.0);
-        let tone = |light, dim| if dark { dim } else { light };
-        let neutral = |value| hct(hue + 15.0, 8.0, value);
-        let primary = |value| hct(hue + 240.0, 40.0, value);
-        let secondary = |value| hct(hue + secondary_rotation, 24.0, value);
+    /// Use the chosen accent's hue across the same tonal roles. System
+    /// accents already represent a color choice, unlike a wallpaper seed.
+    pub fn from_accent(accent: Color<u8>, dark: bool) -> Self {
+        let rgb = DVec3::from_array(
+            accent
+                .to_rgb_array()
+                .map(|channel| linearize(f64::from(channel) / 255.0)),
+        );
+        let hue = hue(rgb).rem_euclid(TAU).to_degrees();
+        let role = |chroma, light, dim| hct(hue, chroma, if dark { dim } else { light });
 
         Self {
-            surface: neutral(tone(98.0, 6.0)),
-            surface_container: neutral(tone(94.0, 12.0)),
-            surface_container_low: neutral(tone(96.0, 10.0)),
-            on_surface: neutral(tone(10.0, 90.0)),
-            outline_variant: hct(hue + 15.0, 12.0, tone(80.0, 30.0)),
-            primary: primary(tone(40.0, 80.0)),
-            on_primary: primary(tone(100.0, 20.0)),
-            secondary_container: secondary(tone(90.0, 30.0)),
-            on_secondary_container: secondary(tone(30.0, 90.0)),
+            surface: role(8.0, 98.0, 6.0),
+            surface_bright: role(8.0, 98.0, 24.0),
+            surface_container: role(8.0, 94.0, 12.0),
+            surface_container_low: role(8.0, 96.0, 10.0),
+            on_surface: role(8.0, 10.0, 90.0),
+            on_surface_variant: role(12.0, 30.0, 80.0),
+            outline: role(12.0, 50.0, 60.0),
+            surface_container_high: role(8.0, 92.0, 17.0),
+            surface_container_highest: role(8.0, 90.0, 22.0),
+            outline_variant: role(12.0, 80.0, 30.0),
+            primary: role(40.0, 40.0, 80.0),
+            on_primary: role(40.0, 100.0, 20.0),
+            primary_container: role(40.0, 90.0, 30.0),
+            on_primary_container: role(40.0, 30.0, 90.0),
+            secondary_container: role(24.0, 90.0, 30.0),
+            on_secondary_container: role(24.0, 30.0, 90.0),
         }
     }
 }
@@ -138,17 +145,18 @@ fn cone_response(response: f64) -> f64 {
     (400.0 * magnitude / (magnitude + 27.13)).copysign(response)
 }
 
-fn hue(rgb: Rgb) -> f64 {
-    let adapted = VIEWING.linear_rgb_to_adapted_cones * DVec3::from_array(rgb).extend(0.0);
-    let [r, g, b] = adapted.truncate().to_array().map(cone_response);
+fn hue(rgb: DVec3) -> f64 {
+    let [r, g, b] = (VIEWING.linear_rgb_to_adapted_cones * rgb.extend(0.0))
+        .truncate()
+        .to_array()
+        .map(cone_response);
     ((r + g - 2.0 * b) / 9.0).atan2((11.0 * r - 12.0 * g + b) / 11.0)
 }
 
 fn luminance_from_tone(tone: f64) -> f64 {
-    let lightness = (tone + 16.0) / 116.0;
     100.0
         * if tone > 8.0 {
-            lightness.powi(3)
+            ((tone + 16.0) / 116.0).powi(3)
         } else {
             tone / (24389.0 / 27.0)
         }
@@ -158,21 +166,22 @@ fn hct(degrees: f64, chroma: f64, tone: f64) -> Color {
     let y = luminance_from_tone(tone);
     let hue = degrees.rem_euclid(360.0).to_radians();
     let rgb = if !(0.0001..=99.9999).contains(&tone) || chroma < 0.0001 {
-        [y; 3]
+        DVec3::splat(y)
     } else {
         solve_lightness(hue, chroma, y).unwrap_or_else(|| gamut_boundary(y, hue))
     };
-    let [r, g, b] = rgb.map(|value| (srgb(value).clamp(0.0, 1.0) * 255.0).round() as u8);
+    let [r, g, b] = rgb
+        .to_array()
+        .map(|value| (srgb(value).clamp(0.0, 1.0) * 255.0).round() as u8);
     Color::from_rgb8(r, g, b)
 }
 
 /// Invert CAM16 for the requested hue and chroma, then solve for L* with Newton iteration.
-fn solve_lightness(hue: f64, chroma: f64, y: f64) -> Option<Rgb> {
+fn solve_lightness(hue: f64, chroma: f64, y: f64) -> Option<DVec3> {
     let mut j = y.sqrt() * 11.0;
     let conditions = &*VIEWING;
     let scale = (1.64 - 0.29_f64.powf(conditions.background_ratio)).powf(0.73);
-    let eccentricity = ((hue + 2.0).cos() + 3.8) * 0.25;
-    let p1 = eccentricity * (50_000.0 / 13.0) * conditions.brightness_weight;
+    let p1 = ((hue + 2.0).cos() + 3.8) * 0.25 * (50_000.0 / 13.0) * conditions.brightness_weight;
     let (sin, cos) = hue.sin_cos();
 
     for iteration in 0..5 {
@@ -182,34 +191,28 @@ fn solve_lightness(hue: f64, chroma: f64, y: f64) -> Option<Rgb> {
             * lightness.powf(1.0 / (SURROUND * conditions.background_scale))
             / conditions.brightness_weight;
         let magnitude = 23.0 * (p2 + 0.305) * t / (23.0 * p1 + t * (11.0 * cos + 108.0 * sin));
-        let a = magnitude * cos;
-        let b = magnitude * sin;
-        let response = [
-            (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0,
-            (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0,
-            (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0,
-        ]
-        .map(|value| {
-            let magnitude = value.abs();
-            (27.13 * magnitude / (400.0 - magnitude))
-                .max(0.0)
-                .powf(1.0 / 0.42)
-                .copysign(value)
-        });
-        let rgb = (conditions.adapted_cones_to_linear_rgb
-            * DVec3::from_array(response).extend(0.0))
-        .truncate()
-        .to_array();
-        let actual_y = LUMINANCE.dot(DVec3::from_array(rgb));
-        if actual_y <= 0.0
-            || rgb
-                .into_iter()
-                .any(|value| !value.is_finite() || value < 0.0)
-        {
+        let (a, b) = (magnitude * cos, magnitude * sin);
+        let response = DVec3::from_array(
+            [
+                (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0,
+                (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0,
+                (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0,
+            ]
+            .map(|value| {
+                let mag = value.abs();
+                (27.13 * mag / (400.0 - mag))
+                    .max(0.0)
+                    .powf(1.0 / 0.42)
+                    .copysign(value)
+            }),
+        );
+        let rgb = (conditions.adapted_cones_to_linear_rgb * response.extend(0.0)).truncate();
+        let actual_y = LUMINANCE.dot(rgb);
+        if actual_y <= 0.0 || !rgb.is_finite() || rgb.min_element() < 0.0 {
             return None;
         }
         if iteration == 4 || (actual_y - y).abs() < 0.002 {
-            return rgb.into_iter().all(|value| value <= 100.01).then_some(rgb);
+            return (rgb.max_element() <= 100.01).then_some(rgb);
         }
         j -= (actual_y - y) * j / (2.0 * actual_y);
     }
@@ -221,13 +224,13 @@ fn cyclic_order(first: f64, middle: f64, last: f64) -> bool {
 }
 
 /// Follow the constant-luminance plane on the RGB cube to preserve hue at maximum chroma.
-fn gamut_boundary(y: f64, target: f64) -> Rgb {
+fn gamut_boundary(y: f64, target: f64) -> DVec3 {
     let mut vertices = (0..12).filter_map(|index| {
         let axis = index / 4;
-        let mut vertex = [0.0; 3];
+        let mut vertex = DVec3::ZERO;
         vertex[(axis + 1) % 3] = if index % 4 < 2 { 0.0 } else { 100.0 };
         vertex[(axis + 2) % 3] = if index % 2 == 0 { 0.0 } else { 100.0 };
-        vertex[axis] = (y - LUMINANCE.dot(DVec3::from_array(vertex))) / LUMINANCE[axis];
+        vertex[axis] = (y - LUMINANCE.dot(vertex)) / LUMINANCE[axis];
         (0.0..=100.0).contains(&vertex[axis]).then_some(vertex)
     });
     let mut left = vertices
@@ -242,18 +245,18 @@ fn gamut_boundary(y: f64, target: f64) -> Rgb {
         if !cut || cyclic_order(left_hue, middle_hue, right_hue) {
             cut = true;
             if cyclic_order(left_hue, target, middle_hue) {
-                right = middle;
-                right_hue = middle_hue;
+                (right, right_hue) = (middle, middle_hue);
             } else {
-                left = middle;
-                left_hue = middle_hue;
+                (left, left_hue) = (middle, middle_hue);
             }
         }
     }
 
     for axis in 0..3 {
-        let a = 255.0 * srgb(left[axis]) - 0.5;
-        let b = 255.0 * srgb(right[axis]) - 0.5;
+        let (a, b) = (
+            255.0 * srgb(left[axis]) - 0.5,
+            255.0 * srgb(right[axis]) - 0.5,
+        );
         let (mut a, mut b) = if a < b {
             (a.floor() as i32, b.ceil() as i32)
         } else {
@@ -263,17 +266,14 @@ fn gamut_boundary(y: f64, target: f64) -> Rgb {
             let plane = (a + b).div_euclid(2);
             let coordinate = linearize((f64::from(plane) + 0.5) / 255.0);
             let fraction = (coordinate - left[axis]) / (right[axis] - left[axis]);
-            let middle = array::from_fn(|i| left[i] + (right[i] - left[i]) * fraction);
+            let middle = left.lerp(right, fraction);
             let middle_hue = hue(middle);
             if cyclic_order(left_hue, target, middle_hue) {
-                right = middle;
-                b = plane;
+                (right, b) = (middle, plane);
             } else {
-                left = middle;
-                left_hue = middle_hue;
-                a = plane;
+                (left, left_hue, a) = (middle, middle_hue, plane);
             }
         }
     }
-    array::from_fn(|axis| (left[axis] + right[axis]) * 0.5)
+    (left + right) * 0.5
 }

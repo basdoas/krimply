@@ -1,77 +1,34 @@
 //! Native image elements share layout and source watching with other elements.
 use crate::{
-    native, native_types,
-    prelude::{Builtin, Execution, Parameter},
+    native,
+    prelude::{Builtin, corner_radius_parameter, element_parameters, register_builtins},
 };
-use ebi_core::*;
+use ebi_core::{args::Args, *};
 use std::sync::Arc;
 
 pub(crate) fn register(output: &mut Vec<Builtin>) {
-    let parameters = |source: Parameter| {
-        let mut parameters = vec![source];
-        parameters.extend(crate::prelude::element_parameters());
-        parameters.push(crate::prelude::corner_radius_parameter());
-        parameters
+    let fit = || Type::string_choices(["fill", "cover"]);
+    let base = || {
+        let mut p = element_parameters();
+        p.push(corner_radius_parameter());
+        p
     };
-    let fit = || crate::prelude::parameter("fit", Type::string_choices(["fill", "cover"]), false);
-    let mut image_parameters = parameters(crate::prelude::parameter(
-        "src",
-        Type::union([Type::String, Type::Texture, Type::Shader]).expect("image source types"),
-        true,
-    ));
-    image_parameters.push(fit());
-    output.push(Builtin {
-        name: "Image",
-        documentation: r#"Render an image or texture. Use fit="cover" to fill its frame with a centered crop."#,
-        parameters: image_parameters,
-        result: Type::Element,
-        state_effect: false,
-        timing: Default::default(),
-        content: Default::default(),
-        execute: Execution::Source(image),
-        check: native_types::fixed,
-    });
-    let mut video_parameters = parameters(crate::prelude::parameter("src", Type::String, true));
-    video_parameters.extend([
-        fit(),
-        crate::prelude::parameter("offset", Type::Numeric(Unit::Duration), false),
-        crate::prelude::parameter("rate", Type::Numeric(Unit::Number), false),
-        crate::prelude::parameter("loop", Type::Bool, false),
-    ]);
-    output.push(Builtin {
-        name: "Video",
-        documentation: "Play a seekable video on the scene timeline. Offset is the starting source time, rate defaults to 1, and loop defaults to false.",
-        parameters: video_parameters,
-        result: Type::Element,
-        state_effect: false,
-        timing: Default::default(),
-        content: Default::default(),
-        execute: Execution::Source(image),
-        check: native_types::fixed,
-    });
-
-    let mut icon_parameters = parameters(crate::prelude::parameter("name", Type::String, true));
-    icon_parameters.extend([
-        crate::prelude::parameter("set", Type::string_choices(media::IconSet::NAMES), false),
-        crate::prelude::parameter("variant", Type::String, false),
-    ]);
-    output.push(Builtin {
-        name: "Icon",
-        documentation: concat!(
-            "Draw a bundled Adwaita, Fluent UI System, or Material Symbols icon with a color or gradient fill. ",
-            "The artwork scales to fit its layout frame while keeping its proportions.\n",
-            "@param name Icon name within the selected set.\n",
-            "@param set Choose \"adw\" (default), \"fluent\", or \"material\".\n",
-            "@param variant Artwork style within the selected set. Fluent defaults to regular and Material defaults to outlined."
-        ),
-        parameters: icon_parameters,
-        result: Type::Element,
-        state_effect: false,
-        timing: Default::default(),
-        content: Default::default(),
-        execute: Execution::Native(icon),
-        check: native_types::fixed,
-    });
+    register_builtins! { output;
+        source "Image"("src": Type::union_of([Type::String, Type::Texture, Type::Shader]), ..base(), ?"fit": fit(), ?"part": Type::String, ?"exclude": Type::String)
+            -> Type::Element, image, r#"Render an image or texture. Use fit="cover" for a centered crop. For SVG images, use part or exclude with a single node id, preserving the original frame."#;
+        source "Video"("src": Type::String, ..base(), ?"fit": fit(), ?"offset": Type::duration(), ?"rate": Type::number(), ?"loop": Type::Bool)
+            -> Type::Element, image, "Play a seekable video on the scene timeline. Offset is the starting source time, rate defaults to 1, and loop defaults to false.";
+        source "Asciinema"("src": Type::String, ..base(), ?"theme": Type::string_choices(ika::asciinema::ThemePreset::ALL.iter().map(|t| t.as_str())), ?"font": Type::Font, ?"font_size": Type::number(), ?"line_height": Type::number(), ?"padding": Type::number(), ?"cursor": Type::Bool, ?"cursor_style": Type::string_choices(ika::asciinema::CursorStyle::ALL.iter().map(|s| s.as_str())), ?"cursor_blink": Type::Bool, ?"fit": fit(), ?"offset": Type::duration(), ?"rate": Type::number(), ?"loop": Type::Bool)
+            -> Type::Element, image, "Play an asciinema (.cast) terminal recording on the scene timeline. Offset is the starting source time, rate defaults to 1, and loop defaults to false.";
+        pure "Icon"("name": Type::String, ..base(), ?"set": Type::string_choices(media::IconSet::NAMES), ?"variant": Type::String)
+            -> Type::Element, icon, concat!(
+                "Draw a bundled Adwaita, Fluent UI System, or Material Symbols icon with a color or gradient fill. ",
+                "The artwork scales to fit its layout frame while keeping its proportions.\n",
+                "@param name Icon name within the selected set.\n",
+                "@param set Choose \"adw\" (default), \"fluent\", or \"material\".\n",
+                "@param variant Artwork style within the selected set. Fluent defaults to regular and Material defaults to outlined."
+            );
+    }
 }
 
 pub(crate) fn resource(path: &str, asset: Arc<media::Asset>) -> Result<Value, String> {
@@ -82,10 +39,10 @@ pub(crate) fn resource(path: &str, asset: Arc<media::Asset>) -> Result<Value, St
     );
     let [width, height] = math::media::intrinsic_size([asset.width, asset.height])?;
     native::make_element_with_geometry(
-        if asset.kind == media::Kind::Video {
-            "Video"
-        } else {
-            "Image"
+        match asset.kind {
+            media::Kind::Video => "Video",
+            media::Kind::Asciinema => "Asciinema",
+            _ => "Image",
         },
         &args,
         Geometry::Media {
@@ -93,6 +50,7 @@ pub(crate) fn resource(path: &str, asset: Arc<media::Asset>) -> Result<Value, St
             width,
             height,
             fit: Default::default(),
+            part: None,
         },
         path,
         &[],
@@ -102,23 +60,20 @@ pub(crate) fn resource(path: &str, asset: Arc<media::Asset>) -> Result<Value, St
 
 fn image(
     name: &str,
-    args: &imbl::OrdMap<String, Value>,
+    args: &crate::prelude::ArgMap,
     context: native::Context<'_>,
 ) -> Result<Value, String> {
-    let asset = match args.get("src") {
-        Some(Value::Texture(texture)) => Arc::new(media::Asset::from_texture(texture.clone())),
-        Some(Value::Shader(kernel)) => Arc::new(media::Asset::from_kernel(kernel.clone())),
-        _ => {
-            let Some(Value::Element(source)) = args.get("asset") else {
-                return Err(format!("{name} requires a supported media source"));
-            };
-            let Geometry::Media { asset, .. } = source.geometry.as_ref() else {
-                return Err(format!("{name} requires a supported media source"));
-            };
-            asset.clone()
-        }
+    let a = Args::new(args);
+    let asset = match (a.get("src"), a.get("asset")) {
+        (Some(Value::Texture(texture)), _) => Arc::new(media::Asset::from_texture(texture.clone())),
+        (Some(Value::Shader(kernel)), _) => Arc::new(media::Asset::from_kernel(kernel.clone())),
+        (_, Some(Value::Element(source))) => match source.geometry.as_ref() {
+            Geometry::Media { asset, .. } => asset.clone(),
+            _ => return Err(format!("{name} requires a supported media source")),
+        },
+        _ => return Err(format!("{name} requires a supported media source")),
     };
-    let fit = match args.get("fit").map(Value::string).transpose()? {
+    let fit = match a.opt_str("fit")? {
         None | Some("fill") => media::Fit::Fill,
         Some("cover") => media::Fit::Cover,
         Some(fit) => return Err(format!("unknown {name} fit '{fit}'")),
@@ -128,31 +83,45 @@ fn image(
 
 fn icon(
     name: &str,
-    args: &imbl::OrdMap<String, Value>,
+    args: &crate::prelude::ArgMap,
     context: native::Context<'_>,
 ) -> Result<Value, String> {
-    let icon = args.get("name").ok_or("Icon requires a name")?.string()?;
-    let set = args
-        .get("set")
-        .map(|value| media::IconSet::parse(value.string()?))
-        .transpose()?
-        .unwrap_or_default();
-    let variant = args.get("variant").map(Value::string).transpose()?;
-    let asset = Arc::new(media::Asset::from_icon(set, variant, icon)?);
+    let a = Args::named(args, "Icon");
+    let asset = Arc::new(media::Asset::from_icon(
+        a.parsed("set", media::IconSet::default(), media::IconSet::parse)?,
+        a.opt_str("variant")?,
+        a.str("name")?,
+    )?);
     sized_element(name, args, context, asset, media::Fit::Contain)
 }
 
 fn sized_element(
     name: &str,
-    args: &imbl::OrdMap<String, Value>,
-    context: native::Context<'_>,
+    args: &crate::prelude::ArgMap,
+    mut context: native::Context<'_>,
     asset: Arc<media::Asset>,
     fit: media::Fit,
 ) -> Result<Value, String> {
+    let a = Args::new(args);
+    let part = match (a.opt_str("part")?, a.opt_str("exclude")?) {
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err("Image accepts either part or exclude".into()),
+        (Some(id), None) | (None, Some(id)) => {
+            if asset.kind != media::Kind::Svg {
+                return Err("Image part and exclude require an SVG file".into());
+            }
+            let (path, work) = ebi_data::media::svg_part(&asset, id, context.limits.data)?;
+            context.charge_work(work)?;
+            Some(Arc::new(media::SvgPart {
+                path,
+                exclude: a.opt("exclude").is_some(),
+            }))
+        }
+    };
     let [width, height] = math::media::element_size(
         [asset.width, asset.height],
-        args.get("width").map(Value::number).transpose()?,
-        args.get("height").map(Value::number).transpose()?,
+        a.opt_number("width")?,
+        a.opt_number("height")?,
     )?;
     native::make_element_with_geometry(
         name,
@@ -162,6 +131,7 @@ fn sized_element(
             width,
             height,
             fit,
+            part,
         },
         context.module,
         context.identity,

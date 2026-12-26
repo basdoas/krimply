@@ -1,14 +1,19 @@
 //! GPU compositing and pixel effects shared by Ika renderers.
 
 #[cfg(feature = "gpu")]
+pub mod compute;
+#[cfg(feature = "gpu")]
 mod gpu;
 #[cfg(feature = "gpu")]
-pub use gpu::{AlignedCompositor, AlignedLayer, ColorGradingPipeline, Compositor, PixelPipeline};
+pub mod wgpu_util;
+#[cfg(feature = "gpu")]
+pub use gpu::{Compositor, PixelPipeline};
 
 pub mod grading;
+pub mod layers;
 pub use grading::{
-    ColorGradingGamut, ColorGradingSpec, ColorGradingTransfer, CubeLut, kelvin_tint_relative_gains,
-    load_lut_cached, read_braw_grading_lut,
+    ColorGradingGamut, ColorGradingSpec, ColorGradingTransfer, ColorSpaceTransformSpec, CubeLut,
+    LutSpec, kelvin_tint_relative_gains, load_lut_cached, read_braw_grading_lut,
 };
 
 use panko::Color;
@@ -207,6 +212,29 @@ impl<K: Eq + std::hash::Hash + Clone, T: Clone> RetainedLayers<K, T> {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PixelEffect {
+    #[cfg(feature = "native")]
+    Transition(native::TransitionMask),
+    Mosaic([u32; 2]),
+    Mirror {
+        horizontal: bool,
+        vertical: bool,
+    },
+    ChromaKey {
+        key: Color<f32>,
+        similarity: f32,
+        softness: f32,
+        spill: f32,
+    },
+    LumaKey {
+        threshold: f32,
+        softness: f32,
+        invert: bool,
+    },
+    Vignette {
+        amount: f32,
+        midpoint: f32,
+        softness: f32,
+    },
     ColorCorrection(ColorCorrectionParams),
     Invert {
         amount: f32,
@@ -234,6 +262,44 @@ impl PixelEffect {
     pub fn validate(&self) -> Result<(), String> {
         let range = |value: f32, low: f32, high: f32| (low..=high).contains(&value);
         let valid = match self {
+            #[cfg(feature = "native")]
+            Self::Transition(mask) => {
+                range(mask.visibility, 0., 1.)
+                    && mask.center.is_finite()
+                    && mask.angle_degrees.is_finite()
+                    && mask.softness.is_finite()
+                    && mask.grid_direction.is_finite()
+                    && mask.grid_midpoint_radius.is_finite()
+                    && mask.line_variation.is_finite()
+                    && (mask.grain_size > 0
+                        || matches!(
+                            mask.kind,
+                            native::VisualTransitionMaskKind::Iris
+                                | native::VisualTransitionMaskKind::ClockWipe
+                        ))
+            }
+            Self::Mirror { .. } => true,
+            Self::LumaKey {
+                threshold,
+                softness,
+                ..
+            } => range(*threshold, 0., 1.) && range(*softness, 0., 1.),
+            Self::ChromaKey {
+                similarity,
+                softness,
+                spill,
+                ..
+            } => [similarity, softness, spill]
+                .into_iter()
+                .all(|&v| range(v, 0., 1.)),
+            Self::Vignette {
+                amount,
+                midpoint,
+                softness,
+            } => [amount, midpoint, softness]
+                .into_iter()
+                .all(|&v| range(v, 0., 1.)),
+            Self::Mosaic(block) => block.iter().all(|&b| (1..=512).contains(&b)),
             Self::ColorCorrection(params) => {
                 range(params.exposure, -32., 32.)
                     && range(params.gamma, 0.01, 100.)

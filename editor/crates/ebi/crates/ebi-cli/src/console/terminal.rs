@@ -21,6 +21,16 @@ pub(super) struct Editor {
     history: Vec<String>,
 }
 
+const UP: u8 = 0x80;
+const DOWN: u8 = 0x81;
+const RIGHT: u8 = 0x82;
+const LEFT: u8 = 0x83;
+const HOME: u8 = 0x84;
+const END: u8 = 0x85;
+const DELETE: u8 = 0x86;
+const EOF: u8 = 0x87;
+const MAX_HISTORY: usize = 128;
+
 impl Editor {
     pub(super) fn read_line(
         &mut self,
@@ -30,27 +40,20 @@ impl Editor {
         complete: impl Fn(&str, usize) -> Option<Completion>,
     ) -> io::Result<Input> {
         let mode = platform::Mode::enter()?;
-        let mut line = String::new();
-        let mut cursor = 0;
-        let mut history = self.history.len();
-        let mut draft = String::new();
+        let (mut line, mut draft) = (String::new(), String::new());
+        let (mut cursor, mut history) = (0, self.history.len());
         let mut bytes = input.bytes();
         loop {
             redraw(output, prompt, &line, cursor, mode.columns())?;
-            let Some(byte) = bytes.next().transpose()? else {
-                writeln!(output)?;
-                return Ok(Input::Eof);
-            };
-            let key = if byte == 27 {
-                escape(&mut bytes)?
-            } else {
-                byte
+            let key = match bytes.next().transpose()? {
+                None => EOF,
+                Some(27) => escape(&mut bytes)?,
+                Some(byte) => byte,
             };
             match key {
                 b'\r' | b'\n' => {
                     writeln!(output)?;
                     if !line.trim().is_empty() && self.history.last() != Some(&line) {
-                        const MAX_HISTORY: usize = 128;
                         if self.history.len() == MAX_HISTORY {
                             self.history.remove(0);
                         }
@@ -62,32 +65,29 @@ impl Editor {
                     writeln!(output, "^C")?;
                     return Ok(Input::Interrupted);
                 }
-                4 if line.is_empty() => {
+                EOF | 4 if key == EOF || line.is_empty() => {
                     writeln!(output)?;
                     return Ok(Input::Eof);
                 }
                 b'\t' => {
-                    if let Some(completion) = complete(&line, cursor) {
-                        let mut candidates = completion.candidates.iter();
-                        let first = &candidates.next().expect("nonempty completion").name;
-                        let prefix = candidates.fold(first.as_str(), |prefix, candidate| {
-                            let matched: usize = prefix
+                    if let Some(c) = complete(&line, cursor) {
+                        let first = c.candidates[0].name.as_str();
+                        let prefix = c.candidates[1..].iter().fold(first, |p, item| {
+                            let len = p
                                 .chars()
-                                .zip(candidate.name.chars())
-                                .take_while(|(left, right)| left == right)
-                                .map(|(character, _)| character.len_utf8())
+                                .zip(item.name.chars())
+                                .take_while(|(a, b)| a == b)
+                                .map(|(ch, _)| ch.len_utf8())
                                 .sum();
-                            &prefix[..matched]
+                            &p[..len]
                         });
-                        if prefix.len() > cursor - completion.replacement.start
-                            || completion.candidates.len() == 1
-                        {
-                            cursor = completion.replacement.start + prefix.len();
-                            line.replace_range(completion.replacement, prefix);
+                        if prefix.len() > cursor - c.replacement.start || c.candidates.len() == 1 {
+                            cursor = c.replacement.start + prefix.len();
+                            line.replace_range(c.replacement, prefix);
                         } else {
                             writeln!(output)?;
-                            for candidate in completion.candidates {
-                                writeln!(output, "{}", candidate.name)?;
+                            for item in c.candidates {
+                                writeln!(output, "{}", item.name)?;
                             }
                         }
                     }
@@ -111,32 +111,30 @@ impl Editor {
                         line[..cursor]
                             .grapheme_indices(true)
                             .next_back()
-                            .map_or(0, |(index, _)| index)
+                            .map_or(0, |(i, _)| i)
                     } else {
                         cursor + line[cursor..].graphemes(true).next().map_or(0, str::len)
                     };
                     if !matches!(key, LEFT | RIGHT) {
                         line.replace_range(cursor.min(next)..cursor.max(next), "");
                     }
-                    cursor = if matches!(key, DELETE | 4) {
-                        cursor
-                    } else {
-                        next
-                    };
+                    if !matches!(key, DELETE | 4) {
+                        cursor = next;
+                    }
                 }
                 0..=31 => {}
                 value => {
-                    let mut encoded = [value, 0, 0, 0];
-                    let length = match value {
+                    let mut buf = [value, 0, 0, 0];
+                    let len = match value {
                         0xc2..=0xdf => 2,
                         0xe0..=0xef => 3,
                         0xf0..=0xf4 => 4,
                         _ => 1,
                     };
-                    for byte in &mut encoded[1..length] {
-                        *byte = bytes.next().transpose()?.unwrap_or(0);
+                    for b in &mut buf[1..len] {
+                        *b = bytes.next().transpose()?.unwrap_or(0);
                     }
-                    if let Ok(text) = std::str::from_utf8(&encoded[..length])
+                    if let Ok(text) = std::str::from_utf8(&buf[..len])
                         && !text.chars().any(char::is_control)
                         && line.len() + text.len() <= ebi_lang::Limits::default().max_source_bytes
                     {
@@ -149,38 +147,24 @@ impl Editor {
     }
 }
 
-// Non-UTF-8 bytes reserved for decoded terminal motion keys.
-const UP: u8 = 0x80;
-const DOWN: u8 = 0x81;
-const RIGHT: u8 = 0x82;
-const LEFT: u8 = 0x83;
-const HOME: u8 = 0x84;
-const END: u8 = 0x85;
-const DELETE: u8 = 0x86;
-
 fn escape(bytes: &mut impl Iterator<Item = io::Result<u8>>) -> io::Result<u8> {
     let first = bytes.next().transpose()?.unwrap_or(0);
     if !matches!(first, b'[' | b'O') {
         return Ok(first);
     }
-    let mut parameter = 0;
+    let mut param = 0;
     while let Some(byte) = bytes.next().transpose()? {
         match byte {
-            b'0'..=b'9' if parameter == 0 => parameter = byte,
+            b'0'..=b'9' if param == 0 => param = byte,
             b'@'..=b'~' => {
-                return Ok(match byte {
-                    b'A' => UP,
-                    b'B' => DOWN,
-                    b'C' => RIGHT,
-                    b'D' => LEFT,
-                    b'H' => HOME,
-                    b'F' => END,
-                    b'~' => match parameter {
-                        b'1' | b'7' => HOME,
-                        b'3' => DELETE,
-                        b'4' | b'8' => END,
-                        _ => 0,
-                    },
+                return Ok(match (byte, param) {
+                    (b'A', _) => UP,
+                    (b'B', _) => DOWN,
+                    (b'C', _) => RIGHT,
+                    (b'D', _) => LEFT,
+                    (b'H', _) | (b'~', b'1' | b'7') => HOME,
+                    (b'F', _) | (b'~', b'4' | b'8') => END,
+                    (b'~', b'3') => DELETE,
                     _ => 0,
                 });
             }
@@ -197,32 +181,27 @@ fn redraw(
     cursor: usize,
     columns: usize,
 ) -> io::Result<()> {
-    // Keep the editable text on one screen row, including at the right margin.
     let width = columns.saturating_sub(prompt.len() + 1);
-    let mut start = cursor;
-    let mut before = 0;
-    for (index, cluster) in line[..cursor].grapheme_indices(true).rev() {
-        let next = before + cluster.width();
+    let (mut start, mut before) = (cursor, 0);
+    for (index, g) in line[..cursor].grapheme_indices(true).rev() {
+        let next = before + g.width();
         if next > width {
             break;
         }
         (start, before) = (index, next);
     }
-    let mut end = cursor;
-    let mut visible = before;
-    for cluster in line[cursor..].graphemes(true) {
-        visible += cluster.width();
+    let (mut end, mut visible) = (cursor, before);
+    for g in line[cursor..].graphemes(true) {
+        visible += g.width();
         if visible > width {
             break;
         }
-        end += cluster.len();
+        end += g.len();
     }
     write!(output, "\r\x1b[2K{prompt}{}", &line[start..end])?;
-    if end != cursor {
-        let after = line[cursor..end].width();
-        if after != 0 {
-            write!(output, "\x1b[{after}D")?;
-        }
+    let after = line[cursor..end].width();
+    if after != 0 {
+        write!(output, "\x1b[{after}D")?;
     }
     output.flush()
 }

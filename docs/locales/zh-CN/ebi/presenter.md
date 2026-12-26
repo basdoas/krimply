@@ -1,0 +1,14 @@
+# Presenter
+
+Ebi 网页预览会自动以演示模式打开包含 `page()` 停顿点且时长有限的动画。使用箭头翻页，点击四角图标切换全屏模式。
+
+* 打开后即开始播放，并在第一个 `page()` 停顿点暂停。
+* 按 <kbd>Right</kbd>、<kbd>Page Down</kbd> 或 <kbd>Space</kbd> 前进到下一个停顿点。
+* 按 <kbd>Left</kbd> 或 <kbd>Page Up</kbd> 跳回上一个停顿点（或在过渡动画期间返回最近到达的停顿点）。
+* 按 <kbd>F11</kbd> 切换全屏；按 <kbd>Escape</kbd> 退出全屏。
+
+在需要暂停播放的外层动画序列位置放入 `page()`。演示器在最后一个 `page()` 之后的任意动画结束时也会自动停止。普通 Ebi 渲染会将 `page()` 视为零时长。如需定时停留，请使用 `wait(duration)`。图层会在翻页时保留，因此在翻到下一页时请将先前的元素隐藏或通过动画移出。
+
+```ebi-scene
+scenes/presenter.ebi
+```

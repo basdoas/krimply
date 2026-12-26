@@ -1,6 +1,8 @@
 //! WebGPU scene rendering and transfers for desktop and the browser.
 #![recursion_limit = "256"]
 
+#[cfg(feature = "scene")]
+pub use ika_compositing::wgpu_util;
 pub use wgpu;
 #[cfg(feature = "scene")]
 pub mod audio_scope;
@@ -8,9 +10,41 @@ pub mod audio_scope;
 #[cfg(feature = "scene")]
 pub mod canvas;
 #[cfg(feature = "scene")]
+mod gpu;
+#[cfg(feature = "scene")]
 pub mod scene;
 #[cfg(feature = "scene")]
+#[allow(dead_code)]
+mod shaders {
+    include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
+}
+#[cfg(feature = "scene")]
 pub mod waveform;
+
+// Browser WebGPU returns no submission index even when queue.submit succeeds.
+#[cfg(feature = "scene")]
+fn submit(
+    queue: &wgpu::Queue,
+    encoder: wgpu::CommandEncoder,
+) -> Result<Option<wgpu::SubmissionIndex>, String> {
+    let submission = queue.submit([encoder.finish()]);
+    #[cfg(not(target_arch = "wasm32"))]
+    if submission.is_none() {
+        return Err("WebGPU submission failed".into());
+    }
+    Ok(submission)
+}
+
+#[cfg(any(feature = "scene", target_arch = "wasm32"))]
+pub(crate) fn check_dimensions(device: &wgpu::Device, size: [u32; 2]) -> Result<(), String> {
+    let max_texture = device.limits().max_texture_dimension_2d;
+    if size.iter().any(|&side| side == 0 || side > max_texture) {
+        return Err(format!(
+            "WebGPU output dimensions must be between 1 and {max_texture}"
+        ));
+    }
+    Ok(())
+}
 
 /// Allocate a single-layer 2D render or sampled texture.
 pub fn texture_2d(
@@ -45,12 +79,7 @@ pub fn copy_external_rgba(
     source: &wgpu::ExternalImageSource,
 ) -> Result<wgpu::Texture, String> {
     let size = [source.width(), source.height()];
-    let max = device.limits().max_texture_dimension_2d;
-    if size.iter().any(|&side| side == 0 || side > max) {
-        return Err(format!(
-            "WebGPU image dimensions must be between 1 and {max}"
-        ));
-    }
+    check_dimensions(device, size)?;
     let texture = texture_2d(
         device,
         "Ika browser video",
@@ -66,7 +95,9 @@ pub fn copy_external_rgba(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn update_external_rgba(
+/// Replace a same-sized RGBA texture created by [`copy_external_rgba`]
+/// once all reads of the previous frame have been submitted.
+pub fn update_external_rgba(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     source: &wgpu::ExternalImageSource,
@@ -102,6 +133,22 @@ impl RgbaReadback {
         encoder: &mut wgpu::CommandEncoder,
         texture: &wgpu::Texture,
     ) -> Result<Self, String> {
+        Self::copy_rect(
+            device,
+            encoder,
+            texture,
+            [0; 2],
+            [texture.width(), texture.height()],
+        )
+    }
+
+    fn copy_rect(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        [x, y]: [u32; 2],
+        [width, height]: [u32; 2],
+    ) -> Result<Self, String> {
         if texture.format() != wgpu::TextureFormat::Rgba8Unorm
             || texture.dimension() != wgpu::TextureDimension::D2
             || texture.depth_or_array_layers() != 1
@@ -110,9 +157,7 @@ impl RgbaReadback {
         {
             return Err("RGBA readback requires a single-sampled RGBA8Unorm 2D copy source".into());
         }
-        let height = texture.height();
-        let row_bytes = texture
-            .width()
+        let row_bytes = width
             .checked_mul(4)
             .ok_or("WebGPU readback row size overflow")?;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -131,7 +176,10 @@ impl RgbaReadback {
             mapped_at_creation: false,
         });
         encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                ..texture.as_image_copy()
+            },
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -140,7 +188,11 @@ impl RgbaReadback {
                     rows_per_image: Some(height),
                 },
             },
-            texture.size(),
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
         Ok(Self {
             buffer,

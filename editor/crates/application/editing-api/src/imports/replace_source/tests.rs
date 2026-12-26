@@ -1,5 +1,6 @@
 use super::*;
 use crate::{preview, protocol::*};
+use panko_core::time_from_frame;
 use shrimply_project_document::project::{
     TransitionSide, VideoItemContent, VisualModifier, VisualTrack, VisualTransition,
 };
@@ -46,7 +47,7 @@ impl Fixture {
         item.animation_time_offset = Time {
             seconds: panko_core::fraction_new(1, 5),
         };
-        item.playback_speed = panko_core::fraction_new(2, 3);
+        item.playback_speed = panko_core::fraction_new(2, 3).into();
         item.source_width = 640;
         item.source_height = 360;
         item.modifiers

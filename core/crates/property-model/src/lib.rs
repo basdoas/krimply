@@ -1,10 +1,13 @@
 pub use shrimply_timeline_value::{ShapeKind, ShapeRoundingStrategy};
 pub mod modifier_model;
+pub mod param;
 pub mod timeline_value;
+
+pub use param::{DynamicControl, DynamicValue, NumberRange, Param};
 
 pub use panko::{Color, LayerBlendMode};
 use serde::{Deserialize, Serialize};
-pub use shrimply_project_types::VideoSampleMethod;
+pub use shrimply_project_types::{VideoSampleMethod, VisitTimelines, model_enum};
 pub use shrimply_timeline_value::{
     FRACTION_ZERO, Time, deserialize_fraction, fraction_as_f64, fraction_as_label,
     fraction_denominator, fraction_from_f64, fraction_from_integer, fraction_is_finite,
@@ -13,10 +16,9 @@ pub use shrimply_timeline_value::{
 
 pub const DEFAULT_TEXT_FONT_FAMILY: &str = ika_fonts::Font::DEFAULT_SANS_SERIF_FAMILY;
 
-pub use ika_fonts::FontFamily;
+pub use ika_fonts::{FontFamily, typography::InlineStyle};
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, Eq, Hash, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[crate::model_enum(hash)]
 pub enum TextFontStyle {
     #[default]
     Normal,
@@ -30,8 +32,7 @@ pub struct FontVariation {
     pub value: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default, Hash, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[crate::model_enum(hash)]
 pub enum TextHorizontalAlign {
     Left,
     #[default]
@@ -40,16 +41,14 @@ pub enum TextHorizontalAlign {
     Fill,
 }
 
-#[derive(Clone, Copy, Debug, Default, Hash, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[crate::model_enum(hash)]
 pub enum TextDirection {
     #[default]
     Horizontal,
     Vertical,
 }
 
-#[derive(Clone, Copy, Debug, Default, Hash, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[crate::model_enum(hash)]
 pub enum VerticalAlign {
     Top,
     Middle,
@@ -57,8 +56,7 @@ pub enum VerticalAlign {
     Bottom,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[crate::model_enum]
 pub enum TextureAddressMode {
     #[default]
     Transparent,
@@ -69,160 +67,85 @@ pub enum TextureAddressMode {
     Stochastic,
 }
 
-shrimply_timeline_value::timeline_step_type!(
-    TextFontStyle,
-    TextFontStyle::Normal,
-    &[
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextFontStyle::Normal,
-            key: "normal",
-            label: "Normal",
-            icon: None
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextFontStyle::Italic,
-            key: "italic",
-            label: "Italic",
-            icon: None
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextFontStyle::Oblique,
-            key: "oblique",
-            label: "Oblique",
-            icon: None
-        },
-    ]
-);
-shrimply_timeline_value::timeline_step_type!(
-    TextHorizontalAlign,
-    TextHorizontalAlign::Center,
-    &[
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextHorizontalAlign::Left,
-            key: "left",
-            label: "Left",
-            icon: Some("text-left-symbolic")
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextHorizontalAlign::Center,
-            key: "center",
-            label: "Center",
-            icon: Some("text-center-symbolic")
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextHorizontalAlign::Right,
-            key: "right",
-            label: "Right",
-            icon: Some("text-right-symbolic")
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextHorizontalAlign::Fill,
-            key: "fill",
-            label: "Fill",
-            icon: Some("text-fill-symbolic")
-        },
-    ]
-);
-shrimply_timeline_value::timeline_step_type!(
-    VerticalAlign,
-    VerticalAlign::Bottom,
-    &[
-        shrimply_timeline_value::TimelineStepVariant {
-            value: VerticalAlign::Top,
-            key: "top",
-            label: "Top",
-            icon: Some("valign-start-symbolic")
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: VerticalAlign::Middle,
-            key: "middle",
-            label: "Middle",
-            icon: Some("valign-center-symbolic")
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: VerticalAlign::Bottom,
-            key: "bottom",
-            label: "Bottom",
-            icon: Some("valign-end-symbolic")
-        },
-    ]
-);
-shrimply_timeline_value::timeline_step_type!(
-    TextDirection,
-    TextDirection::Horizontal,
-    &[
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextDirection::Horizontal,
-            key: "horizontal",
-            label: "Horizontal",
-            icon: Some("text-direction-horizontal-symbolic")
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextDirection::Vertical,
-            key: "vertical",
-            label: "Vertical",
-            icon: Some("text-direction-vertical-symbolic")
-        },
-    ]
-);
-shrimply_timeline_value::timeline_step_type!(
-    TextureAddressMode,
-    TextureAddressMode::Transparent,
-    &[
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextureAddressMode::Transparent,
-            key: "transparent",
-            label: "Transparent",
-            icon: None
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextureAddressMode::ClampToEdge,
-            key: "clamp",
-            label: "Clamp to edge",
-            icon: None
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextureAddressMode::Repeat,
-            key: "repeat",
-            label: "Repeat",
-            icon: None
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextureAddressMode::MirrorRepeat,
-            key: "mirror",
-            label: "Mirror repeat",
-            icon: None
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextureAddressMode::BlurredMirror,
-            key: "blurred_mirror",
-            label: "Blurred mirror",
-            icon: None
-        },
-        shrimply_timeline_value::TimelineStepVariant {
-            value: TextureAddressMode::Stochastic,
-            key: "stochastic",
-            label: "Stochastic",
-            icon: None
-        },
-    ]
-);
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct VisualEdges {
-    pub top: timeline_value::TimelineValue<f32>,
-    pub right: timeline_value::TimelineValue<f32>,
-    pub bottom: timeline_value::TimelineValue<f32>,
-    pub left: timeline_value::TimelineValue<f32>,
+macro_rules! step_type {
+    ($ty:ident, $default:ident, [$(($var:ident, $key:literal, $label:literal, $icon:expr)),+ $(,)?]) => {
+        shrimply_timeline_value::timeline_step_type!(
+            $ty,
+            $ty::$default,
+            &[$(shrimply_timeline_value::TimelineStepVariant {
+                value: $ty::$var,
+                key: $key,
+                label: $label,
+                icon: $icon,
+            }),+]
+        );
+    };
 }
 
-impl Default for VisualEdges {
-    fn default() -> Self {
-        Self {
-            top: timeline_value::TimelineValue::new_const(0.0),
-            right: timeline_value::TimelineValue::new_const(0.0),
-            bottom: timeline_value::TimelineValue::new_const(0.0),
-            left: timeline_value::TimelineValue::new_const(0.0),
-        }
+step_type!(
+    TextFontStyle,
+    Normal,
+    [
+        (Normal, "normal", "Normal", None),
+        (Italic, "italic", "Italic", None),
+        (Oblique, "oblique", "Oblique", None),
+    ]
+);
+step_type!(
+    TextHorizontalAlign,
+    Center,
+    [
+        (Left, "left", "Left", Some("text-left-symbolic")),
+        (Center, "center", "Center", Some("text-center-symbolic")),
+        (Right, "right", "Right", Some("text-right-symbolic")),
+        (Fill, "fill", "Fill", Some("text-fill-symbolic")),
+    ]
+);
+step_type!(
+    VerticalAlign,
+    Bottom,
+    [
+        (Top, "top", "Top", Some("valign-start-symbolic")),
+        (Middle, "middle", "Middle", Some("valign-center-symbolic")),
+        (Bottom, "bottom", "Bottom", Some("valign-end-symbolic")),
+    ]
+);
+step_type!(
+    TextDirection,
+    Horizontal,
+    [
+        (
+            Horizontal,
+            "horizontal",
+            "Horizontal",
+            Some("text-direction-horizontal-symbolic")
+        ),
+        (
+            Vertical,
+            "vertical",
+            "Vertical",
+            Some("text-direction-vertical-symbolic")
+        ),
+    ]
+);
+step_type!(
+    TextureAddressMode,
+    Transparent,
+    [
+        (Transparent, "transparent", "Transparent", None),
+        (ClampToEdge, "clamp", "Clamp to edge", None),
+        (Repeat, "repeat", "Repeat", None),
+        (MirrorRepeat, "mirror", "Mirror repeat", None),
+        (BlurredMirror, "blurred_mirror", "Blurred mirror", None),
+        (Stochastic, "stochastic", "Stochastic", None),
+    ]
+);
+
+shrimply_timeline_value::timeline_struct! {
+    pub struct VisualEdges {
+        tl top: f32 = 0.0,
+        tl right: f32 = 0.0,
+        tl bottom: f32 = 0.0,
+        tl left: f32 = 0.0,
     }
 }

@@ -1,97 +1,79 @@
-pub mod alpha_mask;
+mod alpha_mask;
 mod audio_cache;
-pub mod audio_generator;
 mod audio_modifiers;
-pub mod background;
-pub mod benchmarking;
-pub mod camera_source;
-pub mod caption;
-pub mod comment;
+mod background;
+mod camera_source;
+mod caption;
+mod comment;
 pub mod document;
 #[path = "video/ebi_parameters.rs"]
-pub mod ebi_parameters;
+mod ebi_parameters;
 mod edit_transaction;
 pub mod expression_editor;
-pub mod file_selection;
 pub mod font_cache;
 pub mod font_selector;
-pub mod gaussian_3d;
-pub mod generated;
+mod gaussian_3d;
+mod generated;
 pub mod info;
 pub mod item;
 pub mod keyframe_graph;
 pub mod keyframe_model;
 mod layered;
 pub mod list;
-pub mod live;
+mod live;
 #[path = "video/manim_parameters.rs"]
-pub mod manim_parameters;
+mod manim_parameters;
 mod model;
-pub mod model_catalog;
-pub mod paint;
+mod model_catalog;
+mod paint;
+pub(crate) mod present;
 pub mod preview;
 pub mod project;
 mod refresh;
-pub mod scene_3d;
+mod scene_3d;
 mod section;
-pub mod selector;
+mod selector;
+mod signals;
 mod target;
 mod timeline;
-pub mod timeline_color;
-pub mod timeline_text;
-pub mod timeline_value;
-pub mod track;
-pub mod transform;
-pub mod transition;
+mod track;
+mod transform;
+mod transition;
+#[cfg(not(target_arch = "wasm32"))]
+mod trust;
 pub mod tts;
-mod value;
-pub use edit_transaction::{InspectorEditTransaction, InspectorGraphEdit};
+mod ui;
 pub mod video;
-pub mod video_generation;
-pub mod visual_modifiers;
+#[cfg(not(target_arch = "wasm32"))]
+mod video_generation;
+mod visual_modifiers;
+mod voice_models;
 
-pub use alpha_mask::AlphaMaskPresentation;
-pub use audio_cache::{
-    AudioCachePresentation, AudioCachePreset, CacheStatusPoll, CacheStatusTracker,
-    audio_cache_control, audio_cache_presentation, audio_cache_preset, audio_cache_status,
-};
-pub use audio_modifiers::{
-    AudioModifierControl, AudioModifierOption, AudioModifierScalarPresentation,
-    audio_modifier_catalog, audio_modifier_controls, audio_title, cached_voice_change_models,
-    default_audio_modifier_effect, same_audio_modifier_effect, voice_change_model_catalog,
-    voice_change_models,
-};
-pub use camera_source::CameraSourcePresentation;
 pub use document::BasicInspectorAction;
+pub use edit_transaction::{InspectorEditTransaction, InspectorGraphEdit, same_graph_control};
 pub use info::InspectorMedia;
-pub use keyframe_graph::{GraphPoint, GraphSegment, InspectorGraphKind, ScalarGraph};
+pub use keyframe_graph::{InspectorGraphKind, ScalarGraph};
 pub use layered::LayeredState;
+pub use manim_parameters::{ManimParametersReset, ManimReset};
+#[cfg(not(target_arch = "wasm32"))]
+pub use model::TransparentFillAnalysis;
 pub use model::{
-    AudioCacheStatus, AudioModifierChoice, AudioModifierKeyframeMove, CacheControlPresentation,
-    CacheStatus, CameraAnalysis, INSPECTOR_MIN_WIDTH, InspectorAnalysisBackend,
-    InspectorCapabilities, InspectorCommit, InspectorController, InspectorDetail,
-    InspectorExpressionOutput, InspectorRuntime, InspectorSnapshot, TimelineModeChange,
-    TransparentFillAnalysis, VisualCacheBake, VisualCacheStatus, cache_control_presentation,
+    CameraAnalysis, InspectorAnalysisBackend, InspectorCommit, InspectorController,
+    InspectorDetail, InspectorExpressionOutput, InspectorRuntime, ParametricEqBandEdit,
+    VisualCacheBake,
 };
-pub use project::{MediaFileProperties, MediaFileSync, MediaSyncAction, ProjectPresentation};
+#[cfg(not(target_arch = "wasm32"))]
+pub use project::MediaFileSync;
+pub use project::MediaSyncAction;
 pub use section::{
-    ActionButtonStyle, AnalysisControlPresentation, AnalysisTooltip, ControlKind, ControlRowRole,
+    ActionButtonStyle, AnalysisControlPresentation, AnalysisTooltip, ControlKind, ControlTree,
     InspectorControl, InspectorControlAction, InspectorSection, KeyframeCommits, NumberConstraint,
-    NumberMapping, NumberSpec, ProgressButtonPresentation, ScalarStorage, TextKeyframeCommits,
+    NumberMapping, NumberSpec, ProgressButtonPresentation, ScalarStorage,
 };
 pub use target::InspectorTarget;
-pub use track::TrackPresentation;
-pub use transition::{TransitionPresentation, TransitionType};
-pub use video::{
-    VideoCard, VideoCardScope, VideoPresentation, VideoReset, VideoStreamPresentation,
+pub use ui::{
+    CategoryIcon, HeaderCommand, InspectorCategory, InspectorDocument, InspectorItem,
+    InspectorListItem, MediaBinSelection, control, media_bin_matches, property_navigation,
+    property_section, saved_project_properties,
 };
-pub use visual_modifiers::{
-    OpacityModifierPresentation, TransformModifierPresentation,
-    VisualModifierAlphaMaskPresentation, VisualModifierBodyPresentation, VisualModifierChoice,
-    VisualModifierPresentation, default_visual_modifier_effect, sam2_analysis_control,
-    visual_cache_status, visual_modifier_catalog, visual_modifier_presentations,
-};
-
-pub mod voice_models;
-
-mod trust;
+pub use video::VideoReset;

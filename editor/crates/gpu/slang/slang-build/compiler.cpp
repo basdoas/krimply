@@ -12,13 +12,7 @@
 
 enum class Target
 {
-    Spirv,
-    Metal,
     Host,
-    Vulkan,
-    VulkanPortable,
-    VulkanWordStorage,
-    SpirvPortable,
     Wgsl,
 };
 
@@ -26,6 +20,7 @@ struct CompileRequest
 {
     const char* directory;
     const char* shared_modules;
+    const char* generated_modules;
     const char* module;
     Target target;
     const char* code_path;
@@ -34,6 +29,7 @@ struct CompileRequest
     const char* const* entries;
     size_t entry_count;
     uint32_t precise_math;
+    const char* define;
 };
 
 static constexpr const char* SPIRV_PROFILE = "spirv_1_5";
@@ -95,6 +91,18 @@ static bool reflect_enum(
 {
     if (!reflected_enums.insert(type->getName()).second)
         return true;
+    if (auto attribute = type->findUserAttributeByName("RustType"))
+    {
+        size_t size = 0;
+        auto value = attribute->getArgumentValueString(0, &size);
+        if (!value)
+        {
+            std::cerr << "RustType requires one string argument: " << type->getName() << '\n';
+            return false;
+        }
+        output << "rust-type\t" << type->getName() << '\t'
+               << std::string(value, size) << '\n';
+    }
     auto scalar = scalar_name(type->getElementType()->getScalarType());
     if (!scalar || std::string(scalar) == "float32")
     {
@@ -138,7 +146,10 @@ static bool reflect_type(
     if (!type)
         return true;
     if (type->getKind() == slang::TypeReflection::Kind::ConstantBuffer
-        || type->getKind() == slang::TypeReflection::Kind::ParameterBlock)
+        || type->getKind() == slang::TypeReflection::Kind::ParameterBlock
+        || (type->getKind() == slang::TypeReflection::Kind::Resource
+            && (type->getResourceShape() & SLANG_RESOURCE_BASE_SHAPE_MASK)
+                == SLANG_STRUCTURED_BUFFER))
         return reflect_type(
             layout->getElementTypeLayout(), output, reflected_structs, reflected_enums);
     if (type->getKind() == slang::TypeReflection::Kind::Struct)
@@ -221,17 +232,12 @@ static bool reflect_type(
 
 static int compile(const CompileRequest& request)
 {
-    const bool word_storage = request.target == Target::VulkanWordStorage;
-    const bool vulkan = request.target == Target::Vulkan || request.target == Target::VulkanPortable || word_storage;
-    const bool portable_spirv = request.target == Target::SpirvPortable;
-    const bool spirv = request.target == Target::Spirv || portable_spirv || vulkan;
-
     Slang::ComPtr<slang::IGlobalSession> global_session;
     if (SLANG_FAILED(slang::createGlobalSession(global_session.writeRef())))
         return 1;
 
     const std::string module_path = std::string(request.directory) + "/modules";
-    const char* search_paths[] = {request.directory, module_path.c_str(), request.shared_modules};
+    const char* search_paths[] = {request.directory, module_path.c_str(), request.shared_modules, request.generated_modules};
     std::vector<slang::CompilerOptionEntry> options;
     const auto option = [&](slang::CompilerOptionName name, int value) {
         slang::CompilerOptionEntry entry = {};
@@ -239,31 +245,10 @@ static int compile(const CompileRequest& request)
         entry.value.intValue0 = value;
         options.push_back(entry);
     };
-    // Older Vulkan compilers reject aggressively inlined physical-pointer loops.
-    // Preserve function boundaries in the word-storage compatibility path; the
-    // device driver still optimizes the resulting native GPU instructions.
-    option(slang::CompilerOptionName::Optimization,
-        word_storage ? SLANG_OPTIMIZATION_LEVEL_NONE : SLANG_OPTIMIZATION_LEVEL_HIGH);
-    if (vulkan)
-    {
-        option(slang::CompilerOptionName::GLSLForceScalarLayout, 1);
-        option(slang::CompilerOptionName::VulkanUseEntryPointName, 1);
-    }
-    if (spirv)
-    {
-        option(slang::CompilerOptionName::Capability, global_session->findCapability("spvGroupNonUniform"));
-        option(slang::CompilerOptionName::Capability, global_session->findCapability("spvGroupNonUniformBallot"));
-        option(slang::CompilerOptionName::EmitSpirvMethod, SLANG_EMIT_SPIRV_DIRECTLY);
-    }
+    option(slang::CompilerOptionName::Optimization, SLANG_OPTIMIZATION_LEVEL_HIGH);
     slang::TargetDesc target = {};
     switch (request.target)
     {
-    case Target::Spirv:
-    case Target::SpirvPortable:
-    case Target::Vulkan:
-    case Target::VulkanPortable:
-    case Target::VulkanWordStorage: target.format = SLANG_SPIRV; break;
-    case Target::Metal: target.format = SLANG_METAL; break;
     case Target::Host: target.format = SLANG_CPP_SOURCE; break;
     case Target::Wgsl: target.format = SLANG_WGSL; break;
     }
@@ -272,8 +257,6 @@ static int compile(const CompileRequest& request)
     target.compilerOptionEntryCount = static_cast<uint32_t>(options.size());
     if (request.precise_math)
         target.floatingPointMode = SLANG_FLOATING_POINT_MODE_PRECISE;
-    if (spirv)
-        target.profile = global_session->findProfile(word_storage || portable_spirv ? "spirv_1_3" : SPIRV_PROFILE);
     slang::SessionDesc description = {};
     description.defaultMatrixLayoutMode = request.target == Target::Host
         ? SLANG_MATRIX_LAYOUT_ROW_MAJOR : SLANG_MATRIX_LAYOUT_COLUMN_MAJOR;
@@ -281,21 +264,11 @@ static int compile(const CompileRequest& request)
     description.searchPaths = search_paths;
     description.targetCount = 1;
     description.targets = &target;
-    // Physical pointers remain native device addresses. The portable variant
-    // uses 32-bit buffer indices on GPUs without shaderInt64.
-    const slang::PreprocessorMacroDesc vulkan_macros[] = {
-        {"SHRIMPLY_VULKAN", "1"}, {"SHRIMPLY_PORTABLE_INDICES", "1"},
-        {"SHRIMPLY_WORD_STORAGE", "1"}};
-    if (vulkan)
-    {
-        description.preprocessorMacros = vulkan_macros;
-        description.preprocessorMacroCount = word_storage ? 3 : request.target == Target::VulkanPortable ? 2 : 1;
-    }
-    const slang::PreprocessorMacroDesc webgpu_macros[] = {{"SHRIMPLY_WEBGPU", "1"}};
+    const slang::PreprocessorMacroDesc webgpu_macros[] = {{"SHRIMPLY_WEBGPU", "1"}, {request.define, "1"}};
     if (request.target == Target::Wgsl)
     {
         description.preprocessorMacros = webgpu_macros;
-        description.preprocessorMacroCount = std::size(webgpu_macros);
+        description.preprocessorMacroCount = request.define ? 2 : 1;
     }
     Slang::ComPtr<slang::ISession> session;
     if (SLANG_FAILED(global_session->createSession(description, session.writeRef())))
@@ -323,11 +296,7 @@ static int compile(const CompileRequest& request)
     for (size_t index = 0; index < entry_count; ++index)
     {
         Slang::ComPtr<slang::IEntryPoint> entry;
-        const auto result = explicit_entries && request.target == Target::Metal
-            ? module->findAndCheckEntryPoint(
-                request.entries[index],
-                SLANG_STAGE_COMPUTE, entry.writeRef(), diagnostics.writeRef())
-            : explicit_entries
+        const auto result = explicit_entries
             ? module->findEntryPointByName(request.entries[index], entry.writeRef())
             : module->getDefinedEntryPoint(static_cast<SlangInt32>(index), entry.writeRef());
         if (!diagnosed(result))
@@ -433,14 +402,6 @@ static int compile(const CompileRequest& request)
         {
             auto parameter_layout = entry->getParameterByIndex(parameter_index);
             auto parameter = parameter_layout->getVariable();
-            if (request.target == Target::Metal
-                && parameter->getType()->getKind() == slang::TypeReflection::Kind::Resource
-                && (parameter->getType()->getResourceShape() & SLANG_RESOURCE_BASE_SHAPE_MASK)
-                    == SLANG_TEXTURE_2D)
-            {
-                output << "metal-texture\t" << entry->getName() << '\t'
-                       << parameter->getName() << '\n';
-            }
             if (!reflect_variable_rust_type(parameter, output))
                 return 1;
             if (!reflect_type(

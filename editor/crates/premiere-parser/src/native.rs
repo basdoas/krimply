@@ -18,7 +18,7 @@ pub(super) fn parse(path: &Path, root: Node<'_, '_>) -> Result<ImportResult, Str
     }
 
     let graph = Graph::new(root);
-    let groups: Vec<_> = at(sequence, &["TrackGroups"])
+    let groups: Vec<_> = child(sequence, "TrackGroups")
         .into_iter()
         .flat_map(|node| children(node, "TrackGroup"))
         .filter_map(|node| graph.follow(node, &["Second"]))
@@ -28,7 +28,7 @@ pub(super) fn parse(path: &Path, root: Node<'_, '_>) -> Result<ImportResult, Str
         .copied()
         .find(|node| node.has_tag_name("VideoTrackGroup"))
         .ok_or("The Premiere sequence has no video settings")?;
-    let fps = at(video, &["TrackGroup"])
+    let fps = child(video, "TrackGroup")
         .and_then(|node| number::<i64>(node, "FrameRate"))
         .and_then(tick_frame_rate)
         .ok_or("The Premiere sequence has no usable frame rate")?;
@@ -37,8 +37,8 @@ pub(super) fn parse(path: &Path, root: Node<'_, '_>) -> Result<ImportResult, Str
 
     for group in groups {
         let kind = match group.tag_name().name() {
-            "VideoTrackGroup" => TrackKind::Video,
-            "AudioTrackGroup" => TrackKind::Audio,
+            "VideoTrackGroup" => MediaTrackKind::Video,
+            "AudioTrackGroup" => MediaTrackKind::Audio,
             "DataTrackGroup" => {
                 if tracks(group).next().is_some() {
                     warnings
@@ -55,11 +55,7 @@ pub(super) fn parse(path: &Path, root: Node<'_, '_>) -> Result<ImportResult, Str
             }
         };
         let mut tracks: Vec<_> = tracks(group).collect();
-        tracks.sort_by_key(|track| {
-            track
-                .attribute("Index")
-                .and_then(|index| index.parse::<u32>().ok())
-        });
+        tracks.sort_by_key(|track| attr::<u32>(*track, "Index"));
         for reference in tracks {
             let Some(track) = graph
                 .resolve(reference)
@@ -95,7 +91,7 @@ pub(super) fn parse(path: &Path, root: Node<'_, '_>) -> Result<ImportResult, Str
         return Err("The Premiere sequence has no readable video or audio tracks".into());
     }
     warnings.insert("Premiere effects, graphics, mixer settings, and markers are outside the native importer’s scope.".into());
-    finish(project, warnings)
+    document(project, warnings)
 }
 
 struct Graph<'a, 'input> {
@@ -142,9 +138,9 @@ impl<'a, 'input> Graph<'a, 'input> {
         &self,
         path: &Path,
         item: Node<'a, 'input>,
-        kind: TrackKind,
+        kind: MediaTrackKind,
         warnings: &mut BTreeSet<String>,
-    ) -> Option<Clip> {
+    ) -> Option<MediaClip> {
         let Some((binding, timing, subclip)) = self.clip_binding(item) else {
             warnings.insert("A Premiere clip could not be resolved.".into());
             return None;
@@ -171,8 +167,8 @@ impl<'a, 'input> Graph<'a, 'input> {
             return None;
         };
         let stream_tag = match kind {
-            TrackKind::Video => "VideoStream",
-            TrackKind::Audio => "AudioStream",
+            MediaTrackKind::Video => "VideoStream",
+            MediaTrackKind::Audio => "AudioStream",
         };
         let duration = self
             .follow(media, &[stream_tag])
@@ -211,18 +207,14 @@ impl<'a, 'input> Graph<'a, 'input> {
         if child(binding, "TimeRemapping").is_some() {
             warnings.insert("Premiere variable-speed remapping was omitted.".into());
         }
-        Some(Clip {
-            media: MediaClip {
-                path,
-                range: tick_time(start)..tick_time(end),
-                source_offset: tick_time(offset.max(0)),
-                source_duration: duration.map(tick_time),
-                stream: 0,
-            },
-            enabled: !at(item, &["ClipTrackItem"])
+        Some(MediaClip {
+            enabled: !child(item, "ClipTrackItem")
                 .and_then(|item| text(item, "IsMuted"))
                 .is_some_and(is_true),
             speed,
+            source_offset: tick_time(offset.max(0)),
+            source_duration: duration.map(tick_time),
+            ..MediaClip::new(path, tick_time(start)..tick_time(end))
         })
     }
 
@@ -267,7 +259,7 @@ fn native_path(
         else {
             continue;
         };
-        match media_path(project, reference) {
+        match resolve_media_path(project, reference) {
             Ok(path) if path.is_file() => return Some(path),
             Ok(path) => {
                 offline.get_or_insert(path);
@@ -278,7 +270,7 @@ fn native_path(
         }
     }
     if let Some(path) = &offline {
-        warnings.insert(format!("Media is offline: {}", path.display()));
+        warn_if_offline(path, warnings);
     }
     offline
 }

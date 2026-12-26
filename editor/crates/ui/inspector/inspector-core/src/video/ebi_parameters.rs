@@ -1,18 +1,16 @@
 //! Ebi reflection is ordinary typed inspector controls, backed by background observations.
 use super::video::ebi_inspection::{Inspection, Node, Source};
 use crate::{
-    ControlKind, InspectorControl, InspectorController, InspectorSection, InspectorTarget,
-    NumberSpec, VideoCard,
+    ControlKind, InspectorControl, InspectorController, InspectorItem, InspectorSection,
+    InspectorTarget, NumberSpec,
 };
-use shrimply_editor_state::player_state;
 use shrimply_project_document::project::{
     Color, ItemAddress, ProjectSources, VideoItem, VideoItemContent,
 };
 use shrimply_visual_core::ebi::{Viewport, reflection as source};
-use std::{
-    path::PathBuf,
-    sync::{Arc, Weak},
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 
 pub const PARAMETER_PATH_PREFIX: &str = "/ebi/parameters/";
 const COMMIT: &str = "ebi-parameter";
@@ -23,40 +21,66 @@ mod tests;
 
 #[derive(Default)]
 pub(crate) struct Tracker {
+    #[cfg(not(target_arch = "wasm32"))]
     selected: Option<(uuid::Uuid, PathBuf)>,
+    #[cfg(not(target_arch = "wasm32"))]
     discovery: Option<source::Discovery>,
+    #[cfg(not(target_arch = "wasm32"))]
     observed: Weak<source::Observation>,
+    #[cfg(not(target_arch = "wasm32"))]
     generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
     prepared: Weak<source::ebi_lang::Prepared>,
+    #[cfg(not(target_arch = "wasm32"))]
     diagnostic: Option<source::Diagnostic>,
+    #[cfg(not(target_arch = "wasm32"))]
     preparing: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     error: Option<String>,
+    #[cfg(target_arch = "wasm32")]
+    source: shrimply_visual_core::ebi::Preparation,
     tree: Option<(Weak<source::ebi_lang::Prepared>, Arc<Node>)>,
 }
+
 impl Tracker {
+    #[cfg(target_arch = "wasm32")]
+    fn snapshot(
+        &mut self,
+        item: &VideoItem,
+        viewport: Viewport,
+        files: &ProjectSources,
+    ) -> Result<Option<source::Snapshot>, String> {
+        self.source.snapshot(item, viewport, files).map(Some)
+    }
+
+    pub(crate) fn current(&self) -> Option<Arc<source::ebi_lang::Prepared>> {
+        self.tree.as_ref()?.0.upgrade()
+    }
+
     pub fn clear(&mut self) {
         *self = Self::default();
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn observation(&self) -> Result<Option<Arc<source::Observation>>, String> {
         if let Some((id, path)) = &self.selected
-            && let Some(observation) = source::observation(*id, path)
+            && let Some(obs) = source::observation(*id, path)
         {
-            return Ok(Some(observation));
+            return Ok(Some(obs));
         }
         self.discovery
             .as_ref()
             .map_or(Ok(None), source::Discovery::observation)
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn poll(&mut self) -> bool {
         match self.observation() {
             Ok(Some(observation)) => {
                 let state = observation.snapshot();
                 let next = Arc::downgrade(&observation);
-                let observation_changed = !Weak::ptr_eq(&self.observed, &next);
-                if !observation_changed
-                    && self.generation == state.generation
-                    && self.error.is_none()
-                {
+                let obs_changed = !Weak::ptr_eq(&self.observed, &next);
+                if !obs_changed && self.generation == state.generation && self.error.is_none() {
                     return false;
                 }
                 let prepared = state
@@ -64,8 +88,7 @@ impl Tracker {
                     .as_ref()
                     .map(Arc::downgrade)
                     .unwrap_or_default();
-                // Progress counters do not change this card; preserve active controls/focus.
-                let changed = observation_changed
+                let changed = obs_changed
                     || !Weak::ptr_eq(&self.prepared, &prepared)
                     || self.diagnostic != state.diagnostic
                     || (state.prepared.is_none() && self.preparing != state.preparing)
@@ -95,6 +118,8 @@ impl Tracker {
             }
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn snapshot(
         &mut self,
         item: &VideoItem,
@@ -105,9 +130,9 @@ impl Tracker {
             return Ok(None);
         };
         self.selected = Some((item.id, item.source_path().to_owned()));
-        if let Some(observation) = source::observation(item.id, item.source_path()) {
+        if let Some(obs) = source::observation(item.id, item.source_path()) {
             self.discovery = None;
-            return Ok(Some(observation.snapshot()));
+            return Ok(Some(obs.snapshot()));
         }
         if self
             .discovery
@@ -126,13 +151,16 @@ pub fn parameter_key(path: &str) -> Option<&str> {
     path.strip_prefix(PARAMETER_PATH_PREFIX)
         .filter(|key| !key.is_empty())
 }
+
 impl InspectorController {
-    /// Poll published preparation state only; dependency watching belongs to the runtime.
     pub fn poll_ebi_parameters(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return self.ebi_reflection.borrow_mut().source.poll();
+        #[cfg(not(target_arch = "wasm32"))]
         self.ebi_reflection.borrow_mut().poll()
     }
 
-    pub(crate) fn ebi_presentation(&self, item: &VideoItem) -> Option<(VideoCard, Inspection)> {
+    pub(crate) fn ebi_presentation(&self, item: &VideoItem) -> Option<(InspectorItem, Inspection)> {
         if !matches!(item.content, VideoItemContent::Ebi(_)) {
             self.ebi_reflection.borrow_mut().clear();
             return None;
@@ -162,35 +190,43 @@ impl InspectorController {
             Source::External(item.file.clone())
         };
         let diagnostic = match &state {
-            Ok(Some(state)) => state.diagnostic.as_ref().map(ToString::to_string),
-            Err(error) => Some(error.clone()),
+            Ok(Some(s)) => s.diagnostic.as_ref().map(ToString::to_string),
+            Err(e) => Some(e.clone()),
             Ok(None) => None,
         };
-        let tree = state
+        let prepared = state
             .as_ref()
             .ok()
             .and_then(Option::as_ref)
-            .and_then(|state| state.prepared.as_ref())
-            .map(|prepared| {
-                let current = Arc::downgrade(prepared);
-                if tracker
-                    .tree
-                    .as_ref()
-                    .is_none_or(|(previous, _)| !Weak::ptr_eq(previous, &current))
-                {
-                    tracker.tree = Some((current, Node::from_prepared(prepared)));
-                }
-                tracker.tree.as_ref().expect("ready Ebi tree").1.clone()
-            });
+            .and_then(|s| s.prepared.as_ref());
+        let duration = prepared
+            .and_then(|p| p.natural_duration())
+            .map(|seconds| shrimply_project_document::Time { seconds });
+        let tree = prepared.map(|prepared| {
+            let current = Arc::downgrade(prepared);
+            if tracker
+                .tree
+                .as_ref()
+                .is_none_or(|(prev, _)| !Weak::ptr_eq(prev, &current))
+            {
+                tracker.tree = Some((current, Node::from_prepared(prepared)));
+            }
+            tracker.tree.as_ref().expect("ready Ebi tree").1.clone()
+        });
+        if tree.is_none() {
+            tracker.tree = None;
+        }
         Some((
             card(item, state),
             Inspection {
                 source: file,
+                duration,
                 tree,
                 diagnostic,
             },
         ))
     }
+
     fn ebi_definition(
         &self,
         target: &InspectorTarget,
@@ -220,12 +256,15 @@ impl InspectorController {
                 .diagnostic
                 .map_or("Ebi reflection is not ready".into(), |e| e.to_string())
         })?;
-        let declaration = source::schema(&prepared)?
+        let declaration = prepared
+            .ports
+            .inputs
             .declaration(key)
             .map_err(|e| e.to_string())?
             .clone();
         Ok((prepared, declaration))
     }
+
     pub fn set_ebi_parameter(
         &self,
         target: &InspectorTarget,
@@ -239,6 +278,7 @@ impl InspectorController {
         let (prepared, _) = self.ebi_definition(target, key)?;
         self.store_ebi_parameter(target, &prepared, key, value, commit)
     }
+
     fn store_ebi_parameter(
         &self,
         target: &InspectorTarget,
@@ -247,31 +287,11 @@ impl InspectorController {
         value: Option<serde_json::Value>,
         commit: &str,
     ) -> Result<(), String> {
-        if commit.is_empty() {
-            return Err("reflection edits require a commit name".into());
-        }
-        let InspectorTarget::Item(address) = target else {
-            return Err("reflection target must be a Ebi clip".into());
-        };
-        let mut project = self.project.borrow_mut();
-        let item = project
-            .video_item_mut(address)
-            .ok_or("Ebi clip is no longer available")?;
-        if !source::set(item, prepared, key, value)? {
-            return Ok(());
-        }
-        shrimply_project_document::project::commit_edit(&project, commit);
-        drop(project);
-        player_state::refresh_project(
-            &self.player_state,
-            player_state::ProjectChange {
-                video: true,
-                inspector: true,
-                ..Default::default()
-            },
-        );
-        Ok(())
+        self.edit_video_item(target, commit, true, |item| {
+            source::set(item, prepared, key, value)
+        })
     }
+
     pub fn set_ebi_text(
         &self,
         target: &InspectorTarget,
@@ -279,21 +299,21 @@ impl InspectorController {
         text: &str,
         commit: &str,
     ) -> Option<Result<(), String>> {
-        let key = parameter_key(path)?;
-        Some((|| {
-            let (prepared, declaration) = self.ebi_definition(target, key)?;
-            let value = if declaration.ty.as_ref() == &source::Type::String
-                || (declaration.ty.numeric_unit().is_some()
-                    && source::math::Number::parse(text).is_ok())
-            {
-                serde_json::Value::String(text.into())
-            } else {
-                serde_json::from_str(text)
-                    .unwrap_or_else(|_| serde_json::Value::String(text.into()))
-            };
-            self.store_ebi_parameter(target, &prepared, key, Some(value), commit)
-        })())
+        self.edit_input(target, path, commit, |decl| {
+            Ok(
+                if decl.ty.as_ref() == &source::Type::String
+                    || (decl.ty.numeric_unit().is_some()
+                        && source::math::Number::parse(text).is_ok())
+                {
+                    serde_json::Value::String(text.into())
+                } else {
+                    serde_json::from_str(text)
+                        .unwrap_or_else(|_| serde_json::Value::String(text.into()))
+                },
+            )
+        })
     }
+
     pub fn set_ebi_fraction(
         &self,
         target: &InspectorTarget,
@@ -301,33 +321,26 @@ impl InspectorController {
         value: panko_core::Fraction,
         commit: &str,
     ) -> Option<Result<(), String>> {
-        let key = parameter_key(path)?;
-        Some((|| {
-            let (prepared, declaration) = self.ebi_definition(target, key)?;
-            let value = if let Some(unit) = declaration.ty.numeric_unit() {
+        self.edit_input(target, path, commit, |decl| {
+            let value = if let Some(unit) = decl.ty.numeric_unit() {
                 let (_, suffix) = source::math::Number {
                     value: 0.into(),
                     unit,
                 }
                 .display_parts()?;
                 source::Value::Number(source::math::Number::parse(&format!("{value}{suffix}"))?)
-            } else if declaration.ty.as_ref() == &source::Type::Fraction {
+            } else if decl.ty.as_ref() == &source::Type::Fraction {
                 source::Value::Fraction(value)
             } else {
                 return Err(format!(
                     "{} requires {}; it is not a scalar numeric control",
-                    declaration.label, declaration.ty
+                    decl.label, decl.ty
                 ));
             };
-            self.store_ebi_parameter(
-                target,
-                &prepared,
-                key,
-                Some(source::to_json(&value)?),
-                commit,
-            )
-        })())
+            source::to_json(&value)
+        })
     }
+
     pub fn set_ebi_color(
         &self,
         target: &InspectorTarget,
@@ -335,89 +348,129 @@ impl InspectorController {
         value: Color<u8>,
         commit: &str,
     ) -> Option<Result<(), String>> {
-        let key = parameter_key(path)?;
-        Some(self.set_ebi_parameter(
-            target,
-            key,
-            Some(serde_json::Value::String(format!(
+        self.edit_input(target, path, commit, |_| {
+            Ok(serde_json::Value::String(format!(
                 "#{:02x}{:02x}{:02x}{:02x}",
                 value.r, value.g, value.b, value.a
-            ))),
-            commit,
-        ))
+            )))
+        })
+    }
+
+    fn edit_input(
+        &self,
+        target: &InspectorTarget,
+        path: &str,
+        commit: &str,
+        convert: impl FnOnce(&source::Declaration) -> Result<serde_json::Value, String>,
+    ) -> Option<Result<(), String>> {
+        if let Some(path) = path.strip_prefix(crate::signals::INPUT) {
+            return Some(self.set_expression_input(target, path, convert));
+        }
+        let key = parameter_key(path)?;
+        Some((|| {
+            let (prepared, decl) = self.ebi_definition(target, key)?;
+            self.store_ebi_parameter(target, &prepared, key, Some(convert(&decl)?), commit)
+        })())
     }
 }
-fn card(item: &VideoItem, state: Result<Option<source::Snapshot>, String>) -> VideoCard {
+
+fn card(item: &VideoItem, state: Result<Option<source::Snapshot>, String>) -> InspectorItem {
     let mut section = InspectorSection::default();
+    let msg = |text: &str| InspectorControl::new(ControlKind::ReadOnly, "", "").value(text);
     match state {
         Ok(Some(state)) => {
             if let Some(prepared) = state.prepared {
                 let VideoItemContent::Ebi(settings) = &item.content else {
                     unreachable!()
                 };
-                let inputs = source::effective_inputs(&prepared, &settings.parameters);
-                let inputs = match inputs {
+                let inputs = match source::effective_inputs(&prepared, &settings.parameters) {
                     Ok(inputs) => inputs,
                     Err(error) => {
-                        section.add(message(&error));
+                        section.add(msg(&error));
                         prepared.reflected.iter().cloned().collect()
                     }
                 };
-                for input in inputs {
-                    match control(&input) {
-                        Ok(control) => section.add(control),
-                        Err(error) => section.add(message(&error)),
-                    }
+                for input in inputs
+                    .into_iter()
+                    .filter(|i| !settings.connections.contains_key(&i.key))
+                {
+                    section.add(control(&input).unwrap_or_else(|e| msg(&e)));
                 }
                 if prepared.reflected.is_empty() {
-                    section.add(message("This source declares no reflected inputs."));
+                    section.add(msg("This source declares no reflected inputs."));
                 }
             } else if state.preparing {
-                section.add(message("Preparing reflected controls…"));
+                section.add(msg("Preparing reflected controls…"));
             }
             if let Some(error) = state.diagnostic {
-                section.add(message(&error.to_string()));
+                section.add(msg(&error.to_string()));
             }
         }
-        Ok(None) => section.add(message("Preparing reflected controls…")),
-        Err(error) => section.add(message(&error)),
+        Ok(None) => section.add(msg("Preparing reflected controls…")),
+        Err(error) => section.add(msg(&error)),
     }
-    VideoCard::new("ebi-parameters", "Ebi parameters", section).reset(
+    InspectorItem::new("ebi-parameters", "Ebi parameters", section).reset_video_field(
         "/content/parameters",
         serde_json::json!({}),
         "reset-ebi-parameters",
     )
 }
-fn message(text: &str) -> InspectorControl {
-    InspectorControl::new(ControlKind::ReadOnly, "", "").value(text)
-}
-fn control(input: &source::ReflectedInput) -> Result<InspectorControl, String> {
+
+pub(crate) fn control(input: &source::ReflectedInput) -> Result<InspectorControl, String> {
     let path = format!("{PARAMETER_PATH_PREFIX}{}", input.key);
-    let base = |kind| {
-        InspectorControl::new(kind, path.clone(), &input.label)
-            .tooltip(format!(
-                "{}\n{}\n{}:{}",
-                input.key, input.ty, input.source, input.span.line
-            ))
-            .immediate_commit(COMMIT)
+    let tooltip = format!(
+        "{}\n{}\n{}:{}",
+        input.key, input.ty, input.source, input.span.line
+    );
+    let finish = |c: InspectorControl| c.immediate_commit(COMMIT).tooltip(tooltip.clone());
+    let text =
+        |s: String| finish(InspectorControl::new(ControlKind::Text, &path, &input.label).value(s));
+    let json_text = |v: &source::Value| -> Result<InspectorControl, String> {
+        Ok(text(
+            serde_json::to_string(&source::to_json(v)?).map_err(|e| e.to_string())?,
+        ))
     };
     if matches!(input.ty.as_ref(), source::Type::Union(_)) {
-        return Ok(base(ControlKind::Text).value(
-            serde_json::to_string(&source::to_json(&input.value)?)
-                .map_err(|error| error.to_string())?,
-        ));
+        return json_text(&input.value);
     }
+    let numeric =
+        |val: panko_core::Fraction, spec: Option<NumberSpec>| -> Result<InspectorControl, String> {
+            let s = val.to_string();
+            let (num_s, den_s) = s.split_once('/').unwrap_or((&s, "1"));
+            if let Some(spec) = spec
+                && let (Ok(n), Ok(d)) = (num_s.parse::<i64>(), den_s.parse::<i64>())
+            {
+                Ok(finish(
+                    InspectorControl::new(ControlKind::Fraction, &path, &input.label)
+                        .components(vec![n.to_string(), d.to_string()])
+                        .number(spec),
+                ))
+            } else {
+                let j = source::to_json(&input.value)?;
+                Ok(text(
+                    j.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| j.to_string()),
+                ))
+            }
+        };
     Ok(match &input.value {
-        source::Value::Color(color) => base(ControlKind::Color).components(
-            color
-                .0
-                .to_array()
-                .iter()
-                .map(|v| source::math::to_f64(*v).map(|v| (v * 255.).round().to_string()))
-                .collect::<Result<Vec<_>, _>>()?,
+        source::Value::Color(color) => {
+            let ch =
+                |v| source::math::to_f64(v).map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8);
+            let [r, g, b, a] = color.0.to_array();
+            finish(
+                InspectorControl::new(ControlKind::Color, &path, &input.label).components(
+                    [ch(r)?, ch(g)?, ch(b)?, ch(a)?]
+                        .map(|v| v.to_string())
+                        .to_vec(),
+                ),
+            )
+        }
+        source::Value::Bool(v) => finish(
+            InspectorControl::new(ControlKind::Boolean, &path, &input.label).value(v.to_string()),
         ),
-        source::Value::Bool(value) => base(ControlKind::Boolean).value(value.to_string()),
-        source::Value::String(value) => base(ControlKind::Text).value(value.to_string()),
+        source::Value::String(v) => text(v.to_string()),
         source::Value::Number(value) => {
             let (display, suffix) = value.display_parts()?;
             let spec = match input.ty.as_ref() {
@@ -428,26 +481,25 @@ fn control(input: &source::ReflectedInput) -> Result<InspectorControl, String> {
                 || Some(fraction_spec(suffix)),
                 |([min, max], step, _)| {
                     use source::math::domain::editor_magnitude;
-                    let fallback = fraction_spec(suffix);
-                    let magnitude = |value, default| match value {
-                        Some(value) => editor_magnitude(value),
-                        None => Some(default),
+                    let fb = fraction_spec(suffix);
+                    let mag = |v: Option<panko_core::Fraction>, def| {
+                        v.map_or(Some(def), editor_magnitude)
                     };
-                    let minimum = magnitude(min, fallback.minimum)?;
-                    let maximum = magnitude(max, fallback.maximum)?;
-                    let drag_step = magnitude(step, fallback.drag_step)?;
-                    let current = editor_magnitude(display)?;
-                    let digits = [minimum, maximum, drag_step, current]
+                    let (minimum, maximum, drag_step, cur) = (
+                        mag(min, fb.minimum)?,
+                        mag(max, fb.maximum)?,
+                        mag(step, fb.drag_step)?,
+                        editor_magnitude(display)?,
+                    );
+                    let digits = [minimum, maximum, drag_step, cur]
                         .iter()
-                        .map(|value| {
-                            value
-                                .to_string()
+                        .map(|v| {
+                            v.to_string()
                                 .split_once('.')
-                                .map_or(0, |(_, tail)| tail.len() as i32)
+                                .map_or(0, |(_, t)| t.len() as i32)
                         })
                         .max()
                         .unwrap_or_default();
-                    // The native picker converts GUI values back to fractions with 12 decimal places.
                     (digits <= 12).then_some(NumberSpec {
                         minimum,
                         maximum,
@@ -457,16 +509,13 @@ fn control(input: &source::ReflectedInput) -> Result<InspectorControl, String> {
                     })
                 },
             );
-            numeric_control(base, display, &input.value, spec)?
+            numeric(display, spec)?
         }
-        source::Value::Fraction(value) => {
-            numeric_control(base, *value, &input.value, Some(fraction_spec("")))?
-        }
-        _ => base(ControlKind::Text).value(
-            serde_json::to_string(&source::to_json(&input.value)?).map_err(|e| e.to_string())?,
-        ),
+        source::Value::Fraction(value) => numeric(*value, Some(fraction_spec("")))?,
+        _ => json_text(&input.value)?,
     })
 }
+
 fn fraction_spec(unit: &'static str) -> NumberSpec {
     NumberSpec {
         minimum: i64::MIN as f64,
@@ -474,31 +523,5 @@ fn fraction_spec(unit: &'static str) -> NumberSpec {
         drag_step: 0.1,
         digits: 3,
         unit,
-    }
-}
-
-fn numeric_control(
-    base: impl Fn(ControlKind) -> InspectorControl,
-    value: panko_core::Fraction,
-    original: &source::Value,
-    spec: Option<NumberSpec>,
-) -> Result<InspectorControl, String> {
-    let text = value.to_string();
-    let (numerator, denominator) = text.split_once('/').unwrap_or((&text, "1"));
-    if let Some(spec) = spec
-        && numerator.parse::<i64>().is_ok()
-        && denominator.parse::<i64>().is_ok()
-    {
-        Ok(base(ControlKind::Fraction)
-            .components(vec![numerator.into(), denominator.into()])
-            .suffix(spec.unit)
-            .number(spec))
-    } else {
-        let json = source::to_json(original)?;
-        Ok(base(ControlKind::Text).value(
-            json.as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| json.to_string()),
-        ))
     }
 }

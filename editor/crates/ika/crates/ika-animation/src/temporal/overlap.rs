@@ -29,39 +29,39 @@ impl Pulse {
         }
         Ok(Self {
             start: interval.start,
-            width: math::arithmetic("-", interval.end, interval.start)?,
+            width: math::sub(interval.end, interval.start)?,
             period: interval
                 .cycle
-                .map(|cycle| math::arithmetic("-", cycle.end(), cycle.start()))
+                .map(|cycle| math::sub(cycle.end(), cycle.start()))
                 .transpose()?,
-            until: interval.cycle.and_then(|cycle| cycle.until()),
+            until: interval.cycle.and_then(crate::cycle::Cycle::until),
         })
     }
     // The first occurrence active at time, or beginning after it. Point writers
     // occupy their exact timestamp; positive writers occupy [start, end).
     fn next(self, time: Fraction) -> Result<Option<(Fraction, Fraction)>, String> {
+        let zero = Fraction::from(0);
         let mut start = self.start;
         if let Some(period) = self.period
             && time > start
         {
-            let offset = math::arithmetic("-", time, start)?;
-            let phase = math::arithmetic("%", offset, period)?;
-            start = math::arithmetic("-", time, phase)?;
-            if phase >= self.width && !(self.width == 0.into() && phase == 0.into()) {
-                start = math::arithmetic("+", start, period)?;
+            let phase = math::rem(math::sub(time, start)?, period)?;
+            start = math::sub(time, phase)?;
+            if phase >= self.width && !(self.width == zero && phase == zero) {
+                start = math::add(start, period)?;
             }
         }
-        let mut end = math::arithmetic("+", start, self.width)?;
+        let mut end = math::add(start, self.width)?;
         if self
             .until
-            .is_some_and(|until| start > until || start == until && self.width > 0.into())
+            .is_some_and(|until| start > until || start == until && self.width > zero)
         {
             return Ok(None);
         }
         if let Some(until) = self.until {
             end = end.min(until);
         }
-        if time > end || time == end && self.width > 0.into() {
+        if time > end || time == end && self.width > zero {
             return Ok(None);
         }
         Ok(Some((start, end)))
@@ -75,27 +75,35 @@ fn intersects((a, b): (Fraction, Fraction), (c, d): (Fraction, Fraction)) -> boo
         (false, false) => a < d && c < b,
     }
 }
-// Rational periods form an exact lattice. Euclid bounds work by numeric bit
-// width; no playback duration or number of repeated occurrences is traversed.
-fn lattice_possible(a: Pulse, b: Pulse) -> Result<bool, String> {
-    let (mut gcd, mut remainder) = (
-        a.period.expect("periodic pulse"),
-        b.period.expect("periodic pulse"),
-    );
-    for _ in 0..MAX_OVERLAP_STEPS {
-        if remainder == 0.into() {
-            let delta = math::arithmetic("-", b.start, a.start)?;
-            let mut phase = math::arithmetic("%", delta, gcd)?;
-            if phase < 0.into() {
-                phase = math::arithmetic("+", phase, gcd)?;
-            }
-            return Ok(phase == 0.into()
-                || phase < a.width
-                || math::arithmetic("-", gcd, phase)? < b.width);
-        }
-        (gcd, remainder) = (remainder, math::arithmetic("%", gcd, remainder)?);
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
     }
-    Err("temporal overlap proof exceeded its arithmetic work budget".into())
+    a
+}
+
+// Rational periods form an exact lattice: gcd(n1/d1, n2/d2) = gcd(n1, n2) / lcm(d1, d2).
+fn lattice_possible(a: Pulse, b: Pulse) -> Result<bool, String> {
+    let pa = a.period.expect("periodic pulse");
+    let pb = b.period.expect("periodic pulse");
+    let (Some((n1, d1)), Some((n2, d2))) = (
+        panko_core::fraction_ratio_i128(pa),
+        panko_core::fraction_ratio_i128(pb),
+    ) else {
+        return Err("temporal overlap proof requires finite rational periods".into());
+    };
+    let (n1, d1, n2, d2) = (n1 as u64, d1 as u64, n2 as u64, d2 as u64);
+    let g_num = gcd_u64(n1, n2);
+    let lcm_den = (d1 / gcd_u64(d1, d2))
+        .checked_mul(d2)
+        .ok_or("temporal overlap proof exceeded its arithmetic work budget")?;
+    let gcd = Fraction::new(g_num, lcm_den);
+    let zero = Fraction::from(0);
+    let mut phase = math::rem(math::sub(b.start, a.start)?, gcd)?;
+    if phase < zero {
+        phase = math::add(phase, gcd)?;
+    }
+    Ok(phase == zero || phase < a.width || math::sub(gcd, phase)? < b.width)
 }
 impl Interval {
     /// Exact half-open writer intersection, including finite repeat limits.
@@ -105,10 +113,7 @@ impl Interval {
         let (a, b) = (Pulse::new(self)?, Pulse::new(other)?);
         if a.period.is_none() || b.period.is_none() {
             let (fixed, periodic) = if a.period.is_none() { (a, b) } else { (b, a) };
-            let fixed = (
-                fixed.start,
-                math::arithmetic("+", fixed.start, fixed.width)?,
-            );
+            let fixed = (fixed.start, math::add(fixed.start, fixed.width)?);
             return Ok(periodic
                 .next(fixed.0)?
                 .is_some_and(|next| intersects(fixed, next)));

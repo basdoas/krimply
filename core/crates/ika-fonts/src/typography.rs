@@ -1,10 +1,60 @@
-//! Typography for application controls and native shaping.
-
-use crate::{Font, descriptor::validate_family};
+//! Typography for application controls and shaping.
+use crate::{Font, validate_family};
 use std::sync::Arc;
 
-/// Ordered family preferences. The native shaper uses the first face that
-/// covers each glyph, then its platform fallback.
+/// Inline emphasis, indexed by UTF-8 byte offsets in the plain text.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct InlineStyle {
+    pub range: std::ops::Range<usize>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+impl InlineStyle {
+    /// Recover a single edit from an inspector field that supplies only the final string.
+    pub fn rebase(styles: &mut Vec<Self>, before: &str, after: &str) {
+        let prefix = before
+            .bytes()
+            .zip(after.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let start = before.floor_char_boundary(prefix);
+        let suffix = before[start..]
+            .bytes()
+            .rev()
+            .zip(after[start..].bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let end = before.ceil_char_boundary(before.len() - suffix);
+        let new_len = after.len() - (before.len() - end) - start;
+        Self::replace_range(styles, start..end, new_len);
+    }
+
+    /// Preserve unaffected ranges and inherit emphasis when replacing a styled word.
+    pub fn replace_range(styles: &mut Vec<Self>, old: std::ops::Range<usize>, new_len: usize) {
+        let end = old.start + new_len;
+        styles.retain_mut(|style| {
+            let range = &mut style.range;
+            if range.end <= old.start {
+                return true;
+            }
+            if range.start >= old.end {
+                range.start = end.saturating_add(range.start - old.end);
+            } else if range.start > old.start {
+                range.start = end;
+            }
+            range.end = if range.end >= old.end {
+                end.saturating_add(range.end - old.end)
+            } else {
+                old.start
+            };
+            range.start < range.end
+        });
+    }
+}
+
+/// Ordered family preferences. The shaper uses the first face covering each glyph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct FontStack {
@@ -17,13 +67,26 @@ impl FontStack {
         Self::from_entries(vec![family.into()])
     }
 
+    /// Try a user-selected face before the original fallbacks. Invalid display
+    /// names from imported documents leave the UI stack unchanged.
+    pub fn prefer(self, family: &str) -> Self {
+        if validate_family(family).is_err() || self.entries[0].eq_ignore_ascii_case(family) {
+            return self;
+        }
+        let entries = std::iter::once(family.to_owned())
+            .chain(
+                self.entries
+                    .iter()
+                    .filter(|name| !name.eq_ignore_ascii_case(family))
+                    .cloned(),
+            )
+            .collect();
+        Self::from_entries(entries)
+    }
+
     pub fn fallback(self, family: impl Into<String>) -> Self {
         let family = family.into();
-        if self
-            .entries
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&family))
-        {
+        if self.entries.iter().any(|e| e.eq_ignore_ascii_case(&family)) {
             return self;
         }
         let mut entries = self.entries.to_vec();
@@ -35,15 +98,11 @@ impl FontStack {
         for entry in &entries {
             validate_family(entry).expect("valid font stack family");
         }
-        let native_names = entries.join(",");
+        let native_names = entries.join(",").into();
         Self {
             entries: entries.into(),
-            native_names: native_names.into(),
+            native_names,
         }
-    }
-
-    pub fn families(&self) -> &[String] {
-        &self.entries
     }
 
     pub fn native_names(&self) -> &Arc<str> {
@@ -57,18 +116,19 @@ impl From<&FontStack> for Font {
     }
 }
 
+#[repr(u16)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FontWeight {
-    Thin,
-    ExtraLight,
-    Light,
+    Thin = 100,
+    ExtraLight = 200,
+    Light = 300,
     #[default]
-    Normal,
-    Medium,
-    Semibold,
-    Bold,
-    ExtraBold,
-    Black,
+    Normal = 400,
+    Medium = 500,
+    Semibold = 600,
+    Bold = 700,
+    ExtraBold = 800,
+    Black = 900,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -79,7 +139,7 @@ pub enum FontStyle {
     Oblique,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[must_use]
 pub struct TextStyle {
     pub families: FontStack,
@@ -113,24 +173,9 @@ impl TextStyle {
         self.weight = weight;
         self
     }
-
-    pub fn style(mut self, style: FontStyle) -> Self {
-        self.style = style;
-        self
-    }
-
-    pub fn italic(self) -> Self {
-        self.style(FontStyle::Italic)
-    }
-
-    pub fn tracking(mut self, pixels: f32) -> Self {
-        assert!(pixels.is_finite(), "font tracking must be finite");
-        self.tracking = pixels;
-        self
-    }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[must_use]
 pub struct Typography {
     pub body: TextStyle,
@@ -171,18 +216,8 @@ impl Typography {
         }
     }
 
-    pub fn body(mut self, style: TextStyle) -> Self {
-        self.body = style;
-        self
-    }
-
     pub fn heading(mut self, level: HeadingLevel, style: TextStyle) -> Self {
         self.headings[level as usize] = style;
-        self
-    }
-
-    pub fn monospace(mut self, style: TextStyle) -> Self {
-        self.monospace = style;
         self
     }
 
@@ -214,6 +249,7 @@ impl Default for Typography {
         ))
     }
 }
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SubpixelOrder {
     Rgb,

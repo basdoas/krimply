@@ -1,14 +1,19 @@
 import background_common;
 
-void write_background_pixel(uint3 id, uint* output, BackgroundUniforms uniforms) {
+RWStructuredBuffer<uint> output_pixels;
+[[vk::image_format("rgba8")]] WTexture2D<float4> pixels;
+ConstantBuffer<BackgroundUniforms> uniforms;
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void render_background(uint3 id : SV_DispatchThreadID) {
     if (id.x >= uniforms.common.width || id.y >= uniforms.common.height) return;
-    output[id.y * uniforms.common.width + id.x] = packRgba(backgroundColor(uniforms, id.xy));
+    output_pixels[id.y * uniforms.common.width + id.x] = packRgba(backgroundColor(uniforms, id.xy));
 }
 
 [shader("compute")]
 [numthreads(16, 16, 1)]
-void render_background(uint3 id : SV_DispatchThreadID,
-                       uniform uint* output,
-                       uniform BackgroundUniforms uniforms) {
-    write_background_pixel(id, output, uniforms);
+void generate_background(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= uniforms.common.width || id.y >= uniforms.common.height) return;
+    pixels.Store(int2(id.xy), backgroundColor(uniforms, id.xy));
 }

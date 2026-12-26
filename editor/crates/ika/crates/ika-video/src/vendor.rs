@@ -1,15 +1,19 @@
-use crate::{DecodeControl, DecodeControls, DecodedVisual, NextFrame, VideoFrame};
+use crate::{
+    DecodeControl, DecodeControls, DecodedVisual, NextFrame, VideoFrame,
+    session::{IndexedCursor, is_superseded, validate_frame_geometry, wrap_packed_frame},
+};
 #[cfg(target_os = "linux")]
 use crate::{DecoderBackend, vendor_cuda::CudaFrames};
-use ffmpeg_next::{self as ffmpeg, sys};
-use panko_core::{Fraction, Time, fraction_new, time_from_frame};
+use ffmpeg_next as ffmpeg;
+#[cfg(target_os = "linux")]
+use ffmpeg_next::sys;
+use panko_core::{Fraction, Time, fraction_new};
 use shrimply_asset::AssetSnapshot;
 use shrimply_codec_ipc::{
     FRAME_PADDING, Node, NodeBuilder, RGB48_BYTES_PER_PIXEL, Subscriber, VideoInfo, VideoSample,
     VideoService, provider_path, video_channel,
 };
 use std::{
-    ffi::c_void,
     io::{self, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
@@ -32,7 +36,7 @@ pub(crate) struct VendorSession {
     info: VideoInfo,
     #[cfg(target_os = "linux")]
     raw_preview: bool,
-    next: u64,
+    cursor: IndexedCursor,
     pending: Option<Pending>,
 }
 
@@ -260,7 +264,6 @@ impl VendorSession {
                 command.env_remove("SHRIMPLY_RED_PREVIEW");
             }
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(base) = shrimply_codec_ipc::packages::remote()
             && let Some(package) = shrimply_codec_ipc::packages::Codec::for_extension(&codec)
             && let Some(directory) = provider.parent()
@@ -303,17 +306,14 @@ impl VendorSession {
             None => return Err("Vendor video open superseded".into()),
             Some(Reply::Frame) => return Err("Expected vendor video metadata".into()),
         };
-        let pixels = u64::from(info.width) * u64::from(info.height);
-        if pixels == 0
-            || info.width > i32::MAX as u32
-            || info.height > i32::MAX as u32
-            || pixel_limit.is_some_and(|limit| pixels > limit.max(0) as u64)
-            || info.rate_num == 0
-            || info.rate_den == 0
-            || info.frames == 0
-        {
+        validate_frame_geometry(info.width, info.height, pixel_limit, "Vendor")?;
+        if info.rate_num == 0 || info.rate_den == 0 || info.frames == 0 {
             return Err("Vendor reported invalid video dimensions or timing".into());
         }
+        let cursor = IndexedCursor::new(
+            info.frames,
+            fraction_new(i64::from(info.rate_num), i64::from(info.rate_den)),
+        );
         Ok(Some(Self {
             source: source.clone(),
             process,
@@ -321,7 +321,7 @@ impl VendorSession {
             info,
             #[cfg(target_os = "linux")]
             raw_preview,
-            next: 0,
+            cursor,
             pending: None,
         }))
     }
@@ -331,21 +331,20 @@ impl VendorSession {
     }
 
     pub(crate) fn frame_rate(&self) -> Fraction {
-        fraction_new(i64::from(self.info.rate_num), i64::from(self.info.rate_den))
+        self.cursor.frame_rate()
     }
 
     pub(crate) fn duration(&self) -> Option<Time> {
-        time_from_frame(self.info.frames, self.frame_rate())
+        self.cursor.duration()
     }
 
     pub(crate) fn next_frame_time(&self) -> Option<Time> {
-        (self.next < self.info.frames)
-            .then(|| time_from_frame(self.next, self.frame_rate()))
-            .flatten()
+        self.cursor.next_frame_time()
     }
 
-    pub(crate) fn seek(&mut self, time: Time) {
-        self.next = time.as_frame(self.frame_rate());
+    pub(crate) fn seek(&mut self, time: Time) -> Result<(), String> {
+        self.cursor.seek(time);
+        Ok(())
     }
 
     pub(crate) fn next_frame(&mut self, controls: DecodeControls<'_>) -> Result<NextFrame, String> {
@@ -362,7 +361,7 @@ impl VendorSession {
             )?
         {
             tracing::warn!(%error, "Retrying RED frame on CPU");
-            cpu.next = self.next;
+            cpu.cursor.next = self.cursor.next;
             *self = cpu;
             return self.read_frame(controls);
         }
@@ -370,34 +369,29 @@ impl VendorSession {
     }
 
     fn read_frame(&mut self, controls: DecodeControls<'_>) -> Result<NextFrame, String> {
-        let superseded = || {
-            controls
-                .iter()
-                .flatten()
-                .any(|control| control.superseded())
-        };
+        let superseded = || is_superseded(controls);
         if superseded() {
             return Ok(NextFrame::Superseded);
         }
         let Some(time) = self.next_frame_time() else {
             return Ok(NextFrame::EndOfStream);
         };
-        self.source.verify_current()?;
         let frame = loop {
             if self.pending.is_none() {
-                let result = match &self.transport {
+                let next = self.cursor.next;
+                let result = match &mut self.transport {
                     Transport::Shared { .. } => {
                         self.pending = Some(Pending {
-                            index: self.next,
+                            index: next,
                             gpu_frame: None,
                         });
-                        self.process.input.write_all(&self.next.to_le_bytes())
+                        self.process.input.write_all(&next.to_le_bytes())
                     }
                     #[cfg(target_os = "linux")]
                     Transport::Cuda(cuda) => {
-                        let (gpu_frame, request) = cuda.frame(self.next)?;
+                        let (gpu_frame, request) = cuda.frame(next)?;
                         self.pending = Some(Pending {
-                            index: self.next,
+                            index: next,
                             gpu_frame: Some(gpu_frame),
                         });
                         self.process.input.write_all(&request)
@@ -424,7 +418,7 @@ impl VendorSession {
                 #[cfg(target_os = "linux")]
                 Transport::Cuda(_) => None,
             };
-            if pending.index == self.next {
+            if pending.index == self.cursor.next {
                 break (pending.gpu_frame, sample);
             }
         };
@@ -440,7 +434,7 @@ impl VendorSession {
             (_, Some(sample)) => self.frame_from_sample(sample)?,
             _ => return Err("Missing vendor frame".into()),
         };
-        self.next += 1;
+        self.cursor.next += 1;
         Ok(NextFrame::Frame((time, Arc::new(frame))))
     }
 
@@ -450,66 +444,34 @@ impl VendorSession {
         cached: Option<DecodedVisual>,
         controls: DecodeControls<'_>,
     ) -> Result<NextFrame, String> {
-        if let Some(frame) = cached
-            && !controls
-                .iter()
-                .flatten()
-                .any(|control| control.superseded())
-            && time_from_frame(index, self.frame_rate()) == Some(frame.0)
+        if let Some(hit) = self
+            .cursor
+            .cached_hit(index, cached, controls, &self.source, |_| true)?
         {
-            self.source.verify_current()?;
-            self.next = index.saturating_add(1);
-            return Ok(NextFrame::Frame(frame));
+            return Ok(NextFrame::Frame(hit));
         }
-        self.next = index;
+        self.cursor.next = index;
         self.next_frame(controls)
     }
 
     fn frame_from_sample(&self, sample: VideoSample) -> Result<VideoFrame, String> {
         let (width, height) = self.dimensions();
-        let stride = width
-            .checked_mul(RGB48_BYTES_PER_PIXEL)
-            .filter(|value| *value <= i32::MAX as u32)
-            .ok_or("Invalid shared RGB frame stride")?;
-        let bytes = sample.payload();
-        if u64::from(stride) * u64::from(height) + FRAME_PADDING as u64 != bytes.len() as u64 {
-            return Err("Invalid shared RGB frame layout".into());
-        }
-        let data = bytes.as_ptr().cast_mut();
-        let length = bytes.len();
-        let owner = Box::into_raw(Box::new(sample)).cast::<c_void>();
-        let buffer = unsafe {
-            sys::av_buffer_create(
-                data,
-                length,
-                Some(release_sample),
-                owner,
-                sys::AV_BUFFER_FLAG_READONLY,
-            )
-        };
-        if buffer.is_null() {
-            unsafe { release_sample(owner, data) };
-            return Err("Could not retain shared video frame".into());
-        }
-        let mut frame = ffmpeg::frame::Video::empty();
-        frame.set_format(if cfg!(target_endian = "little") {
+        let format = if cfg!(target_endian = "little") {
             ffmpeg::format::Pixel::RGB48LE
         } else {
             ffmpeg::format::Pixel::RGB48BE
-        });
-        frame.set_width(width);
-        frame.set_height(height);
-        frame.set_color_range(ffmpeg::color::Range::JPEG);
-        unsafe {
-            let raw = &mut *frame.as_mut_ptr();
-            raw.buf[0] = buffer;
-            raw.data[0] = data;
-            raw.linesize[0] = stride as i32;
-        }
-        VideoFrame::new(frame)
+        };
+        wrap_packed_frame(
+            [width, height],
+            RGB48_BYTES_PER_PIXEL,
+            FRAME_PADDING,
+            format,
+            sample,
+            |s| {
+                let bytes = s.payload();
+                (bytes.as_ptr().cast_mut(), bytes.len())
+            },
+            "shared RGB frame",
+        )
     }
-}
-
-unsafe extern "C" fn release_sample(owner: *mut c_void, _: *mut u8) {
-    drop(unsafe { Box::from_raw(owner.cast::<VideoSample>()) });
 }

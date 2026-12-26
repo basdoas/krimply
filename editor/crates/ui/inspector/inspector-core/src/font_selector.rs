@@ -1,30 +1,14 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::thread;
 
 use shrimply_project_document::project::FontFamily as ProjectFontFamily;
 
-use crate::font_cache::{self, FontCatalog, FontFamily, FontSource, GoogleFamily};
+use crate::font_cache::{self, FontCatalog, FontFamily, GoogleFamily};
 
 pub const GOOGLE_LOOKUP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum PreviewFormat {
-    Typeface,
-    FontFile,
-}
-type PreviewKey = (FontSource, String, i64, PreviewFormat);
-
 enum Message {
     Catalog(FontCatalog),
-    Preview {
-        family: FontFamily,
-        format: PreviewFormat,
-        generation: u64,
-        result: Option<Result<(), String>>,
-    },
     Lookup {
         generation: u64,
         result: Result<GoogleFamily, String>,
@@ -48,11 +32,7 @@ pub struct Browser {
     query: String,
     status: String,
     generation: u64,
-    current_generation: Arc<AtomicU64>,
     lookup_generation: Option<u64>,
-    pending_previews: HashMap<PreviewKey, u64>,
-    preview_queue: VecDeque<(FontFamily, PreviewFormat)>,
-    active_previews: usize,
     catalog_loaded: bool,
     loading_catalog: bool,
     looking_up: bool,
@@ -71,11 +51,7 @@ impl Default for Browser {
             query: String::new(),
             status: String::new(),
             generation: 0,
-            current_generation: Arc::new(AtomicU64::new(0)),
             lookup_generation: None,
-            pending_previews: HashMap::new(),
-            preview_queue: VecDeque::new(),
-            active_previews: 0,
             catalog_loaded: false,
             loading_catalog: false,
             looking_up: false,
@@ -94,12 +70,18 @@ impl Browser {
             self.status = "Loading installed fonts…".to_string();
         }
         let sender = self.sender.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         thread::spawn(move || {
             let _ = sender.send(Message::Catalog(font_cache::available_families()));
+        });
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = sender.send(Message::Catalog(font_cache::browser_catalog().await));
         });
         true
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn search(&mut self, query: impl Into<String>) -> bool {
         let previous_generation = self.generation;
         let generation = self.set_query(query);
@@ -115,12 +97,8 @@ impl Browser {
         self.query = query;
         self.lookup = None;
         self.generation = self.generation.wrapping_add(1);
-        self.current_generation
-            .store(self.generation, Ordering::Release);
         self.lookup_generation = None;
         self.looking_up = false;
-        self.pending_previews.clear();
-        self.preview_queue.clear();
         if self.loading_catalog && self.families.is_empty() {
             self.status = "Loading installed fonts…".to_string();
         } else {
@@ -130,6 +108,7 @@ impl Browser {
         self.generation
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn begin_lookup(&mut self, generation: u64) -> bool {
         if generation != self.generation || self.lookup_generation == Some(generation) {
             return false;
@@ -146,6 +125,7 @@ impl Browser {
         let generation = self.generation;
         let query = self.query.clone();
         let sender = self.sender.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         thread::spawn(move || {
             let _ = sender.send(Message::Lookup {
                 generation,
@@ -155,44 +135,8 @@ impl Browser {
         true
     }
 
-    pub fn request_previews(&mut self, range: Range<usize>, format: PreviewFormat) {
-        let end = range.end.min(self.visible.len());
-        let wanted = self.visible[range.start.min(end)..end]
-            .iter()
-            .map(|family| preview_key(family, format))
-            .collect::<HashSet<_>>();
-        self.pending_previews
-            .retain(|key, _| key.3 != format || wanted.contains(key));
-        self.preview_queue.retain(|(family, queued_format)| {
-            self.pending_previews
-                .contains_key(&preview_key(family, *queued_format))
-        });
-        for family in self
-            .visible
-            .get(range.start.min(end)..end)
-            .into_iter()
-            .flatten()
-        {
-            let ready = match format {
-                PreviewFormat::Typeface => {
-                    family.source != FontSource::Google
-                        || family.revision < 0
-                        || font_cache::preview_source(family, self.lookup.as_ref()).is_ok()
-                }
-                PreviewFormat::FontFile => font_cache::native_preview_ready(family),
-            };
-            if ready {
-                continue;
-            }
-            let key = preview_key(family, format);
-            if let Some(generation) = self.pending_previews.get_mut(&key) {
-                *generation = self.generation;
-            } else {
-                self.pending_previews.insert(key, self.generation);
-                self.preview_queue.push_back((family.clone(), format));
-            }
-        }
-        self.start_preview_jobs();
+    pub fn activating(&self) -> bool {
+        self.activating
     }
 
     pub fn activate(&mut self, family: FontFamily) -> Result<(), String> {
@@ -206,13 +150,22 @@ impl Browser {
             "Loading cached font…"
         }
         .to_string();
+        #[cfg(not(target_arch = "wasm32"))]
         let lookup = self.lookup.clone();
         let sender = self.sender.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         thread::spawn(move || {
             let _ = sender.send(Message::Activation(font_cache::activate_selection(
                 family,
                 lookup.as_ref(),
             )));
+        });
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = font_cache::activate_browser_family(&family.name)
+                .await
+                .map(|()| family);
+            let _ = sender.send(Message::Activation(result));
         });
         Ok(())
     }
@@ -233,42 +186,8 @@ impl Browser {
                         self.status.clear();
                     }
                     self.rebuild();
+                    #[cfg(not(target_arch = "wasm32"))]
                     self.begin_lookup(self.generation);
-                }
-                Message::Preview {
-                    family,
-                    format,
-                    generation,
-                    result,
-                } => {
-                    self.active_previews = self.active_previews.saturating_sub(1);
-                    let key = preview_key(&family, format);
-                    let requested_generation = self.pending_previews.get(&key).copied();
-                    if requested_generation == Some(generation) {
-                        self.pending_previews.remove(&key);
-                    }
-                    let current = self.visible.iter().any(|candidate| {
-                        candidate.source == family.source
-                            && candidate.revision == family.revision
-                            && candidate.name.eq_ignore_ascii_case(&family.name)
-                    });
-                    match result {
-                        Some(Ok(()))
-                            if generation == self.generation
-                                && current
-                                && requested_generation == Some(generation) =>
-                        {
-                            poll.changed = true;
-                        }
-                        Some(Ok(())) | None => {}
-                        Some(Err(error)) if generation == self.generation => tracing::warn!(
-                            family = family.name,
-                            revision = family.revision,
-                            "Could not prepare Google font preview: {error}"
-                        ),
-                        Some(Err(_)) => {}
-                    }
-                    self.start_preview_jobs();
                 }
                 Message::Lookup { generation, result } if generation == self.generation => {
                     poll.changed = true;
@@ -330,51 +249,6 @@ impl Browser {
         self.visible =
             font_cache::matching_families(&self.families, &self.query, self.lookup.as_ref());
     }
-
-    fn start_preview_jobs(&mut self) {
-        const MAX_PREVIEW_WORKERS: usize = 2;
-        while self.active_previews < MAX_PREVIEW_WORKERS {
-            let Some((family, format)) = self.preview_queue.pop_front() else {
-                break;
-            };
-            if !self
-                .pending_previews
-                .contains_key(&preview_key(&family, format))
-            {
-                continue;
-            }
-            let generation = self.generation;
-            self.active_previews += 1;
-            let sender = self.sender.clone();
-            let current_generation = Arc::clone(&self.current_generation);
-            let lookup = self.lookup.clone();
-            thread::spawn(move || {
-                let result = (current_generation.load(Ordering::Acquire) == generation)
-                    .then(|| match format {
-                        PreviewFormat::Typeface => font_cache::prepare_cached_preview(&family),
-                        PreviewFormat::FontFile => {
-                            font_cache::prepare_native_preview(&family, lookup.as_ref())
-                        }
-                    })
-                    .filter(|_| current_generation.load(Ordering::Acquire) == generation);
-                let _ = sender.send(Message::Preview {
-                    family,
-                    format,
-                    generation,
-                    result,
-                });
-            });
-        }
-    }
-}
-
-fn preview_key(family: &FontFamily, format: PreviewFormat) -> PreviewKey {
-    (
-        family.source,
-        family.name.to_lowercase(),
-        family.revision,
-        format,
-    )
 }
 
 pub fn normalized_families(families: &[ProjectFontFamily]) -> Vec<ProjectFontFamily> {
@@ -382,73 +256,14 @@ pub fn normalized_families(families: &[ProjectFontFamily]) -> Vec<ProjectFontFam
         .iter()
         .filter_map(|family| {
             let name = family.name().trim();
-            (!name.is_empty()).then(|| with_name(family, name.to_string()))
+            (!name.is_empty()).then(|| match family {
+                ProjectFontFamily::Local { .. } => ProjectFontFamily::Local { name: name.into() },
+                ProjectFontFamily::GoogleFonts { .. } => {
+                    ProjectFontFamily::GoogleFonts { name: name.into() }
+                }
+            })
         })
         .collect()
-}
-
-pub fn replace_family(
-    families: &[ProjectFontFamily],
-    index: usize,
-    family: ProjectFontFamily,
-) -> Option<Vec<ProjectFontFamily>> {
-    let mut next = normalized_families(families);
-    if index >= next.len()
-        || next.iter().enumerate().any(|(candidate_index, candidate)| {
-            candidate_index != index && candidate.name().eq_ignore_ascii_case(family.name())
-        })
-    {
-        return None;
-    }
-    next[index] = family;
-    Some(next)
-}
-
-pub fn append_family(
-    families: &[ProjectFontFamily],
-    family: ProjectFontFamily,
-) -> Option<Vec<ProjectFontFamily>> {
-    let mut next = normalized_families(families);
-    if next
-        .iter()
-        .any(|candidate| candidate.name().eq_ignore_ascii_case(family.name()))
-    {
-        return None;
-    }
-    next.push(family);
-    Some(next)
-}
-
-pub fn move_family(
-    families: &[ProjectFontFamily],
-    index: usize,
-    offset: isize,
-) -> Option<Vec<ProjectFontFamily>> {
-    let mut next = normalized_families(families);
-    let destination = index.checked_add_signed(offset)?;
-    if index >= next.len() || destination >= next.len() {
-        return None;
-    }
-    next.swap(index, destination);
-    Some(next)
-}
-
-pub fn remove_family(
-    families: &[ProjectFontFamily],
-    index: usize,
-) -> Option<Vec<ProjectFontFamily>> {
-    let mut next = normalized_families(families);
-    (index < next.len()).then(|| {
-        next.remove(index);
-        next
-    })
-}
-
-fn with_name(family: &ProjectFontFamily, name: String) -> ProjectFontFamily {
-    match family {
-        ProjectFontFamily::Local { .. } => ProjectFontFamily::Local { name },
-        ProjectFontFamily::GoogleFonts { .. } => ProjectFontFamily::GoogleFonts { name },
-    }
 }
 
 #[derive(Clone)]
@@ -463,6 +278,28 @@ pub enum FamilyEdit {
         index: usize,
         offset: isize,
     },
+}
+
+fn read_control_font_families(
+    value: &serde_json::Value,
+    control: &crate::InspectorControl,
+) -> Result<Vec<ProjectFontFamily>, String> {
+    if control.kind != crate::ControlKind::FontFamilies {
+        return Err("font list is unavailable".to_string());
+    }
+    if let Some(families) = value.pointer(&control.path) {
+        return serde_json::from_value(families.clone())
+            .map_err(|error| format!("invalid font list: {error}"));
+    }
+    let parent = control
+        .path
+        .strip_suffix("/font_families")
+        .ok_or("font list is unavailable")?;
+    if matches!(value.pointer(parent), Some(serde_json::Value::Object(_))) {
+        Ok(Vec::new())
+    } else {
+        Err("font list is unavailable".to_string())
+    }
 }
 
 impl crate::InspectorController {
@@ -481,14 +318,41 @@ impl crate::InspectorController {
         control: &crate::InspectorControl,
         edit: FamilyEdit,
     ) -> Result<(), String> {
-        let families = self.control_font_families(target, control)?;
-        let next = match edit {
-            FamilyEdit::Append(family) => append_family(&families, family),
-            FamilyEdit::Replace { index, family } => replace_family(&families, index, family),
-            FamilyEdit::Remove(index) => remove_family(&families, index),
-            FamilyEdit::Move { index, offset } => move_family(&families, index, offset),
+        let mut next = normalized_families(&self.control_font_families(target, control)?);
+        let changed = match edit {
+            FamilyEdit::Append(family)
+                if !next
+                    .iter()
+                    .any(|c| c.name().eq_ignore_ascii_case(family.name())) =>
+            {
+                next.push(family);
+                true
+            }
+            FamilyEdit::Replace { index, family }
+                if index < next.len()
+                    && !next.iter().enumerate().any(|(i, c)| {
+                        i != index && c.name().eq_ignore_ascii_case(family.name())
+                    }) =>
+            {
+                next[index] = family;
+                true
+            }
+            FamilyEdit::Remove(index) if index < next.len() => {
+                next.remove(index);
+                true
+            }
+            FamilyEdit::Move { index, offset }
+                if index < next.len()
+                    && index
+                        .checked_add_signed(offset)
+                        .is_some_and(|d| d < next.len()) =>
+            {
+                next.swap(index, index.checked_add_signed(offset).unwrap());
+                true
+            }
+            _ => false,
         };
-        if let Some(next) = next {
+        if changed {
             self.set_basic_control_value(
                 target,
                 control,
@@ -496,30 +360,6 @@ impl crate::InspectorController {
             )?;
         }
         Ok(())
-    }
-}
-
-fn read_control_font_families(
-    value: &serde_json::Value,
-    control: &crate::InspectorControl,
-) -> Result<Vec<ProjectFontFamily>, String> {
-    if control.kind != crate::ControlKind::FontFamilies {
-        return Err("font list is unavailable".to_string());
-    }
-    if let Some(families) = value.pointer(&control.path) {
-        return serde_json::from_value(families.clone())
-            .map_err(|error| format!("invalid font list: {error}"));
-    }
-    let Some(parent_path) = control.path.strip_suffix("/font_families") else {
-        return Err("font list is unavailable".to_string());
-    };
-    if matches!(
-        value.pointer(parent_path),
-        Some(serde_json::Value::Object(_))
-    ) {
-        Ok(Vec::new())
-    } else {
-        Err("font list is unavailable".to_string())
     }
 }
 

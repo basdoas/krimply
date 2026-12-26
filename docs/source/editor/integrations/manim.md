@@ -6,10 +6,20 @@ transparent background.
 
 Manim files need approval before they run. See [Source trust](../integrations.md#source-trust).
 
+Manim scenes work only in local desktop projects and are not compatible with
+shared [Project Server](../../servers/project-server.md) projects or the
+[web editor](../web.md). Because Manim executes Python directly against local
+files and may import sibling modules or external assets, render Manim scenes to
+media files before adding them to a shared project.
+
 ## Create a scene
 
-Shrimply uses a pinned version of ManimGL. The Flatpak downloads the Manim
-environment the first time you open a Manim scene, then reuses it offline.
+Shrimply uses a pinned version of ManimGL. On Windows and Flatpak, the first
+time you open a Manim scene, Shrimply downloads the Manim environment and
+caches it for offline use. Windows uses `uv` from the `UV` environment variable
+or your `PATH` when available. Otherwise, Shrimply downloads and verifies
+`uv.exe` and keeps it in `%LOCALAPPDATA%\Shrimply\uv`.
+
 Scene files import `manimlib` and define at least one `Scene` subclass.
 
 ```python

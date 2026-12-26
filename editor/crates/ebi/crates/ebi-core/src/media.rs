@@ -17,6 +17,7 @@ pub enum Kind {
     Bitmap,
     Svg,
     Video,
+    Asciinema,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +26,13 @@ pub enum Fit {
     Fill,
     Cover,
     Contain,
+}
+
+/// A path through the normalized SVG tree, relative to its document root.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SvgPart {
+    pub path: Box<[usize]>,
+    pub exclude: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,6 +45,7 @@ pub enum Source {
     Shader(Arc<crate::math::texture::shader::Image>),
     Kernel(Arc<crate::math::texture::shader::Kernel>),
     Video(Arc<Video>),
+    Asciinema(Arc<Asciinema>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,6 +58,28 @@ pub struct Video {
     #[serde(skip)]
     pub source: Option<ika::video::Source>,
 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Asciinema {
+    pub bytes: Arc<Vec<u8>>,
+    #[serde(default)]
+    pub bytes_fingerprint: String,
+    pub duration: crate::Fraction,
+    pub offset: crate::Fraction,
+    pub rate: crate::Fraction,
+    pub repeat: bool,
+    pub style: ika::asciinema::Style,
+}
+
+impl Asciinema {
+    pub fn content_fingerprint(&self) -> String {
+        if self.bytes_fingerprint.is_empty() {
+            crate::digest(&self.bytes)
+        } else {
+            self.bytes_fingerprint.clone()
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Asset {
     pub kind: Kind,
@@ -67,10 +98,50 @@ impl Asset {
         if width == 0 || height == 0 || video.duration <= crate::Fraction::from(0) {
             return Err("video requires positive dimensions and duration".into());
         }
-        let fingerprint = crate::digest(&serde_json::to_vec(&video).map_err(|e| e.to_string())?);
+        let fingerprint = crate::digest_json(&video)?;
         Ok(Self {
             kind: Kind::Video,
             source: Source::Video(video),
+            fingerprint,
+            width,
+            height,
+        })
+    }
+    pub fn from_asciinema(
+        asciinema: impl Into<Arc<Asciinema>>,
+        [width, height]: [u32; 2],
+    ) -> Result<Self, String> {
+        let mut asciinema = asciinema.into();
+        if width == 0 || height == 0 || asciinema.duration <= crate::Fraction::from(0) {
+            return Err("asciinema requires positive dimensions and duration".into());
+        }
+        if asciinema.bytes_fingerprint.is_empty() {
+            let mut owned = (*asciinema).clone();
+            owned.bytes_fingerprint = crate::digest(&owned.bytes);
+            asciinema = Arc::new(owned);
+        }
+        let font_digest = asciinema.style.font.as_ref().map(|f| match f {
+            ika::fonts::Font::Asset(b) => format!("asset:{}", crate::digest(b)),
+            ika::fonts::Font::Family(names) => format!("family:{}", names.join(",")),
+        });
+        let fingerprint = crate::digest_json(&(
+            &asciinema.bytes_fingerprint,
+            asciinema.duration,
+            asciinema.offset,
+            asciinema.rate,
+            asciinema.repeat,
+            asciinema.style.theme,
+            font_digest,
+            asciinema.style.font_size.to_bits(),
+            asciinema.style.line_height.to_bits(),
+            asciinema.style.padding.to_bits(),
+            asciinema.style.show_cursor,
+            asciinema.style.cursor_style,
+            asciinema.style.cursor_blink,
+        ))?;
+        Ok(Self {
+            kind: Kind::Asciinema,
+            source: Source::Asciinema(asciinema),
             fingerprint,
             width,
             height,
@@ -142,52 +213,30 @@ impl Asset {
 impl<'de> Deserialize<'de> for Asset {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        struct Source {
+        struct Raw {
             kind: Kind,
-            source: super::media::Source,
+            source: Source,
             width: u32,
             height: u32,
         }
-        let source = Source::deserialize(deserializer)?;
-        match source.source {
-            super::media::Source::Encoded(bytes) => {
-                Self::new(source.kind, bytes, source.width, source.height)
-                    .map_err(serde::de::Error::custom)
-            }
-            super::media::Source::Icon(icon) => {
-                if source.kind != Kind::Svg || [source.width, source.height] != icon.dimensions() {
-                    return Err(serde::de::Error::custom(
-                        "icon dimensions or kind disagree with its bundled source",
-                    ));
-                }
-                Ok(Self::icon(icon))
-            }
-            super::media::Source::Texture(texture) => {
-                if source.kind != Kind::Bitmap
-                    || [source.width, source.height] != [texture.width(), texture.height()]
-                {
-                    return Err(serde::de::Error::custom(
-                        "texture media dimensions or kind disagree with its pixel source",
-                    ));
-                }
-                Ok(Self::from_texture(texture))
-            }
-            super::media::Source::Kernel(kernel) => {
-                if source.kind != Kind::Bitmap || source.width != 0 || source.height != 0 {
-                    return Err(serde::de::Error::custom(
-                        "an unsized shader has no intrinsic dimensions",
-                    ));
-                }
-                Ok(Self::from_kernel(kernel))
-            }
-            super::media::Source::Shader(_) => unreachable!("renderer-only shader"),
-            super::media::Source::Video(video) => {
-                if source.kind != Kind::Video {
-                    return Err(serde::de::Error::custom("invalid video asset kind"));
-                }
-                Self::from_video(video, [source.width, source.height])
-                    .map_err(serde::de::Error::custom)
-            }
+        let raw = Raw::deserialize(deserializer)?;
+        let asset = match raw.source {
+            Source::Encoded(bytes) => Self::new(raw.kind, bytes, raw.width, raw.height)
+                .map_err(serde::de::Error::custom)?,
+            Source::Icon(icon) => Self::icon(icon),
+            Source::Texture(texture) => Self::from_texture(texture),
+            Source::Kernel(kernel) => Self::from_kernel(kernel),
+            Source::Shader(_) => unreachable!("renderer-only shader"),
+            Source::Video(video) => Self::from_video(video, [raw.width, raw.height])
+                .map_err(serde::de::Error::custom)?,
+            Source::Asciinema(ac) => Self::from_asciinema(ac, [raw.width, raw.height])
+                .map_err(serde::de::Error::custom)?,
+        };
+        if (raw.kind, raw.width, raw.height) != (asset.kind, asset.width, asset.height) {
+            return Err(serde::de::Error::custom(
+                "media dimensions or kind disagree with its source",
+            ));
         }
+        Ok(asset)
     }
 }

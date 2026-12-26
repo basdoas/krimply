@@ -4,7 +4,7 @@ use crate::cycle::Cycle;
 use crate::{math, temporal};
 use fraction::Fraction;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 use temporal::Justify;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,11 +16,11 @@ pub enum LayoutError<L> {
 }
 impl<L> std::fmt::Display for LayoutError<L> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self{
-        Self::MissingParent=>f.write_str("root Animation match_parent requires an external time viewport; provide the clip duration or an explicit Animation duration"),
-        Self::CyclicParent=>f.write_str("Animation match_parent cannot size itself from an unconstrained auto parent; give the enclosing Animation an explicit duration or match_parent size"),
-        Self::Invalid(message) | Self::InvalidAt{message,..}=>f.write_str(message),
-    }
+        match self {
+            Self::MissingParent => f.write_str("root Animation match_parent requires an external time viewport; provide the clip duration or an explicit Animation duration"),
+            Self::CyclicParent => f.write_str("Animation match_parent cannot size itself from an unconstrained auto parent; give the enclosing Animation an explicit duration or match_parent size"),
+            Self::Invalid(message) | Self::InvalidAt { message, .. } => f.write_str(message),
+        }
     }
 }
 impl<L: std::fmt::Debug> std::error::Error for LayoutError<L> {}
@@ -45,6 +45,11 @@ impl<L> From<LayoutError<L>> for String {
 pub enum Extent {
     Finite(Fraction),
     Infinite,
+}
+impl Extent {
+    fn from_option(value: Option<Fraction>) -> Self {
+        value.map_or(Self::Infinite, Self::Finite)
+    }
 }
 impl std::fmt::Display for Extent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -94,6 +99,24 @@ pub struct Style {
     pub clips: bool,
 }
 
+impl Style {
+    fn margins_bounded(self) -> Result<Fraction, String> {
+        math::timeline_end(self.margin_start, self.margin_end)
+    }
+
+    fn padding_bounded(self) -> Result<Fraction, String> {
+        math::timeline_end(self.padding_start, self.padding_end)
+    }
+
+    fn margins_end(self) -> Result<Fraction, String> {
+        temporal::end(self.margin_start, self.margin_end)
+    }
+
+    fn padding_end(self) -> Result<Fraction, String> {
+        temporal::end(self.padding_start, self.padding_end)
+    }
+}
+
 /// Host payloads are kept by reference. The scheduler owns their timing and traversal.
 pub trait PlanNode: Clone + std::fmt::Debug {
     type Element: Clone + PartialEq + std::fmt::Debug;
@@ -108,6 +131,7 @@ pub trait PlanNode: Clone + std::fmt::Debug {
 
 pub enum Kind<'a, N: PlanNode> {
     Hold(Option<Fraction>),
+    WaitUntil(Fraction),
     Element(&'a Arc<N::Element>),
     Container(&'a imbl::Vector<Arc<N>>),
     Effect {
@@ -155,7 +179,7 @@ impl<O> Receipt<O> {
     ) -> Result<Option<(Fraction, Fraction)>, String> {
         let duration = match self.resolved {
             Extent::Finite(duration) => duration,
-            Extent::Infinite => crate::math::arithmetic("-", horizon.max(self.start), self.start)?,
+            Extent::Infinite => math::sub(horizon.max(self.start), self.start)?,
         };
         Ok(temporal::Window {
             cycle: None,
@@ -200,11 +224,15 @@ struct Size {
     horizon: Option<Fraction>,
 }
 impl Size {
-    fn finite(value: Fraction) -> Self {
+    fn both(value: Option<Fraction>) -> Self {
         Self {
-            main: Some(value),
-            horizon: Some(value),
+            main: value,
+            horizon: value,
         }
+    }
+
+    fn finite(value: Fraction) -> Self {
+        Self::both(Some(value))
     }
 }
 struct Measured<N: PlanNode> {
@@ -217,18 +245,54 @@ struct Measured<N: PlanNode> {
     extent: Option<Fraction>,
     targets: Arc<[Arc<N::Element>]>,
 }
-fn add(a: Option<Fraction>, b: Option<Fraction>) -> Result<Option<Fraction>, String> {
+
+fn opt_add(a: Option<Fraction>, b: Option<Fraction>) -> Result<Option<Fraction>, String> {
     a.zip(b).map(|(a, b)| math::timeline_end(a, b)).transpose()
 }
-fn maximum(a: Option<Fraction>, b: Option<Fraction>) -> Option<Fraction> {
+fn opt_max(a: Option<Fraction>, b: Option<Fraction>) -> Option<Fraction> {
     a.zip(b).map(|(a, b)| a.max(b))
 }
+fn intersect_clip(
+    a: Option<(Fraction, Fraction)>,
+    b: Option<(Fraction, Fraction)>,
+) -> Option<(Fraction, Fraction)> {
+    match (a, b) {
+        (Some((a0, a1)), Some((b0, b1))) => {
+            let start = a0.max(b0);
+            Some((start, a1.min(b1).max(start)))
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+fn repeat_span(
+    occupied: Option<Fraction>,
+    gap: Fraction,
+    count: usize,
+    bounded: bool,
+) -> Result<Option<Fraction>, String> {
+    let between = math::mul(gap, Fraction::from((count - 1) as u64))?;
+    let scaled = occupied
+        .map(|v| math::mul(v, Fraction::from(count as u64)))
+        .transpose()?;
+    scaled
+        .map(|s| {
+            if bounded {
+                math::timeline_end(s, between)
+            } else {
+                temporal::end(s, between)
+            }
+        })
+        .transpose()
+}
+
 pub fn measure_extent<N: PlanNode>(animation: &N) -> Result<Extent, LayoutError<N::Location>> {
     let mut budget = MAX_PLAN_NODES;
-    Ok(measure(Arc::new(animation.clone()), 0, &mut budget)?
-        .extent
-        .map_or(Extent::Infinite, Extent::Finite))
+    Ok(Extent::from_option(
+        measure(Arc::new(animation.clone()), 0, &mut budget, false)?.extent,
+    ))
 }
+
 pub fn layout<N: PlanNode>(
     animation: &N,
     available: Option<Fraction>,
@@ -237,18 +301,18 @@ pub fn layout<N: PlanNode>(
     if let Some(available) = available {
         temporal::viewport(available)?;
     }
-    let mut budget = max_nodes.min(MAX_PLAN_NODES);
-    let measured = measure(Arc::new(animation.clone()), 0, &mut budget)?;
+    let limit = max_nodes.min(MAX_PLAN_NODES);
+    let mut budget = limit;
+    let measured = measure(Arc::new(animation.clone()), 0, &mut budget, true)?;
     let duration = available.or(measured.extent);
-    let clip = if extendable_source(&measured) {
-        None
-    } else {
-        duration.map(|end| (Fraction::from(0), end))
-    };
+    let clip = (!extendable_source(&measured))
+        .then(|| duration.map(|end| (Fraction::from(0), end)))
+        .flatten();
+    let count = limit - budget;
     let mut output = Output {
-        placements: Vec::new(),
-        receipts: Vec::new(),
-        budget: max_nodes.min(MAX_PLAN_NODES),
+        placements: Vec::with_capacity(count),
+        receipts: Vec::with_capacity(count),
+        budget: limit,
         clock: None,
     };
     place(
@@ -292,6 +356,7 @@ fn measure<N: PlanNode>(
     animation: Arc<N>,
     depth: usize,
     budget: &mut usize,
+    need_targets: bool,
 ) -> Result<Measured<N>, LayoutError<N::Location>> {
     if depth > MAX_PLAN_DEPTH {
         return Err("Animation nesting exceeds the temporal layout depth budget".into());
@@ -315,14 +380,12 @@ fn measure<N: PlanNode>(
     let zero = Fraction::from(0);
     let mut children = Vec::new();
     let raw = match animation.kind() {
+        Kind::WaitUntil(at) => Size::finite(temporal::nonnegative("wait_until", at)?),
         Kind::Hold(value) => {
             if let Some(value) = value {
                 temporal::nonnegative("wait", value)?;
             }
-            Size {
-                main: value,
-                horizon: value,
-            }
+            Size::both(value)
         }
         Kind::Element(_) | Kind::Page => Size::finite(zero),
         Kind::Cell { duration, .. } => Size::finite(temporal::nonnegative("duration", duration)?),
@@ -333,94 +396,85 @@ fn measure<N: PlanNode>(
         | Kind::Scope {
             children: items, ..
         } => {
-            let mut cursor = Some(zero);
-            let mut horizon = Some(zero);
-            let mut has_item = false;
+            let (mut cursor, mut horizon, mut has_item) = (Some(zero), Some(zero), false);
             for child in items {
-                let child = measure(child.clone(), depth + 1, budget)?;
-                let margin = math::timeline_end(child.style.margin_start, child.style.margin_end)?;
-                let occupancy = add(child.size.main, Some(margin))?;
-                let absolute = child.style.absolute;
-                if !absolute && !child.is_page && style.flow == Flow::Sequence && has_item {
-                    cursor = add(cursor, Some(style.gap))?;
+                let mut child = measure(child.clone(), depth + 1, budget, need_targets)?;
+                if let Kind::WaitUntil(at) = child.animation.kind() {
+                    if depth != 0 || style.flow != Flow::Sequence {
+                        return Err("wait_until must be in the outer sequence".into());
+                    }
+                    let start = cursor.ok_or("wait_until cannot follow an indefinite animation")?;
+                    let delay = math::sub(at, start)?;
+                    if delay < zero {
+                        return Err(
+                            "wait_until time precedes the end of the preceding animation".into(),
+                        );
+                    }
+                    child.intrinsic = Size::finite(delay);
+                    child.size = child.intrinsic;
+                    child.extent = Some(delay);
                 }
-                let origin = if !absolute && style.flow == Flow::Sequence {
-                    cursor
-                } else {
-                    Some(zero)
-                };
-                let shifted = add(origin, Some(child.style.margin_start))?;
+                let occupancy = opt_add(child.size.main, Some(child.style.margins_bounded()?))?;
+                let absolute = child.style.absolute;
+                let seq = style.flow == Flow::Sequence;
+                if !absolute && !child.is_page && seq && has_item {
+                    cursor = opt_add(cursor, Some(style.gap))?;
+                }
+                let origin = if !absolute && seq { cursor } else { Some(zero) };
                 // Relative offset affects the completion horizon, not normal flow occupancy.
-                let shifted = shifted
-                    .map(|v| math::arithmetic("+", v, child.style.offset))
+                let shifted = opt_add(origin, Some(child.style.margin_start))?
+                    .map(|v| math::add(v, child.style.offset))
                     .transpose()?
                     .map(|v| v.max(zero));
-                horizon = maximum(horizon, add(shifted, child.size.horizon)?);
+                horizon = opt_max(horizon, opt_add(shifted, child.size.horizon)?);
                 if !absolute {
-                    if style.flow == Flow::Sequence {
-                        cursor = add(cursor, occupancy)?;
+                    cursor = if seq {
+                        opt_add(cursor, occupancy)?
                     } else {
-                        cursor = maximum(cursor, occupancy);
-                    }
+                        opt_max(cursor, occupancy)
+                    };
                     has_item |= !child.is_page;
                 }
                 children.push(child);
             }
             if let Kind::Effect { duration, .. } = animation.kind() {
                 let own = Some(temporal::nonnegative("duration", duration)?);
-                cursor = maximum(cursor, own);
-                horizon = maximum(horizon, own);
+                cursor = opt_max(cursor, own);
+                horizon = opt_max(horizon, own);
             }
-            let padding = Some(math::timeline_end(style.padding_start, style.padding_end)?);
+            let padding = Some(style.padding_bounded()?);
             Size {
-                main: add(cursor, padding)?,
-                horizon: add(maximum(horizon, cursor), padding)?,
+                main: opt_add(cursor, padding)?,
+                horizon: opt_add(opt_max(horizon, cursor), padding)?,
             }
         }
         Kind::Repeat {
             animation: child,
             count,
         } => {
-            let child = measure(child.clone(), depth + 1, budget)?;
-            let margins = math::timeline_end(child.style.margin_start, child.style.margin_end)?;
-            let occupied = add(child.size.main, Some(margins))?;
-            let repeat_span = add(occupied, Some(style.gap))?;
-            let padding = Some(math::timeline_end(style.padding_start, style.padding_end)?);
+            let child = measure(child.clone(), depth + 1, budget, need_targets)?;
+            let occupied = opt_add(child.size.main, Some(child.style.margins_bounded()?))?;
+            let repeat_gap = opt_add(occupied, Some(style.gap))?;
+            let padding = Some(style.padding_bounded()?);
             let size = match count {
-                Some(0) => Size {
-                    main: padding,
-                    horizon: padding,
-                },
+                Some(0) => Size::both(padding),
                 Some(count) => {
                     if count > 1 && occupied.is_none() {
                         return Err("finite repeat requires a finite cycle; an infinite child never reaches the next repetition".into());
                     }
-                    let n = Fraction::from(count as u64);
-                    let between =
-                        math::arithmetic("*", style.gap, Fraction::from((count - 1) as u64))?;
-                    let extent = add(
-                        add(
-                            occupied.map(|v| math::arithmetic("*", v, n)).transpose()?,
-                            Some(between),
-                        )?,
+                    Size::both(opt_add(
+                        repeat_span(occupied, style.gap, count, true)?,
                         padding,
-                    )?;
-                    Size {
-                        main: extent,
-                        horizon: extent,
-                    }
+                    )?)
                 }
                 None => {
-                    if repeat_span.is_none_or(|v| v <= zero)
+                    if repeat_gap.is_none_or(|v| v <= zero)
                         || child.size.main != child.size.horizon
                         || child.style.absolute
                     {
                         return Err("repeat(forever) requires a positive finite relative cycle; put absolute on an enclosing Animation".into());
                     }
-                    Size {
-                        main: None,
-                        horizon: None,
-                    }
+                    Size::both(None)
                 }
             };
             children.push(child);
@@ -429,10 +483,7 @@ fn measure<N: PlanNode>(
     };
     let mut size = match style.duration {
         TimeDimension::Fixed(v) => Size::finite(temporal::nonnegative("duration", v)?),
-        TimeDimension::Infinite => Size {
-            main: None,
-            horizon: None,
-        },
+        TimeDimension::Infinite => Size::both(None),
         _ => raw,
     };
     for value in [size.main, size.horizon].into_iter().flatten() {
@@ -445,36 +496,28 @@ fn measure<N: PlanNode>(
     if style.absolute {
         size.main = Some(zero);
     }
-    let targets: Arc<[Arc<N::Element>]> = match animation.kind() {
-        Kind::Element(element) => Arc::from([element.clone()]),
-        Kind::Scope { elements, .. } => {
-            *budget = budget
-                .checked_sub(elements.len())
-                .ok_or("Animation scope targets exceed the temporal layout work budget")?;
-            let mut unique = std::collections::BTreeMap::new();
-            for element in elements {
-                if let Some(old) = unique.insert(N::element_id(element).to_owned(), element.clone())
-                    && !Arc::ptr_eq(&old, element)
-                    && old != *element
-                {
-                    return Err(format!(
-                        "Animation target identity '{}' refers to different elements",
-                        N::element_id(element)
-                    )
-                    .into());
+    let targets: Arc<[Arc<N::Element>]> = if !need_targets {
+        Arc::from([])
+    } else {
+        match animation.kind() {
+            Kind::Element(element) => Arc::from([element.clone()]),
+            Kind::Scope { elements, .. } => {
+                *budget = budget
+                    .checked_sub(elements.len())
+                    .ok_or("Animation scope targets exceed the temporal layout work budget")?;
+                collect_targets::<N>(elements.iter(), true)?
+            }
+            _ => {
+                let mut non_empty = children.iter().filter(|child| !child.targets.is_empty());
+                match (non_empty.next(), non_empty.next()) {
+                    (None, _) => Arc::from([]),
+                    (Some(only), None) => only.targets.clone(),
+                    (Some(_), Some(_)) => collect_targets::<N>(
+                        children.iter().flat_map(|child| child.targets.iter()),
+                        false,
+                    )?,
                 }
             }
-            unique.into_values().collect::<Vec<_>>().into()
-        }
-        _ if children.len() == 1 => children[0].targets.clone(),
-        _ => {
-            let mut unique = std::collections::BTreeMap::new();
-            for child in &children {
-                for element in child.targets.iter() {
-                    unique.insert(N::element_id(element).to_owned(), element.clone());
-                }
-            }
-            unique.into_values().collect::<Vec<_>>().into()
         }
     };
     Ok(Measured {
@@ -488,16 +531,39 @@ fn measure<N: PlanNode>(
         targets,
     })
 }
+
+type TargetList<E> = Arc<[Arc<E>]>;
+
+fn collect_targets<'a, N: PlanNode>(
+    elements: impl Iterator<Item = &'a Arc<N::Element>>,
+    check_conflicts: bool,
+) -> Result<TargetList<N::Element>, LayoutError<N::Location>>
+where
+    N::Element: 'a,
+{
+    let mut unique = BTreeMap::new();
+    for element in elements {
+        let id = N::element_id(element);
+        if let Some(old) = unique.insert(id, element.clone())
+            && check_conflicts
+            && !Arc::ptr_eq(&old, element)
+            && old != *element
+        {
+            return Err(
+                format!("Animation target identity '{id}' refers to different elements").into(),
+            );
+        }
+    }
+    Ok(unique.into_values().collect::<Vec<_>>().into())
+}
+
 struct Output<N: PlanNode> {
     placements: Vec<Placement<N>>,
     receipts: Vec<Receipt<N::Origin>>,
     budget: usize,
     clock: Option<Arc<Cycle>>,
 }
-struct Resolution {
-    extent: Option<Fraction>,
-    constrains_children: bool,
-}
+
 fn extendable_source<N: PlanNode>(node: &Measured<N>) -> bool {
     node.extent.is_none() || node.style.duration == TimeDimension::MatchParent
 }
@@ -507,9 +573,9 @@ fn resolve_extent<N: PlanNode>(
     parent: Option<Fraction>,
     root: bool,
     constrained: bool,
-) -> Result<Resolution, LayoutError<N::Location>> {
+) -> Result<(Option<Fraction>, bool), LayoutError<N::Location>> {
     let style = &node.style;
-    let (extent, constrains_children) = match style.duration {
+    Ok(match style.duration {
         TimeDimension::Fixed(value) => (Some(value), true),
         TimeDimension::Infinite => (None, false),
         TimeDimension::MatchParent => {
@@ -520,14 +586,7 @@ fn resolve_extent<N: PlanNode>(
                 .filter(|_| constrained)
                 .ok_or(LayoutError::CyclicParent)?;
             (
-                Some(
-                    math::arithmetic(
-                        "-",
-                        parent,
-                        math::timeline_end(style.margin_start, style.margin_end)?,
-                    )?
-                    .max(0.into()),
-                ),
+                Some(math::sub(parent, style.margins_bounded()?)?.max(0.into())),
                 true,
             )
         }
@@ -542,11 +601,18 @@ fn resolve_extent<N: PlanNode>(
             (parent, true)
         }
         TimeDimension::Auto => (node.extent, false),
-    };
-    Ok(Resolution {
-        extent,
-        constrains_children,
     })
+}
+
+fn child_occupied<N: PlanNode>(
+    child: &Measured<N>,
+    content: Option<Fraction>,
+    constrained: bool,
+) -> Result<Option<Fraction>, LayoutError<N::Location>> {
+    Ok(resolve_extent(child, content, false, constrained)?
+        .0
+        .map(|v| temporal::end(v, child.style.margins_end()?))
+        .transpose()?)
 }
 
 fn place<N: PlanNode>(
@@ -564,27 +630,31 @@ fn place<N: PlanNode>(
         .ok_or("Animation exceeds its resolved temporal layout node budget")?;
     let style = &node.style;
     let zero = Fraction::from(0);
-    let resolution = resolve_extent(node, parent, root, constrained)?;
-    let duration = resolution.extent;
-    let children_constrained = resolution.constrains_children;
-    let start = math::arithmetic("+", origin, style.offset)?;
+    let (duration, children_constrained) = resolve_extent(node, parent, root, constrained)?;
+    let start = math::add(origin, style.offset)?;
     if start < zero {
         return Err("Animation offset places work before the beginning of the timeline".into());
     }
+    if let Kind::WaitUntil(at) = node.animation.kind()
+        && temporal::end(
+            start,
+            duration.ok_or("wait_until requires a finite duration")?,
+        )? != at
+    {
+        return Err(
+            "wait_until cannot follow a parent-sized action that shifts its start time".into(),
+        );
+    }
     // External presentation crops do not truncate an extendable source's native state.
     // Explicit descendant boxes keep their own clipping windows.
-    let extendable_root = root && extendable_source(node);
-    let own_clip = if style.clips && !extendable_root {
+    let own_clip = if style.clips && !(root && extendable_source(node)) {
         duration
             .map(|v| temporal::end(start, v).map(|end| (start, end)))
             .transpose()?
     } else {
         None
     };
-    let clip = match (inherited_clip, own_clip) {
-        (Some((a, b)), Some((c, d))) => Some((a.max(c), b.min(d).max(a.max(c)))),
-        (a, b) => a.or(b),
-    };
+    let clip = intersect_clip(inherited_clip, own_clip);
     let previous_clock = output.clock.clone();
     let index = output.placements.len();
     output.placements.push(Placement {
@@ -599,9 +669,9 @@ fn place<N: PlanNode>(
     });
     output.receipts.push(Receipt {
         origin: node.animation.origin(),
-        intrinsic: node.intrinsic.main.map_or(Extent::Infinite, Extent::Finite),
+        intrinsic: Extent::from_option(node.intrinsic.main),
         requested: style.duration,
-        resolved: duration.map_or(Extent::Infinite, Extent::Finite),
+        resolved: Extent::from_option(duration),
         start,
         parent,
         clip,
@@ -614,30 +684,27 @@ fn place<N: PlanNode>(
         output.clock = previous_clock;
         return Ok(());
     }
-    let padding = temporal::end(style.padding_start, style.padding_end)?;
+    let padding = style.padding_end()?;
     let content = duration
-        .map(|v| math::arithmetic("-", v, padding).map(|v| v.max(zero)))
+        .map(|v| math::sub(v, padding).map(|v| v.max(zero)))
         .transpose()?;
-    let repeat = if let Kind::Repeat {
-        count: Some(count), ..
-    } = node.animation.kind()
-    {
-        count
-    } else {
-        1
+    let repeat = match node.animation.kind() {
+        Kind::Repeat {
+            count: Some(count), ..
+        } => count,
+        _ => 1,
     };
     let repeating = matches!(node.animation.kind(), Kind::Repeat { .. });
-    let mut occupied = zero;
-    let mut infinite_occupancy = false;
-    let flow_children = node.children.iter().filter(|child| !child.style.absolute);
-    let mut flow_count = 0;
-    for child in flow_children {
-        let child_size = resolve_extent(child, content, false, children_constrained)?.extent;
-        if let Some(v) = child_size {
-            let v = temporal::end(
-                v,
-                temporal::end(child.style.margin_start, child.style.margin_end)?,
-            )?;
+    let (mut occupied, mut infinite_occupancy, mut flow_count) = (zero, false, 0);
+    let mut child_occupancies = Vec::with_capacity(node.children.len());
+    for child in &node.children {
+        if child.style.absolute {
+            child_occupancies.push(None);
+            continue;
+        }
+        let occ = child_occupied(child, content, children_constrained)?;
+        child_occupancies.push(occ);
+        if let Some(v) = occ {
             occupied = if style.flow == Flow::Sequence {
                 if !child.is_page && flow_count > 0 {
                     occupied = temporal::end(occupied, style.gap)?;
@@ -653,10 +720,7 @@ fn place<N: PlanNode>(
     }
     let single_occupied = occupied;
     if repeating && repeat > 1 {
-        occupied = temporal::end(
-            math::arithmetic("*", occupied, Fraction::from(repeat as u64))?,
-            math::arithmetic("*", style.gap, Fraction::from((repeat - 1) as u64))?,
-        )?;
+        occupied = repeat_span(Some(occupied), style.gap, repeat, false)?.unwrap_or(zero);
     }
     let (lead, extra) = if let Some(content) = content.filter(|_| !infinite_occupancy) {
         temporal::alignment(
@@ -668,7 +732,7 @@ fn place<N: PlanNode>(
     } else {
         (zero, zero)
     };
-    let mut cursor = temporal::end(start, temporal::end(style.padding_start, lead)?)?;
+    let mut cursor = temporal::sum_ends(&[start, style.padding_start, lead])?;
     let cycle = if repeating {
         let spacing = temporal::end(style.gap, extra)?;
         let period = temporal::end(single_occupied, spacing)?;
@@ -685,11 +749,7 @@ fn place<N: PlanNode>(
         {
             Some(temporal::end(
                 cursor,
-                math::arithmetic(
-                    "-",
-                    math::arithmetic("*", period, Fraction::from(count as u64))?,
-                    spacing,
-                )?,
+                math::sub(math::mul(period, Fraction::from(count as u64))?, spacing)?,
             )?)
         } else {
             None
@@ -716,96 +776,62 @@ fn place<N: PlanNode>(
     } else {
         None
     };
-    {
-        let mut flow_index = 0;
-        let sequential = style.flow == Flow::Sequence || repeating;
-        let mut past_infinite = false;
-        for (child_index, child) in node.children.iter().enumerate() {
-            let absolute = child.style.absolute;
-            if !absolute && past_infinite {
-                continue;
-            }
-            let flow_item = !absolute && !child.is_page;
-            // A page reserves time in the presenter while leaving the surrounding gaps alone.
-            if flow_item && sequential && flow_index > 0 {
-                cursor = temporal::end(cursor, temporal::end(style.gap, extra)?)?;
-            }
-            let at = if absolute {
-                temporal::end(
-                    start,
-                    temporal::end(style.padding_start, child.style.margin_start)?,
-                )?
-            } else if !sequential {
-                let occupied = resolve_extent(child, content, false, children_constrained)?
-                    .extent
-                    .map(|v| {
-                        temporal::end(
-                            v,
-                            temporal::end(child.style.margin_start, child.style.margin_end)?,
-                        )
-                    })
-                    .transpose()?;
-                let shift = match (style.justify, content, occupied) {
-                    (Justify::End | Justify::Center, Some(content), Some(occupied)) => {
-                        temporal::alignment(style.justify, content, occupied, 1)?.0
-                    }
-                    _ => math::arithmetic(
-                        "+",
-                        lead,
-                        math::arithmetic("*", extra, Fraction::from(flow_index as u64))?,
-                    )?,
-                };
-                temporal::end(
-                    start,
-                    temporal::end(
-                        style.padding_start,
-                        temporal::end(shift, child.style.margin_start)?,
-                    )?,
-                )?
-            } else {
-                temporal::end(cursor, child.style.margin_start)?
-            };
-            place(
-                child,
-                at,
-                content,
-                false,
-                children_constrained,
-                if let Some(clock) = cycle.filter(|_| style.clips) {
-                    let (a, b) = clip.unwrap_or((clock.start(), clock.end()));
-                    Some((
-                        a.max(clock.start()),
-                        b.min(clock.end()).max(a.max(clock.start())),
-                    ))
-                } else {
-                    clip
-                },
-                output,
-            )?;
-            if !absolute && sequential {
-                let Some(length) =
-                    resolve_extent(child, content, false, children_constrained)?.extent
-                else {
-                    if node.children.iter().skip(child_index + 1).any(|next| {
-                        !next.style.absolute && (!next.is_page || next.size.main != Some(zero))
-                    }) {
-                        return Err("an infinite animation must be the last blocking item; use absolute positioning to place it outside temporal flow".into());
-                    }
-                    past_infinite = true;
-                    continue;
-                };
-                cursor = temporal::end(
-                    cursor,
-                    temporal::end(
-                        length,
-                        temporal::end(child.style.margin_start, child.style.margin_end)?,
-                    )?,
-                )?;
-            }
-            if flow_item {
-                flow_index += 1;
-            }
+
+    let child_clip = intersect_clip(
+        clip,
+        cycle
+            .filter(|_| style.clips)
+            .map(|clock| (clock.start(), clock.end())),
+    );
+    let mut flow_index = 0;
+    let sequential = style.flow == Flow::Sequence || repeating;
+    let mut past_infinite = false;
+    for (child_index, child) in node.children.iter().enumerate() {
+        let absolute = child.style.absolute;
+        if !absolute && past_infinite {
+            continue;
         }
+        let flow_item = !absolute && !child.is_page;
+        // A page reserves time in the presenter while leaving the surrounding gaps alone.
+        if flow_item && sequential && flow_index > 0 {
+            cursor = temporal::sum_ends(&[cursor, style.gap, extra])?;
+        }
+        let at = if absolute {
+            temporal::sum_ends(&[start, style.padding_start, child.style.margin_start])?
+        } else if !sequential {
+            let occupied = child_occupancies[child_index];
+            let shift = match (style.justify, content, occupied) {
+                (Justify::End | Justify::Center, Some(content), Some(occupied)) => {
+                    temporal::alignment(style.justify, content, occupied, 1)?.0
+                }
+                _ => math::add(lead, math::mul(extra, Fraction::from(flow_index as u64))?)?,
+            };
+            temporal::sum_ends(&[start, style.padding_start, shift, child.style.margin_start])?
+        } else {
+            temporal::end(cursor, child.style.margin_start)?
+        };
+        place(
+            child,
+            at,
+            content,
+            false,
+            children_constrained,
+            child_clip,
+            output,
+        )?;
+        if !absolute && sequential {
+            let Some(occupied) = child_occupancies[child_index] else {
+                if node.children.iter().skip(child_index + 1).any(|next| {
+                    !next.style.absolute && (!next.is_page || next.size.main != Some(zero))
+                }) {
+                    return Err("an infinite animation must be the last blocking item; use absolute positioning to place it outside temporal flow".into());
+                }
+                past_infinite = true;
+                continue;
+            };
+            cursor = temporal::end(cursor, occupied)?;
+        }
+        flow_index += usize::from(flow_item);
     }
     output.placements[index].end = output.placements.len();
     output.clock = previous_clock;

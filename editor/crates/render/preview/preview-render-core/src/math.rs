@@ -1,10 +1,4 @@
 /// The sole layer already contains the final canvas pixels.
-#[cfg(any(
-    target_os = "linux",
-    windows,
-    target_os = "android",
-    target_os = "macos"
-))]
 pub fn can_use_layer_buffer(plan: &crate::FramePlan, background: u32) -> bool {
     let [layer] = plan.layers.as_slice() else {
         return false;
@@ -33,12 +27,6 @@ pub fn can_use_layer_buffer(plan: &crate::FramePlan, background: u32) -> bool {
 }
 
 /// Fit simple interactive video layers to the preview's physical pixel extent.
-#[cfg(any(
-    target_os = "linux",
-    windows,
-    target_os = "android",
-    target_os = "macos"
-))]
 pub fn playback_extent(plan: &crate::FramePlan, bounds: Option<[u32; 2]>) -> (u32, u32) {
     let size = (plan.width, plan.height);
     let Some([width, height]) = bounds.filter(|bounds| !bounds.contains(&0)) else {
@@ -62,8 +50,7 @@ pub fn playback_extent(plan: &crate::FramePlan, bounds: Option<[u32; 2]>) -> (u3
     {
         return size;
     }
-    let w = u64::from(plan.width);
-    let h = u64::from(plan.height);
+    let (w, h) = (u64::from(plan.width), u64::from(plan.height));
     if u64::from(width) * h <= u64::from(height) * w {
         (width, ((h * u64::from(width) / w) as u32).max(1))
     } else {
@@ -83,59 +70,44 @@ pub fn resize_playback_canvas(
     {
         return false;
     }
-    let crate::Source::Generated(frame) = &mut layer.source else {
-        return false;
-    };
-    if !frame.viewport_raster || (frame.render_size.width, frame.render_size.height) != authored {
-        return false;
+    match &mut layer.source {
+        crate::Source::Generated(frame)
+            if frame.viewport_raster
+                && (frame.render_size.width, frame.render_size.height) == authored =>
+        {
+            frame.render_size.width = preview.0;
+            frame.render_size.height = preview.1;
+        }
+        // Scaled stacks contain only viewport-rasterized vectors.
+        crate::Source::CanvasStack(_) => {}
+        _ => return false,
     }
-    frame.render_size.width = preview.0;
-    frame.render_size.height = preview.1;
     layer.render_size = preview;
     layer.parameters.source_width = preview.0;
     layer.parameters.source_height = preview.1;
-    layer.parameters.rgba_pitch = preview.0 as usize * size_of::<u32>();
+    layer.parameters.rgba_pitch = preview.0 * size_of::<u32>() as u32;
     true
 }
 
-/// Map a preview pixel back into a retained local raster for rotation with uniform scale.
-pub fn rotated_preview_sampling(
-    transform: panko::Mat3,
-    authored: [u32; 2],
-    preview: [u32; 2],
-) -> Option<(panko::Mat3, panko::Mat3)> {
-    use panko::{Mat3, Vec2};
-    let x = transform.x_axis.truncate();
-    let y = transform.y_axis.truncate();
-    let scale = x.length();
-    const TRANSFORM_TOLERANCE: f32 = 0.001;
-    const LOCAL_RASTER_INSET: f32 = 4.;
-    // Avoid changing the allocation for floating-point variation in an animated
-    // rotation's column length. The compositor still applies the exact matrix.
-    const RASTER_SCALE_STEPS: f32 = 32.;
-    let raster_scale = (scale * RASTER_SCALE_STEPS).round() / RASTER_SCALE_STEPS;
-    if !transform.is_finite()
-        || !raster_scale.is_finite()
-        || raster_scale <= 0.
-        || authored.contains(&0)
-        || preview.contains(&0)
-        || transform.z_axis.z != 1.
-        || transform.x_axis.z != 0.
-        || transform.y_axis.z != 0.
-        || x.y.abs() < scale * TRANSFORM_TOLERANCE
-        || (y.length() - scale).abs() > scale * TRANSFORM_TOLERANCE
-        || x.dot(y).abs() > scale * scale * TRANSFORM_TOLERANCE
-        || x.perp_dot(y) <= 0.
-    {
-        return None;
+/// Use the same slot-to-frame mapping before and after recording. Keep the
+/// user's animated position, anchor, scale and rotation outside this mapping.
+pub(crate) fn live_clip_frame_transform(
+    item: &shrimply_project_document::VideoItem,
+    size: [u32; 2],
+    display: [u32; 2],
+    rotation: i32,
+) -> panko::Mat3 {
+    use shrimply_video_recording::live_preview::oriented_size;
+    let bounds =
+        shrimply_preview_interaction_nori::provider::live_frame_bounds(item, display, rotation);
+    panko_geometry::ResolvedTransform2D {
+        position: bounds.center(),
+        anchor: oriented_size(size, 0) * 0.5,
+        scale: bounds.size() / oriented_size(size, rotation),
+        rotation_degrees: rotation as f32,
+        ..panko_geometry::ResolvedTransform2D::IDENTITY
     }
-    let viewport_scale = Vec2::from_array(preview.map(|side| side as f32))
-        / Vec2::from_array(authored.map(|side| side as f32));
-    let local = Mat3::from_translation(Vec2::splat(LOCAL_RASTER_INSET) / viewport_scale)
-        * Mat3::from_scale(Vec2::splat(raster_scale));
-    let viewport = Mat3::from_scale(viewport_scale);
-    let inverse = viewport * local * transform.inverse() * viewport.inverse();
-    inverse.is_finite().then_some((local, inverse))
+    .matrix()
 }
 
 #[cfg(test)]
@@ -150,31 +122,29 @@ mod tests {
     use shrimply_visual_core::generated::CanvasExtent;
 
     #[test]
-    fn playback_rotated_vectors_sample_the_retained_raster_in_viewport_coordinates() {
-        use panko::{Mat3, Vec2};
-        let transform = Mat3::from_translation(Vec2::new(530., 220.)) * Mat3::from_angle(0.16);
-        let preview_scale = Mat3::from_scale(Vec2::new(0.5, 0.25));
-        let (base, inverse) =
-            rotated_preview_sampling(transform, [1920, 1080], [960, 270]).unwrap();
-        let point = Vec2::new(27., 45.);
-        let expected = (preview_scale * base).transform_point2(point);
-        let destination = (preview_scale * transform).transform_point2(point);
-        assert!(
-            inverse
-                .transform_point2(destination)
-                .abs_diff_eq(expected, 0.0001)
+    fn playback_keeps_portrait_camera_frames_inside_the_live_clip() {
+        let item = VideoItem::live_video_item(
+            CanvasSize {
+                width: 1920,
+                height: 1080,
+            },
+            Time::ZERO,
+            Time::from_seconds(3),
+            Default::default(),
         );
-        let half = Mat3::from_scale(Vec2::splat(0.5));
-        let [authored, preview] = [[1920, 1080], [960, 270]];
-        let a = rotated_preview_sampling(transform * half, authored, preview)
-            .unwrap()
-            .0;
-        let b = rotated_preview_sampling(Mat3::from_angle(0.32) * half, authored, preview)
-            .unwrap()
-            .0;
-        assert_eq!(a, b);
-        let scaled = transform * Mat3::from_scale(Vec2::new(1.5, 1.));
-        assert!(rotated_preview_sampling(scaled, [1920, 1080], [960, 270]).is_none());
+        let pixels = [1280, 720];
+        for rotation in [90, 270] {
+            let map = live_clip_frame_transform(&item, pixels, pixels, rotation);
+            let center = map.transform_point2(panko::vec2(640., 360.));
+            assert!(center.distance(panko::vec2(960., 540.)) < 0.001);
+            let corner = map.transform_point2(panko::Vec2::ZERO);
+            let expected = if rotation == 90 {
+                panko::vec2(1263.75, 0.)
+            } else {
+                panko::vec2(656.25, 1080.)
+            };
+            assert!(corner.distance(expected) < 0.001);
+        }
     }
 
     #[test]
@@ -194,7 +164,7 @@ mod tests {
         };
         shape.fill = TimelineValue::<Color<u8>>::new_const(Color::<u8>::WHITE);
         project.video_tracks = vec![VisualTrack {
-            items: vec![first, second],
+            items: vec![first, second].into(),
             ..VisualTrack::default()
         }];
         project.ensure_ids();
@@ -253,8 +223,12 @@ mod tests {
         let Source::Generated(frame) = &focused.source else {
             panic!("expected a native Ika canvas");
         };
-        let (_, waveform) = frame.record_canvas(extent).unwrap().unwrap();
-        let (_, padded) = frame.record_canvas(CanvasExtent::Tiled).unwrap().unwrap();
+        use shrimply_visual_core::generated::canvas_region;
+        let canvas =
+            ika::gpu::canvas::Canvas::new([frame.render_size.width, frame.render_size.height]);
+        frame.draw_on(&canvas, 1.).unwrap();
+        let waveform = canvas_region(&canvas, extent).unwrap();
+        let padded = canvas_region(&canvas, CanvasExtent::Tiled).unwrap();
         assert!((0..2).all(|axis| waveform.size[axis] < padded.size[axis]));
     }
 }

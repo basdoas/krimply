@@ -11,6 +11,7 @@ pub type HostCall<'a> = dyn Fn(&str, &Bindings) -> Result<Value, String> + 'a;
 /// Static input and result types for a host's expression slot.
 #[derive(Clone)]
 pub struct Interface {
+    pub(crate) ports: bool,
     pub(crate) inputs: BTreeMap<String, Type>,
     pub(crate) functions: BTreeMap<&'static str, prelude::Builtin>,
     pub(crate) result: Type,
@@ -19,10 +20,16 @@ pub struct Interface {
 impl Interface {
     pub fn new(result: Type) -> Self {
         Self {
+            ports: false,
             inputs: BTreeMap::new(),
             functions: BTreeMap::new(),
             result,
         }
+    }
+
+    pub fn with_ports(mut self) -> Self {
+        self.ports = true;
+        self
     }
 
     pub fn input(mut self, name: &str, ty: Type) -> Self {
@@ -61,17 +68,13 @@ impl Interface {
     ) -> Self {
         self.functions.insert(
             name,
-            prelude::Builtin {
+            prelude::Builtin::new(
                 name,
                 documentation,
-                parameters: parameters.into_iter().collect(),
+                parameters.into_iter().collect(),
                 result,
-                state_effect: false,
-                timing: Default::default(),
-                content: Default::default(),
-                execute: prelude::Execution::Host,
-                check: crate::native_types::fixed,
-            },
+                prelude::Execution::Host,
+            ),
         );
         self
     }
@@ -86,7 +89,14 @@ pub(crate) struct Host<'a> {
     pub call: &'a HostCall<'a>,
 }
 
+pub struct Evaluation {
+    pub value: Value,
+    pub outputs: Bindings,
+    pub reflected: imbl::Vector<ebi_core::ReflectedInput>,
+}
+
 pub struct CheckedExpression {
+    pub ports: Arc<crate::reflection::Ports>,
     pub(crate) module: Loaded,
     pub(crate) interface: Interface,
     pub(crate) limits: Limits,
@@ -160,6 +170,7 @@ impl CheckedExpression {
                     .unwrap_or(usize::MAX),
             );
         Ok(Self {
+            ports: crate::reflection::Ports::compile(std::slice::from_ref(&module))?,
             module,
             interface,
             limits,
@@ -178,7 +189,17 @@ impl CheckedExpression {
     }
 
     pub fn evaluate(&self, inputs: Bindings, call: &HostCall<'_>) -> Result<Value, Diagnostic> {
-        crate::eval::evaluate_expression(self, inputs, call)
+        self.evaluate_with(inputs, &BTreeMap::new(), call)
+            .map(|result| result.value)
+    }
+
+    pub fn evaluate_with(
+        &self,
+        inputs: Bindings,
+        overrides: &BTreeMap<String, Value>,
+        call: &HostCall<'_>,
+    ) -> Result<Evaluation, Diagnostic> {
+        crate::eval::evaluate_expression(self, inputs, overrides, call)
     }
 }
 
@@ -217,9 +238,7 @@ pub fn allows_builtin(builtin: &prelude::Builtin) -> bool {
     ) || ebi_core::math::cast::Cast::function(name).is_some()
         || ebi_core::math::string::Op::from_name(name).is_some()
         || ebi_core::math::functions::function(name).is_some()
-        || ebi_core::math::linear::LIST_FUNCTIONS
-            .iter()
-            .any(|(function, _, _)| *function == name)
+        || ebi_core::math::linear::list_function(name).is_some()
         || ebi_core::math::color::Op::from_name(name).is_some()
         || matches!(
             name,

@@ -4,7 +4,10 @@ use panko::Color;
 use panko::Vec2;
 use panko_geometry::{Size2D, Transform2D};
 use serde::{Deserialize, Serialize};
-use shrimply_timeline_value::{TimelineBool, TimelineStepVariant, TimelineValue};
+use shrimply_timeline_value::{
+    TimelineBase, TimelineBool, TimelineStepVariant, TimelineValue, TimelineVisitor,
+    TimelineVisitorMut, VisitTimelines, impl_visit_timelines, timeline_struct,
+};
 
 pub const DEFAULT_STROKE_WIDTH: f32 = 16.0;
 pub const DEFAULT_STROKE_WIDTH_SCALE: f32 = 1.0;
@@ -50,45 +53,60 @@ impl Default for PaintItem {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PaintStrokeOptions {
-    pub width: TimelineValue<f32>,
-    pub thinning: TimelineValue<f32>,
-    pub smoothing: TimelineValue<f32>,
-    pub streamline: TimelineValue<f32>,
-    /// A value of zero disables centerline simplification.
-    pub simplification_tolerance: TimelineValue<f32>,
-    /// A value of zero disables centerline subdivision.
-    pub maximum_subdivision_spacing: TimelineValue<f32>,
-    pub start: PaintStrokeEndOptions,
-    pub end: PaintStrokeEndOptions,
-}
-
-impl Default for PaintStrokeOptions {
-    fn default() -> Self {
-        Self {
-            width: TimelineValue::new_const(DEFAULT_STROKE_WIDTH),
-            thinning: TimelineValue::new_const(DEFAULT_THINNING),
-            smoothing: TimelineValue::new_const(DEFAULT_SMOOTHING),
-            streamline: TimelineValue::new_const(DEFAULT_STREAMLINE),
-            simplification_tolerance: TimelineValue::new_const(0.0),
-            maximum_subdivision_spacing: TimelineValue::new_const(0.0),
-            start: PaintStrokeEndOptions::default(),
-            end: PaintStrokeEndOptions::default(),
+impl VisitTimelines for PaintItem {
+    fn visit_timelines<'a, V: TimelineVisitor<'a>>(&'a self, v: &mut V) {
+        self.drawing.visit_timelines(v);
+        self.palette.visit_timelines(v);
+        self.stroke.visit_timelines(v);
+        self.fill.visit_timelines(v);
+        self.stroke_transform.visit_timelines(v);
+    }
+    fn visit_timelines_mut<'a, V: TimelineVisitorMut<'a>>(&'a mut self, v: &mut V) {
+        let visit_drawing = |drawing: &mut PaintDrawing, v: &mut V| {
+            for stroke in &mut drawing.strokes {
+                v.visit_id(&mut stroke.id);
+            }
+            for fill in &mut drawing.fills {
+                v.visit_id(&mut fill.id);
+            }
+        };
+        match &mut self.drawing.base {
+            TimelineBase::Const(drawing) => visit_drawing(drawing, v),
+            TimelineBase::Keyframes(keyframes) => {
+                for kf in keyframes {
+                    visit_drawing(&mut kf.value, v);
+                }
+            }
         }
+        self.drawing.visit_timelines_mut(v);
+        self.palette.visit_timelines_mut(v);
+        self.stroke.visit_timelines_mut(v);
+        self.fill.visit_timelines_mut(v);
+        self.stroke_transform.visit_timelines_mut(v);
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PaintFillOptions {
-    pub closure_tolerance: TimelineValue<f32>,
+impl_visit_timelines!(PaintPaletteEntry, fields: [color, texture]);
+impl_visit_timelines!(PaintTextureOptions, fields: [repeat_scale, rotation_degrees]);
+
+timeline_struct! {
+    pub struct PaintStrokeOptions => #[derive(Clone, Copy, Debug, PartialEq)] pub struct ResolvedPaintStrokeOptions {
+        tl width: f32 = DEFAULT_STROKE_WIDTH,
+        tl thinning: f32 = DEFAULT_THINNING,
+        tl smoothing: f32 = DEFAULT_SMOOTHING,
+        tl streamline: f32 = DEFAULT_STREAMLINE,
+        /// A value of zero disables centerline simplification.
+        tl simplification_tolerance: f32 = 0.0,
+        /// A value of zero disables centerline subdivision.
+        tl maximum_subdivision_spacing: f32 = 0.0,
+        sub start: PaintStrokeEndOptions => ResolvedPaintStrokeEndOptions = PaintStrokeEndOptions::default(),
+        sub end: PaintStrokeEndOptions => ResolvedPaintStrokeEndOptions = PaintStrokeEndOptions::default(),
+    }
 }
 
-impl Default for PaintFillOptions {
-    fn default() -> Self {
-        Self {
-            closure_tolerance: TimelineValue::new_const(DEFAULT_FILL_CLOSURE_TOLERANCE),
-        }
+timeline_struct! {
+    pub struct PaintFillOptions => #[derive(Clone, Copy, Debug, PartialEq)] pub struct ResolvedPaintFillOptions {
+        tl closure_tolerance: f32 = DEFAULT_FILL_CLOSURE_TOLERANCE,
     }
 }
 
@@ -126,8 +144,7 @@ impl PaintTextureOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_model_macros::model_enum]
 pub enum PaintTaper {
     #[default]
     None,
@@ -160,45 +177,12 @@ shrimply_timeline_value::timeline_step_type!(
     ]
 );
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PaintStrokeEndOptions {
-    pub cap: TimelineValue<TimelineBool>,
-    pub taper: TimelineValue<PaintTaper>,
-    pub taper_distance: TimelineValue<f32>,
-}
-
-impl Default for PaintStrokeEndOptions {
-    fn default() -> Self {
-        Self {
-            cap: TimelineValue::new_const(TimelineBool::True),
-            taper: TimelineValue::new_const(PaintTaper::None),
-            taper_distance: TimelineValue::new_const(DEFAULT_STROKE_WIDTH),
-        }
+timeline_struct! {
+    pub struct PaintStrokeEndOptions => #[derive(Clone, Copy, Debug, PartialEq)] pub struct ResolvedPaintStrokeEndOptions {
+        tl cap: TimelineBool => bool = TimelineBool::True,
+        tl taper: PaintTaper = PaintTaper::None,
+        tl taper_distance: f32 = DEFAULT_STROKE_WIDTH,
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ResolvedPaintStrokeOptions {
-    pub width: f32,
-    pub thinning: f32,
-    pub smoothing: f32,
-    pub streamline: f32,
-    pub simplification_tolerance: f32,
-    pub maximum_subdivision_spacing: f32,
-    pub start: ResolvedPaintStrokeEndOptions,
-    pub end: ResolvedPaintStrokeEndOptions,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ResolvedPaintStrokeEndOptions {
-    pub cap: bool,
-    pub taper: PaintTaper,
-    pub taper_distance: f32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ResolvedPaintFillOptions {
-    pub closure_tolerance: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

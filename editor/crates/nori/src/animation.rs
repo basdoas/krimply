@@ -1,6 +1,6 @@
 //! Retargetable transitions for frame-driven controls.
 
-pub use panko_interpolation::ease_out_cubic;
+pub use panko_interpolation::{cubic_bezier, ease_in_out_sine, ease_out_cubic};
 pub use web_time::Instant;
 
 pub use nori_theme::Timing;
@@ -34,6 +34,10 @@ impl Transition {
     /// Stay pending until the caller samples the final value and paints it.
     pub fn pending(self) -> bool {
         self.motion.is_some()
+    }
+
+    pub fn is_settled(self, target: f64) -> bool {
+        self.motion.is_none() && self.value == target
     }
 
     /// Sample at `now`, continuing from that value if the target changed.

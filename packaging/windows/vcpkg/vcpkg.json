@@ -3,10 +3,12 @@
   "version-string": "0.1.0",
   "builtin-baseline": "e93e1f6ab41a22fe711b1045dbbac5cbc9db60af",
   "dependencies": [
+    "pkgconf",
     {
       "name": "ffmpeg",
       "default-features": false,
       "features": [
+        "amf",
         "avcodec",
         "avdevice",
         "avfilter",
@@ -15,6 +17,7 @@
         "mp3lame",
         "nvcodec",
         "opus",
+        "qsv",
         "swresample",
         "swscale",
         "vorbis",
@@ -24,12 +27,6 @@
         "x265",
         "zlib"
       ]
-    },
-    "pango",
-    {
-      "name": "poppler",
-      "default-features": false,
-      "features": ["cairo", "glib", "zlib"]
     }
   ]
 }

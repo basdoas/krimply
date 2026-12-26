@@ -1,62 +1,71 @@
 //! Evaluation shared by vector renderers, before their rasterization boundary.
 use crate::generated::{TextMaskOperation, VectorOperation};
 use ika::gpu::canvas::Operation;
-use panko_geometry::ResolvedTransform2D;
-use shrimply_project_evaluation::{
-    TransformExpressionCache, VisualEvaluation, resolve_scalar, resolve_vec2,
-};
-use shrimply_visual_modifiers::{
-    VectorModifierEffect, opacity::OpacityModifier, transform::TransformModifier,
-};
+use panko::Vec2;
+use shrimply_project_evaluation::{TransformExpressionCache, VisualEvaluation, resolve};
+use shrimply_property_model::timeline_value::{TimelineValue, TimelineValueType};
+use shrimply_visual_modifiers::VectorModifierEffect;
 
-pub fn transform(
-    effect: &TransformModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> ResolvedTransform2D {
-    ResolvedTransform2D {
-        position: resolve_vec2(effect.position(), evaluation, expressions),
-        anchor: resolve_vec2(effect.anchor(), evaluation, expressions),
-        scale: resolve_vec2(effect.scale(), evaluation, expressions),
-        shear: resolve_vec2(effect.shear(), evaluation, expressions),
-        rotation_degrees: resolve_scalar(effect.rotation_degrees(), evaluation, expressions),
+pub(crate) struct Eval<'a, 'b> {
+    pub evaluation: &'a VisualEvaluation,
+    pub expressions: &'b mut TransformExpressionCache,
+}
+
+impl<'a, 'b> Eval<'a, 'b> {
+    pub(crate) fn new(
+        evaluation: &'a VisualEvaluation,
+        expressions: &'b mut TransformExpressionCache,
+    ) -> Self {
+        Self {
+            evaluation,
+            expressions,
+        }
+    }
+    pub(crate) fn resolve<T: TimelineValueType>(&mut self, value: &TimelineValue<T>) -> T {
+        resolve(value, self.evaluation, self.expressions)
+    }
+    pub(crate) fn sc(&mut self, value: &TimelineValue<f32>, min: f32, max: f32) -> f32 {
+        self.resolve(value).clamp(min, max)
+    }
+    pub(crate) fn s01(&mut self, value: &TimelineValue<f32>) -> f32 {
+        self.sc(value, 0.0, 1.0)
+    }
+    pub(crate) fn phase(&mut self, speed: &TimelineValue<f32>) -> f32 {
+        use num_traits::ToPrimitive;
+        self.evaluation
+            .expression_time()
+            .seconds
+            .to_f32()
+            .expect("finite clip time")
+            * self.resolve(speed)
+    }
+    pub(crate) fn rad(&mut self, value: &TimelineValue<f32>) -> f32 {
+        self.resolve(value).to_radians()
+    }
+    pub(crate) fn u(&mut self, value: &TimelineValue<f32>, min: f32, max: f32) -> u32 {
+        self.sc(value, min, max) as u32
+    }
+    pub(crate) fn v01(&mut self, value: &TimelineValue<Vec2>) -> Vec2 {
+        self.resolve(value).clamp(Vec2::ZERO, Vec2::ONE)
     }
 }
 
-pub fn opacity(
-    effect: &OpacityModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> f32 {
-    resolve_scalar(&effect.opacity, evaluation, expressions).clamp(0.0, 1.0)
-}
-
-pub fn operation(
+pub(crate) fn operation(
     effect: &VectorModifierEffect,
     evaluation: &VisualEvaluation,
     expressions: &mut TransformExpressionCache,
 ) -> Option<VectorOperation> {
+    let mut e = Eval::new(evaluation, expressions);
     Some(match effect {
-        VectorModifierEffect::Transform(effect) => {
-            Operation::Transform(transform(effect, evaluation, expressions).matrix()).into()
+        VectorModifierEffect::Transform(_) | VectorModifierEffect::Opacity(_) => {
+            unreachable!("shared operation")
         }
-        VectorModifierEffect::Opacity(effect) => {
-            Operation::Opacity(opacity(effect, evaluation, expressions)).into()
-        }
-        VectorModifierEffect::Repeat(effect) => {
-            use shrimply_visual_modifiers::repeat::RepeatOffsetAxis;
-            let step = resolve_vec2(&effect.step, evaluation, expressions);
-            let copies_x = resolve_scalar(&effect.copies_x, evaluation, expressions)
-                .round()
-                .max(1.0) as u32;
-            let copies_y = resolve_scalar(&effect.copies_y, evaluation, expressions)
-                .round()
-                .max(1.0) as u32;
-            let row_offset = resolve_scalar(&effect.row_offset, evaluation, expressions);
-            let row_offset = match effect.row_offset_axis.value_at(evaluation.local_time()) {
-                RepeatOffsetAxis::X => panko::Vec2::new(row_offset, 0.0),
-                RepeatOffsetAxis::Y => panko::Vec2::new(0.0, row_offset),
-            };
+        VectorModifierEffect::Repeat(m) => {
+            let step = e.resolve(&m.step);
+            let copies_x = e.resolve(&m.copies_x).round().max(1.0) as u32;
+            let copies_y = e.resolve(&m.copies_y).round().max(1.0) as u32;
+            let axis = panko_geometry::Axis::from(e.resolve(&m.row_offset_axis));
+            let row_offset = axis.vector(e.resolve(&m.row_offset), 0.);
             Operation::Repeat {
                 copies_x,
                 copies_y,
@@ -65,46 +74,36 @@ pub fn operation(
             }
             .into()
         }
-        VectorModifierEffect::ShakyPath(effect) => {
-            const MIN_STEP_SIZE: f32 = 0.1;
-            let amplitude = resolve_scalar(&effect.amplitude, evaluation, expressions).max(0.0);
+        VectorModifierEffect::ShakyPath(m) => {
+            let amplitude = e.resolve(&m.amplitude).max(0.0);
             if amplitude <= f32::EPSILON {
                 return None;
             }
-            let step_size =
-                resolve_scalar(&effect.step_size, evaluation, expressions).max(MIN_STEP_SIZE);
-            let evolution = resolve_scalar(&effect.evolution, evaluation, expressions);
-            let seed = resolve_scalar(&effect.seed, evaluation, expressions)
-                .round()
-                .clamp(0.0, u32::MAX as f32) as u32;
+            let step_size = e.resolve(&m.step_size).max(0.1);
+            let evolution = e.resolve(&m.evolution);
+            let seed = e.resolve(&m.seed).round().clamp(0.0, u32::MAX as f32) as u32;
             VectorOperation::ShakyPath {
                 amplitude,
                 step_size,
                 seed: panko_media::shaky_path_seed(seed, evolution),
             }
         }
-        VectorModifierEffect::Hsv(effect) => {
-            const DEGREES_PER_TURN: f32 = 360.0;
-            Operation::Hsv {
-                hue_turns: resolve_scalar(&effect.hue_degrees, evaluation, expressions)
-                    / DEGREES_PER_TURN,
-                saturation: resolve_scalar(&effect.saturation, evaluation, expressions)
-                    .clamp(0.0, 2.0),
-                value: resolve_scalar(&effect.value, evaluation, expressions).clamp(0.0, 2.0),
-            }
-            .into()
+        VectorModifierEffect::Hsv(m) => Operation::Hsv {
+            hue_turns: e.resolve(&m.hue_degrees) / 360.0,
+            saturation: e.sc(&m.saturation, 0.0, 2.0),
+            value: e.sc(&m.value, 0.0, 2.0),
         }
-        // PathOffset is a no-op in the existing vector pipeline.
+        .into(),
         VectorModifierEffect::PathOffset(_) => return None,
-        VectorModifierEffect::TextMask(effect) => {
-            let amount = resolve_scalar(&effect.amount, evaluation, expressions).clamp(0.0, 1.0);
+        VectorModifierEffect::TextMask(m) => {
+            let amount = e.s01(&m.amount);
             if amount >= 1.0 {
                 return None;
             }
             VectorOperation::TextMask(TextMaskOperation {
                 amount,
-                partial_mode: effect.partial_mode,
-                direction: effect.direction,
+                partial_mode: m.partial_mode,
+                direction: m.direction,
             })
         }
     })

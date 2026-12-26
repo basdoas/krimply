@@ -1,15 +1,18 @@
-#![cfg(any(target_os = "linux", windows, target_os = "android"))]
-
-#[cfg(all(target_os = "android", feature = "android-media"))]
-pub mod android_egl;
+#[cfg(all(feature = "renderer", target_os = "android"))]
+pub mod android_image;
 pub mod device;
-#[cfg(all(any(target_os = "linux", windows), feature = "preview"))]
-pub mod opengl;
-#[cfg(all(any(target_os = "linux", windows), feature = "preview"))]
-pub mod preview;
+#[cfg(all(feature = "renderer", target_os = "macos"))]
+mod macos_image;
 #[cfg(feature = "renderer")]
 mod renderer;
-#[cfg(feature = "renderer")]
-pub mod surface;
+#[cfg(all(feature = "renderer", target_os = "linux"))]
+mod vaapi_image;
+#[cfg(all(
+    feature = "renderer",
+    any(target_os = "android", target_os = "linux", windows)
+))]
+mod vk_external;
+#[cfg(all(feature = "renderer", windows))]
+mod windows_image;
 #[cfg(feature = "renderer")]
 pub use renderer::*;

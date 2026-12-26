@@ -2,7 +2,6 @@ use hashbrown::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use cached::{Cached, stores::LruCache};
@@ -15,14 +14,13 @@ use panko::Affine2;
 
 use crate::{
     Color, Rect, Vec2,
-    canvas::{Align2, FontId, TimelinePainter, ika_rect},
+    canvas::{FontId, Painter, ika_rect},
     spinner,
 };
-use nori::button;
 
 pub const CELL_HEIGHT: f32 = 224.0;
-const OUTER_PADDING: f32 = 16.0;
-const CELL_GAP: f32 = 8.0;
+pub const OUTER_PADDING: f32 = 16.0;
+pub const CELL_GAP: f32 = 8.0;
 const MIN_CELL_WIDTH: f32 = 240.0;
 pub const SPECIMEN_SIZE: f32 = 128.0;
 const LABEL_SIZE: f32 = 15.0;
@@ -44,7 +42,9 @@ pub struct FontLoader<K> {
     results: async_channel::Receiver<LoadResult<K>>,
     visible: Arc<Mutex<HashMap<K, u64>>>,
     current_visible: HashSet<K>,
+    scratch_visible: HashSet<K>,
     pending: HashMap<K, u64>,
+    queue_full: bool,
     failed: HashSet<K>,
     cache: LruCache<K, Arc<FontSpecimen>>,
     generation: u64,
@@ -57,7 +57,11 @@ where
     pub fn new(
         worker_count: usize,
         cache_entries: usize,
-        load: impl Fn(&K) -> Result<FontSpecimen, String> + Send + Sync + 'static,
+        #[cfg(target_arch = "wasm32")] load: impl AsyncFn(K) -> Result<FontSpecimen, String> + 'static,
+        #[cfg(not(target_arch = "wasm32"))] load: impl Fn(&K) -> Result<FontSpecimen, String>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         let worker_count = worker_count.max(1);
         let (jobs, job_receiver) = async_channel::bounded::<LoadJob<K>>(worker_count);
@@ -69,19 +73,37 @@ where
             let results = result_sender.clone();
             let visible = visible.clone();
             let load = load.clone();
-            thread::spawn(move || {
+            let is_wanted = move |job: &LoadJob<K>| {
+                visible
+                    .lock()
+                    .unwrap_or_else(|_| panic!("visible font lock died"))
+                    .get(&job.key)
+                    .is_some_and(|generation| *generation == job.generation)
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            shrimply_rpc::spawn_blocking(move || {
                 while let Ok(job) = jobs.recv_blocking() {
-                    let wanted = visible
-                        .lock()
-                        .unwrap_or_else(|_| panic!("visible font lock died"))
-                        .get(&job.key)
-                        .is_some_and(|generation| *generation == job.generation);
-                    let specimen = if wanted {
+                    let specimen = if is_wanted(&job) {
                         load(&job.key)
                     } else {
                         Err("font left the viewport".to_string())
                     };
-                    let _ = results.send_blocking(LoadResult {
+                    let _ = results.try_send(LoadResult {
+                        key: job.key,
+                        generation: job.generation,
+                        specimen,
+                    });
+                }
+            });
+            #[cfg(target_arch = "wasm32")]
+            wasm_bindgen_futures::spawn_local(async move {
+                while let Ok(job) = jobs.recv().await {
+                    let specimen = if is_wanted(&job) {
+                        load(job.key.clone()).await
+                    } else {
+                        Err("font left the viewport".to_string())
+                    };
+                    let _ = results.try_send(LoadResult {
                         key: job.key,
                         generation: job.generation,
                         specimen,
@@ -94,7 +116,9 @@ where
             results,
             visible,
             current_visible: HashSet::new(),
+            scratch_visible: HashSet::new(),
             pending: HashMap::new(),
+            queue_full: false,
             failed: HashSet::new(),
             cache: LruCache::builder()
                 .max_size(cache_entries.max(1))
@@ -113,17 +137,16 @@ where
         mut key_at: impl FnMut(usize) -> K,
     ) -> Range<usize> {
         self.drain_results();
+        self.queue_full = false;
         let range = visible_range(width, scroll, viewport_height, item_count);
-        let next = range.clone().map(&mut key_at).collect::<HashSet<_>>();
-        if next != self.current_visible {
+        self.scratch_visible.clear();
+        self.scratch_visible.extend(range.clone().map(&mut key_at));
+        if self.scratch_visible != self.current_visible {
             self.generation = self.generation.wrapping_add(1);
-            self.current_visible = next;
+            std::mem::swap(&mut self.current_visible, &mut self.scratch_visible);
             self.pending
                 .retain(|key, _| self.current_visible.contains(key));
-            let mut visible = self
-                .visible
-                .lock()
-                .unwrap_or_else(|_| panic!("visible font lock died"));
+            let mut visible = self.visible.lock().expect("visible font lock died");
             visible.clear();
             visible.extend(
                 self.current_visible
@@ -150,13 +173,19 @@ where
             };
             if self.jobs.try_send(job).is_ok() {
                 self.pending.insert(key.clone(), self.generation);
+            } else {
+                self.queue_full = true;
             }
         }
         None
     }
 
+    pub fn failed(&self, key: &K) -> bool {
+        self.failed.contains(key)
+    }
+
     pub fn is_loading(&self) -> bool {
-        !self.pending.is_empty()
+        self.queue_full || !self.pending.is_empty()
     }
 
     fn drain_results(&mut self) {
@@ -177,23 +206,31 @@ where
         }
     }
 }
+struct GridMetrics {
+    columns: usize,
+    cell_width: f32,
+}
 
-pub struct Specimen<'a> {
-    pub label: &'a str,
-    pub glyphs: Option<&'a FontSpecimen>,
-    pub selected: bool,
-    pub google: bool,
-    pub button: &'a mut button::Button,
+impl GridMetrics {
+    fn new(width: f32) -> Self {
+        let columns = (((width - OUTER_PADDING * 2.0 + CELL_GAP) / (MIN_CELL_WIDTH + CELL_GAP))
+            .floor() as usize)
+            .max(1);
+        let usable = (width - OUTER_PADDING * 2.0).max(1.0);
+        let cell_width = (usable - CELL_GAP * (columns - 1) as f32) / columns as f32;
+        Self {
+            columns,
+            cell_width,
+        }
+    }
 }
 
 pub fn columns(width: f32) -> usize {
-    (((width - OUTER_PADDING * 2.0 + CELL_GAP) / (MIN_CELL_WIDTH + CELL_GAP)).floor() as usize)
-        .max(1)
+    GridMetrics::new(width).columns
 }
 
 pub fn content_height(width: f32, item_count: usize) -> f32 {
-    let rows = item_count.div_ceil(columns(width));
-    OUTER_PADDING * 2.0 + rows as f32 * CELL_HEIGHT
+    OUTER_PADDING * 2.0 + item_count.div_ceil(columns(width)) as f32 * CELL_HEIGHT
 }
 
 pub fn visible_range(
@@ -202,44 +239,24 @@ pub fn visible_range(
     viewport_height: f32,
     item_count: usize,
 ) -> Range<usize> {
-    let columns = columns(width);
+    let cols = columns(width);
     let first_row = ((scroll - OUTER_PADDING).max(0.0) / CELL_HEIGHT).floor() as usize;
     let last_row =
         ((scroll + viewport_height - OUTER_PADDING).max(0.0) / CELL_HEIGHT).ceil() as usize;
-    first_row.saturating_mul(columns).min(item_count)
-        ..last_row.saturating_mul(columns).min(item_count)
+    first_row.saturating_mul(cols).min(item_count)..last_row.saturating_mul(cols).min(item_count)
 }
 
 pub fn cell_bounds(width: f32, scroll: f32, index: usize) -> Rect {
-    let columns = columns(width);
-    let usable_width = (width - OUTER_PADDING * 2.0).max(1.0);
-    let cell_width = (usable_width - CELL_GAP * (columns - 1) as f32) / columns as f32;
-    let column = index % columns;
-    let row = index / columns;
+    let GridMetrics {
+        columns,
+        cell_width,
+    } = GridMetrics::new(width);
     Rect::from_xywh(
-        OUTER_PADDING + column as f32 * (cell_width + CELL_GAP),
-        OUTER_PADDING + row as f32 * CELL_HEIGHT - scroll,
+        OUTER_PADDING + (index % columns) as f32 * (cell_width + CELL_GAP),
+        OUTER_PADDING + (index / columns) as f32 * CELL_HEIGHT - scroll,
         cell_width,
         CELL_HEIGHT - CELL_GAP,
     )
-}
-
-pub fn hit_test(width: f32, scroll: f32, point: Vec2, item_count: usize) -> Option<usize> {
-    let columns = columns(width);
-    let usable_width = (width - OUTER_PADDING * 2.0).max(1.0);
-    let cell_width = (usable_width - CELL_GAP * (columns - 1) as f32) / columns as f32;
-    let x = point.x - OUTER_PADDING;
-    let y = point.y + scroll - OUTER_PADDING;
-    if x < 0.0 || y < 0.0 {
-        return None;
-    }
-    let column = (x / (cell_width + CELL_GAP)).floor() as usize;
-    let row = (y / CELL_HEIGHT).floor() as usize;
-    if column >= columns {
-        return None;
-    }
-    let index = row.checked_mul(columns)?.checked_add(column)?;
-    (index < item_count && cell_bounds(width, scroll, index).contains(point)).then_some(index)
 }
 
 enum SpecimenGlyphs {
@@ -300,71 +317,48 @@ impl FontSpecimen {
     }
 }
 
-pub fn draw_specimen(
-    painter: &TimelinePainter<'_>,
+pub fn draw_content(
+    painter: &Painter<'_>,
     bounds: Rect,
-    specimen: Specimen<'_>,
+    name: &str,
+    glyphs: Option<&FontSpecimen>,
+    google: bool,
     foreground: Color,
-    elapsed: Duration,
-) -> bool {
+    (elapsed, spinner_style): (Duration, nori_ui::theme::SpinnerStyle),
+) {
     let canvas = painter.canvas();
-    let draw = specimen.button.draw(
-        button::Config::new(bounds, foreground)
-            .style(button::Style::Flat)
-            .radius(button::Radius::Fixed(12.0))
-            .padding(button::Padding::None)
-            .checked(specimen.selected),
-    );
-    draw.paint(canvas);
     let specimen_area = Rect::from_xywh(
         bounds.min.x + 8.0,
         bounds.min.y + 6.0,
         (bounds.width() - 16.0).max(0.0),
         (bounds.height() - 48.0).max(0.0),
     );
-    if let Some(glyphs) = specimen.glyphs {
+    if let Some(glyphs) = glyphs {
         glyphs.draw_centered(canvas, specimen_area, foreground);
     } else {
         let size = Vec2::splat(SPINNER_SIZE);
-        spinner::draw(
+        spinner::draw_styled(
             canvas,
             Rect::from_min_size(specimen_area.center() - size / 2.0, size),
             foreground,
             elapsed,
+            spinner_style,
         );
     }
 
     let label = Rect::from_xywh(
         bounds.min.x + 8.0,
         bounds.max.y - 38.0,
-        (bounds.width() - if specimen.google { 34.0 } else { 16.0 }).max(0.0),
+        (bounds.width() - if google { 34.0 } else { 16.0 }).max(0.0),
         28.0,
     );
-    let font = FontId::proportional(LABEL_SIZE);
-    if font.width(specimen.label) > label.width() {
-        painter.system_text_ellipsized(label, specimen.label, font, foreground);
-    } else {
-        painter.text(
-            label.center(),
-            Align2::CENTER_CENTER,
-            specimen.label,
-            font,
+    painter.centered_text_ellipsized(label, name, FontId::proportional(LABEL_SIZE), foreground);
+    if google {
+        nori_ui::icon(
+            painter,
+            "cloud-symbolic",
+            Rect::from_xywh(bounds.max.x - 22.0, bounds.max.y - 31.0, 14.0, 14.0),
             foreground,
         );
     }
-    if specimen.google {
-        ika::icons::draw(
-            canvas,
-            "cloud-symbolic",
-            draw::rect([
-                bounds.max.x - 22.0,
-                bounds.max.y - 31.0,
-                bounds.max.x - 8.0,
-                bounds.max.y - 17.0,
-            ]),
-            foreground,
-        )
-        .expect("bundled Google Fonts cloud icon");
-    }
-    draw.animating
 }

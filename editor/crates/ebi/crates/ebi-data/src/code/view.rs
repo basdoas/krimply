@@ -5,6 +5,7 @@ mod gutter;
 mod layout;
 mod resolver;
 mod transition;
+use crate::font::portable::FontKey;
 use ebi_core::code::view::Token;
 use ebi_core::{
     code::{
@@ -14,13 +15,76 @@ use ebi_core::{
     *,
 };
 pub use resolver::{range_bounds, resolve_pending};
-use std::collections::BTreeSet;
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 pub(crate) use transition::text_edit_fragments;
 pub use transition::transition_tokens;
 use unicode_segmentation::UnicodeSegmentation;
 const MAX_CODE_TOKENS: usize = 65_536;
 const MAX_CODE_SPANS: usize = 1024;
+const MAX_CACHE_BYTES: usize = crate::Limits::DEFAULT.max_bytes;
+const MAX_CACHE_ITEMS: usize = 1_000_000;
+const MAX_CACHE_DEPTH: usize = 256;
+
+pub(crate) fn length(value: Fraction) -> Number {
+    Number {
+        value,
+        unit: Unit::Length,
+    }
+}
+pub(crate) fn length_f64(value: f64) -> Result<Number, String> {
+    Ok(length(math::from_f64(value)?))
+}
+pub(crate) fn box_element(
+    id: String,
+    position: [f64; 2],
+    size: [Number; 2],
+    fill: Color,
+    radius: CornerRadius,
+    children: imbl::Vector<Element>,
+) -> Element {
+    let mut box_el = element(
+        id,
+        Arc::new(Geometry::Box { children, radius }),
+        position,
+        fill,
+        1.into(),
+    );
+    box_el.layout.width = Some(size[0]);
+    box_el.layout.height = Some(size[1]);
+    box_el
+}
+fn token_tag(token: &Token) -> &str {
+    token.key.split(':').next().unwrap_or("token")
+}
+fn retained_bytes<'a>(
+    tokens: impl IntoIterator<Item = &'a Token>,
+    extra_elements: impl IntoIterator<Item = &'a Element>,
+    extra_values: &[Value],
+    extra_bytes: usize,
+    label: &str,
+) -> Result<usize, String> {
+    let mut elements = Vec::new();
+    let mut metadata = extra_bytes;
+    let error = format!("{label} exceeds its retained byte budget");
+    for token in tokens {
+        elements.push(token.element.as_ref());
+        metadata = metadata
+            .checked_add(
+                std::mem::size_of::<Token>() + token.key.len() + std::mem::size_of::<Style>(),
+            )
+            .ok_or_else(|| error.clone())?;
+    }
+    elements.extend(extra_elements);
+    value_budget::retained_bytes(
+        elements,
+        extra_values,
+        metadata,
+        MAX_CACHE_BYTES,
+        MAX_CACHE_DEPTH,
+        &error,
+    )
+}
 struct Run {
     geometry: Arc<Geometry>,
     advance: f64,
@@ -51,71 +115,62 @@ struct SourceRow {
     top: f64,
     bottom: f64,
 }
-pub(crate) fn element(
+fn element(
     id: String,
     geometry: Arc<Geometry>,
     position: [f64; 2],
     fill: Color,
     opacity: Fraction,
 ) -> Element {
-    Element {
-        id,
-        geometry,
-        position: Vec2 {
-            values: position,
-            unit: Unit::Length,
-        },
-        rotation: 0.into(),
-        scale: 1.into(),
-        opacity,
-        fill: fill.into(),
-        stroke: None,
-        reveal: Reveal::default(),
-        horizontal: HorizontalTransform::default(),
-        layout: Layout {
-            text: ebi_core::text::Layout {
-                white_space: Some(ebi_core::text::WhiteSpace::Pre),
-                resolved: Some(ebi_core::text::Recipe {
-                    white_space: ebi_core::text::WhiteSpace::Pre,
-                    overflow_wrap: ebi_core::text::OverflowWrap::Normal,
-                    width: None,
-                }),
-                ..Default::default()
-            },
-            x_align: Align::Start,
-            y_align: Align::Start,
-            ..Default::default()
-        },
-    }
+    let mut el = Element::new(id, geometry);
+    el.position = Vec2::length(position[0], position[1]);
+    el.opacity = opacity;
+    el.fill = fill.into();
+    el.layout.text.white_space = Some(ebi_core::text::WhiteSpace::Pre);
+    el.layout.text.resolved = Some(ebi_core::text::Recipe {
+        white_space: ebi_core::text::WhiteSpace::Pre,
+        overflow_wrap: ebi_core::text::OverflowWrap::Normal,
+        width: None,
+    });
+    el.layout.x_align = Align::Start;
+    el.layout.y_align = Align::Start;
+    el
 }
-fn local_position(geometry: &Geometry, position: [f64; 2]) -> Result<[f64; 2], String> {
-    let dummy = element(
-        String::new(),
-        Arc::new(geometry.clone()),
-        [0.; 2],
-        Color::from([Fraction::from(0); 4]),
-        1.into(),
-    );
-    let bounds = verify::bounds(&dummy)?;
-    Ok([
-        position[0] + bounds.min.values[0],
-        position[1] + bounds.min.values[1],
-    ])
-}
-
-#[derive(Clone, Copy)]
-struct Placement {
+fn positioned_element(
+    id: String,
+    geometry: Arc<Geometry>,
     origin: [f64; 2],
-    advance: Option<f64>,
+    fill: Color,
+    opacity: Fraction,
+) -> Result<Element, String> {
+    let mut el = element(id, geometry, [0.; 2], fill, opacity);
+    let bounds = verify::bounds(&el)?;
+    el.position = Vec2::length(
+        origin[0] + bounds.min.values[0],
+        origin[1] + bounds.min.values[1],
+    );
+    Ok(el)
 }
-
-struct Command {
-    word: String,
+fn solid_token(
+    revision: [u8; 32],
+    key: Arc<str>,
+    fill: Color,
+    element: Element,
     line: usize,
     column: usize,
-    style: Style,
-    tag: &'static str,
-    selected: bool,
+) -> Token {
+    Token {
+        revision,
+        key,
+        style: Arc::new(Style {
+            fill: Some(fill),
+            ..Default::default()
+        }),
+        position: element.position,
+        element: Arc::new(element),
+        line,
+        column,
+    }
 }
 
 pub fn prepare(
@@ -149,6 +204,112 @@ pub fn prepare_layout(
     prepare_with_cursors(id, document, options, folded, selection, recipe, &[])
 }
 
+struct GlyphBuilder<'a> {
+    id: &'a str,
+    options: &'a Options,
+    revision: [u8; 32],
+    space: f64,
+    font_size: f64,
+    default_fill: Color,
+}
+impl GlyphBuilder<'_> {
+    fn build(
+        &self,
+        word: &str,
+        (line, column): (usize, usize),
+        origin: [f64; 2],
+        override_advance: Option<f64>,
+        style: &Style,
+        tag: &str,
+    ) -> Result<(Token, f64), String> {
+        let shaped = run(&self.options.font, self.options.font_size, word, style)?;
+        let advance = override_advance.unwrap_or(shaped.advance);
+        let key: Arc<str> = format!("{tag}:{}", digest_json(&(word, style))?).into();
+        let fill = || {
+            style
+                .fill
+                .clone()
+                .unwrap_or_else(|| self.default_fill.clone())
+        };
+        let opacity = style.opacity.unwrap_or(1.into());
+        let identity = format!("{}/@live/{line}:{column}:{key}", self.id);
+        let simple = style.background.is_none()
+            && !style.underline.unwrap_or(false)
+            && !style.strike.unwrap_or(false);
+        let glyph = if simple {
+            positioned_element(identity, shaped.geometry, origin, fill(), opacity)?
+        } else {
+            let mut children = imbl::Vector::new();
+            if let Some(background) = &style.background {
+                let height = self.options.line_height;
+                children.push_back(box_element(
+                    format!("{identity}/background"),
+                    [0., -self.font_size / 2. - math::to_f64(height)? / 2.],
+                    [length_f64(advance.max(self.space / 4.))?, length(height)],
+                    background.clone(),
+                    Default::default(),
+                    imbl::Vector::new(),
+                ));
+            }
+            children.push_back(positioned_element(
+                format!("{identity}/glyph"),
+                shaped.geometry,
+                [0., 0.],
+                fill(),
+                1.into(),
+            )?);
+            for (enabled, suffix, y) in [
+                (
+                    style.underline.unwrap_or(false),
+                    "underline",
+                    self.font_size * 0.12,
+                ),
+                (
+                    style.strike.unwrap_or(false),
+                    "strike",
+                    -self.font_size * 0.3,
+                ),
+            ] {
+                if enabled {
+                    let geometry = Arc::new(Geometry::Line {
+                        end: Vec2::length(advance, 0.),
+                        width: math::from_f64((self.font_size / 14.).max(0.5))?,
+                    });
+                    children.push_back(positioned_element(
+                        format!("{identity}/{suffix}"),
+                        geometry,
+                        [0., y],
+                        fill(),
+                        1.into(),
+                    )?);
+                }
+            }
+            let mut token = box_element(
+                identity,
+                origin,
+                [length_f64(advance)?, length(self.options.line_height)],
+                Color::from([0.into(); 4]),
+                Default::default(),
+                children,
+            );
+            token.opacity = opacity;
+            token
+        };
+        Ok((
+            Token {
+                revision: self.revision,
+                key,
+                style: Arc::new(style.clone()),
+                position: glyph.position,
+                element: Arc::new(glyph),
+                line,
+                column,
+            },
+            advance,
+        ))
+    }
+}
+
 fn prepare_with_cursors(
     id: &str,
     document: &Document,
@@ -165,216 +326,91 @@ fn prepare_with_cursors(
     }
     let text = document.source()?;
     let flow_key = source_flow_key(id, document, options, folded, selection, recipe.white_space)?;
-    let cached_flow = resolver::flow(&flow_key, None)?;
-    let revision = cached_flow
-        .as_ref()
-        .map_or_else(|| digest_bytes(text.as_bytes()), |flow| flow.revision);
-    let line_offsets: Vec<_> = if cached_flow.is_some() {
-        vec![]
-    } else {
-        std::iter::once(0)
-            .chain(text.match_indices('\n').map(|(at, _)| at + 1))
-            .collect()
-    };
-    let logical_lines = cached_flow
-        .as_ref()
-        .map_or(line_offsets.len(), |flow| flow.lines);
-    let mut events = Vec::<(usize, bool, usize, usize)>::new();
-    if cached_flow.is_none() {
-        let ranges: Vec<_> = options
-            .spans
-            .iter()
-            .map(|span| span.range.clone())
-            .chain(selection.iter().cloned())
-            .collect();
-        let resolved = ebi_core::code::view::resolve_ranges(id, document, &ranges)?;
-        for (index, highlight) in document.highlights.iter().enumerate() {
-            if highlight.start < highlight.end && highlight.end <= text.len() {
-                events.push((highlight.start, true, 0, index));
-                events.push((highlight.end, false, 0, index));
-            }
-        }
-        for (index, bounds) in resolved.iter().take(options.spans.len()).enumerate() {
-            if !bounds.is_empty() {
-                events.push((bounds.start, true, 1, index));
-                events.push((bounds.end, false, 1, index));
-            }
-        }
-        for (index, bounds) in resolved.iter().skip(options.spans.len()).enumerate() {
-            if !bounds.is_empty() {
-                events.push((bounds.start, true, 2, index));
-                events.push((bounds.end, false, 2, index));
-            }
-        }
-    }
-    let has_selection = events.iter().any(|event| event.2 == 2);
-    events.sort_unstable();
-    let mut active_highlights = BTreeSet::new();
-    let mut active_spans = BTreeSet::new();
-    let mut active_selection = BTreeSet::new();
-    let mut event_at = 0;
     let space = run(&options.font, options.font_size, " ", &Style::default())?.advance;
     let font_size = math::to_f64(options.font_size)?;
-    let gutter = gutter::Gutter::new(options, logical_lines, space)?;
     let default_fill = Color::parse("#c0bfbc")?;
-    let mut glyph = |word: &str,
-                     line: usize,
-                     column: usize,
-                     placement: Placement,
-                     style: &Style,
-                     tag: &str|
-     -> Result<(Token, f64), String> {
-        let shaped = run(&options.font, options.font_size, word, style)?;
-        let position = placement.origin;
-        let advance = placement.advance.unwrap_or(shaped.advance);
-        let key: Arc<str> = format!(
-            "{tag}:{}",
-            digest(&serde_json::to_vec(&(word, style)).map_err(|error| error.to_string())?)
-        )
-        .into();
-        let glyph = {
-            let identity = format!("{id}/@live/{line}:{column}:{key}");
-            let simple = style.background.is_none()
-                && !style.underline.unwrap_or(false)
-                && !style.strike.unwrap_or(false);
-            if simple {
-                Arc::new(element(
-                    identity,
-                    shaped.geometry.clone(),
-                    local_position(&shaped.geometry, position)?,
-                    style.fill.clone().unwrap_or_else(|| default_fill.clone()),
-                    style.opacity.unwrap_or(1.into()),
-                ))
-            } else {
-                let mut children = imbl::Vector::new();
-                if let Some(background) = &style.background {
-                    let width = math::from_f64(advance.max(space / 4.))?;
-                    let height = options.line_height;
-                    let geometry = Arc::new(Geometry::Box {
-                        radius: Fraction::from(0).into(),
-                        children: imbl::Vector::new(),
-                    });
-                    let mut background = element(
-                        format!("{identity}/background"),
-                        geometry,
-                        [0., -font_size / 2. - math::to_f64(height)? / 2.],
-                        background.clone(),
-                        1.into(),
-                    );
-                    background.layout.width = Some(ebi_core::Number {
-                        value: width,
-                        unit: Unit::Length,
-                    });
-                    background.layout.height = Some(ebi_core::Number {
-                        value: height,
-                        unit: Unit::Length,
-                    });
-                    children.push_back(background);
-                }
-                children.push_back(element(
-                    format!("{identity}/glyph"),
-                    shaped.geometry.clone(),
-                    local_position(&shaped.geometry, [0., 0.])?,
-                    style.fill.clone().unwrap_or_else(|| default_fill.clone()),
-                    1.into(),
-                ));
-                for (enabled, suffix, y) in [
-                    (
-                        style.underline.unwrap_or(false),
-                        "underline",
-                        font_size * 0.12,
-                    ),
-                    (style.strike.unwrap_or(false), "strike", -font_size * 0.3),
-                ] {
-                    if enabled {
-                        let geometry = Arc::new(Geometry::Line {
-                            end: Vec2 {
-                                values: [advance, 0.],
-                                unit: Unit::Length,
-                            },
-                            width: math::from_f64((font_size / 14.).max(0.5))?,
-                        });
-                        children.push_back(element(
-                            format!("{identity}/{suffix}"),
-                            geometry.clone(),
-                            local_position(&geometry, [0., y])?,
-                            style.fill.clone().unwrap_or_else(|| default_fill.clone()),
-                            1.into(),
-                        ));
-                    }
-                }
-                let geometry = Arc::new(Geometry::Box {
-                    children,
-                    radius: Default::default(),
-                });
-                let mut token = element(
-                    identity,
-                    geometry,
-                    position,
-                    Color::parse("transparent")?,
-                    style.opacity.unwrap_or(1.into()),
-                );
-                token.layout.width = Some(ebi_core::Number {
-                    value: math::from_f64(advance)?,
-                    unit: Unit::Length,
-                });
-                token.layout.height = Some(ebi_core::Number {
-                    value: options.line_height,
-                    unit: Unit::Length,
-                });
-                Arc::new(token)
-            }
-        };
-        let position = if matches!(glyph.geometry.as_ref(), Geometry::Box { .. }) {
-            position
-        } else {
-            glyph.position.values
-        };
-        let token = Token {
-            revision,
-            key,
-            style: Arc::new(style.clone()),
-            element: glyph,
-            position: Vec2 {
-                values: position,
-                unit: Unit::Length,
-            },
-            line,
-            column,
-        };
-        Ok((token, advance))
+    let make_glyph = |revision| GlyphBuilder {
+        id,
+        options,
+        revision,
+        space,
+        font_size,
+        default_fill: default_fill.clone(),
     };
-    if let Some(flow) = cached_flow {
-        return draw_flow(id, &flow, options, recipe, &gutter, cursors, &mut glyph);
+    if let Some(flow) = resolver::flow(&flow_key, None)? {
+        let gutter = gutter::Gutter::new(options, flow.lines, space)?;
+        return draw_flow(&flow, recipe, &gutter, cursors, &make_glyph(flow.revision));
     }
-    let mut hidden_until = 0usize;
-    let mut collapses = BTreeMap::new();
-    for scope in document
-        .scopes
+    let revision = digest_bytes(text.as_bytes());
+    let line_offsets: Vec<_> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let highlights = ebi_core::code::normalize_highlights(&document.highlights, text);
+    let ranges: Vec<_> = options
+        .spans
         .iter()
-        .filter(|scope| folded.contains(&scope.id))
-    {
-        let end = scope.hidden_end_line(text)?;
+        .map(|span| span.range.clone())
+        .chain(selection.iter().cloned())
+        .collect();
+    let resolved = ebi_core::code::view::resolve_ranges(id, document, &ranges)?;
+    let mut events = Vec::<(usize, bool, bool, usize)>::new();
+    for (is_sel, slice) in [
+        (false, &resolved[..options.spans.len()]),
+        (true, &resolved[options.spans.len()..]),
+    ] {
+        for (index, bounds) in slice.iter().enumerate() {
+            if !bounds.is_empty() {
+                events.push((bounds.start, true, is_sel, index));
+                events.push((bounds.end, false, is_sel, index));
+            }
+        }
+    }
+    let has_selection = events.iter().any(|event| event.2);
+    events.sort_unstable();
+    let (mut active_spans, mut active_selection) = (BTreeSet::new(), BTreeSet::new());
+    let (mut hi, mut event_at, mut hidden_until) = (0, 0, 0usize);
+    let gutter = gutter::Gutter::new(options, line_offsets.len(), space)?;
+    let glyph = make_glyph(revision);
+    let mut collapses = BTreeMap::new();
+    for (start, end) in document.folded_line_ranges(folded)? {
         collapses
-            .entry(scope.start_line)
+            .entry(start)
             .and_modify(|last: &mut usize| *last = (*last).max(end))
             .or_insert(end);
     }
-    let mut commands = Vec::new();
-    let mut add = |word: &str, line, column, style: &Style, tag, selected| -> Result<(), String> {
-        if commands.len() >= MAX_CODE_TOKENS {
+    struct RunMeta {
+        start: usize,
+        line: usize,
+        column: usize,
+        style: Arc<Style>,
+        tag: &'static str,
+        selected: bool,
+    }
+    let mut raw = String::with_capacity(text.len());
+    let mut runs = Vec::new();
+    let mut visible = BTreeSet::new();
+    let mut last_line = 1;
+    let mut push_run = |word: &str,
+                        line,
+                        column,
+                        style: Style,
+                        tag,
+                        selected|
+     -> Result<(), String> {
+        if runs.len() >= MAX_CODE_TOKENS {
             return Err(format!(
                 "Code exceeds {MAX_CODE_TOKENS} source layout runs; fold scopes or show a shorter file"
             ));
         }
-        commands.push(Command {
-            word: word.into(),
+        runs.push(RunMeta {
+            start: raw.len(),
             line,
             column,
-            style: style.clone(),
+            style: Arc::new(style),
             tag,
             selected,
         });
+        raw.push_str(word);
         Ok(())
     };
     for (index, &start) in line_offsets.iter().enumerate() {
@@ -387,64 +423,45 @@ fn prepare_with_cursors(
             continue;
         }
         let content = text[start..end].trim_end_matches(['\r', '\n']);
-        let mut at = start;
-        let mut column = 1;
-        let content_end = start + content.len();
+        let (mut at, mut column, content_end) = (start, 1, start + content.len());
         loop {
-            while let Some(&(_, enter, kind, index)) =
+            while highlights.get(hi).is_some_and(|h| h.end <= at) {
+                hi += 1;
+            }
+            while let Some(&(_, enter, is_sel, idx)) =
                 events.get(event_at).filter(|event| event.0 <= at)
             {
-                match kind {
-                    0 => {
-                        let highlight = &document.highlights[index];
-                        let item = (
-                            highlight.end - highlight.start,
-                            std::cmp::Reverse(index),
-                            index,
-                        );
-                        if enter {
-                            active_highlights.insert(item);
-                        } else {
-                            active_highlights.remove(&item);
-                        }
-                    }
-                    1 => {
-                        if enter {
-                            active_spans.insert(index);
-                        } else {
-                            active_spans.remove(&index);
-                        }
-                    }
-                    _ => {
-                        if enter {
-                            active_selection.insert(index);
-                        } else {
-                            active_selection.remove(&index);
-                        }
-                    }
+                let set = if is_sel {
+                    &mut active_selection
+                } else {
+                    &mut active_spans
+                };
+                if enter {
+                    set.insert(idx);
+                } else {
+                    set.remove(&idx);
                 }
                 event_at += 1;
             }
             if at >= content_end {
                 break;
             }
-            let next_event = events
-                .get(event_at)
-                .map_or(content_end, |event| event.0.min(content_end));
-            let stop = next_event.max(
+            let active_hl = highlights.get(hi).filter(|h| h.start <= at);
+            let next_hl = active_hl
+                .map(|h| h.end)
+                .unwrap_or_else(|| highlights.get(hi).map_or(content_end, |h| h.start));
+            let next_ev = events.get(event_at).map_or(content_end, |e| e.0);
+            let stop = next_hl.min(next_ev).min(content_end).max(
                 at + text[at..]
                     .chars()
                     .next()
                     .expect("source character")
                     .len_utf8(),
             );
-            let kind = active_highlights
-                .first()
-                .map(|(_, _, index)| document.highlights[*index].kind.as_ref())
-                .unwrap_or("text");
+            let kind = active_hl.map_or("text", |h| h.kind.as_ref());
             let mut style = options.theme.style(kind);
-            for index in &active_spans {
-                style.overlay(&options.spans[*index].style);
+            for &idx in &active_spans {
+                style.overlay(&options.spans[idx].style);
             }
             let selected = !active_selection.is_empty();
             if selected {
@@ -456,7 +473,6 @@ fn prepare_with_cursors(
                 )?);
             }
             let fragment = &text[at..stop];
-            let first = fragment.chars().next().expect("fragment");
             let group = |ch: char| {
                 if ch == '\t' {
                     0
@@ -468,66 +484,177 @@ fn prepare_with_cursors(
                     3
                 }
             };
-            let category = group(first);
+            let category = group(fragment.chars().next().expect("fragment"));
             let count = if category == 0 {
                 1
             } else {
                 fragment
                     .chars()
-                    .take_while(|ch| group(*ch) == category)
+                    .take_while(|&ch| group(ch) == category)
                     .map(char::len_utf8)
                     .sum()
             };
             let word = &fragment[..count];
-            add(
-                word,
-                line,
-                column,
-                &style,
-                if category <= 1 && style.background.is_none() {
-                    "space"
-                } else {
-                    "token"
-                },
-                selected,
-            )?;
+            let tag = if category <= 1 && style.background.is_none() {
+                "space"
+            } else {
+                "token"
+            };
+            push_run(word, line, column, style, tag, selected)?;
             column += word.chars().count();
             at += count;
         }
         if let Some(&last) = collapses.get(&line) {
             hidden_until = last;
-            let style = options.theme.style("comment");
-            add("  …", line, column, &style, "fold", false)?;
+            push_run(
+                "  …",
+                line,
+                column,
+                options.theme.style("comment"),
+                "fold",
+                false,
+            )?;
         }
-        add(
+        last_line = line;
+        if options.line_numbers || options.scope_indicators {
+            visible.insert(line);
+        }
+        push_run(
             "\n",
             line,
             column,
-            &Style::default(),
+            Style::default(),
             "newline",
             content_end < end && !active_selection.is_empty(),
         )?;
     }
-    let mut flow = prepare_flow(
-        &commands,
-        document,
-        recipe.white_space,
-        &gutter,
-        revision,
-        options,
-        &mut glyph,
-    )?;
-    if options.scope_indicators {
-        let visible: BTreeSet<_> = commands
-            .iter()
-            .filter(|command| command.tag == "newline")
-            .map(|command| command.line)
-            .collect();
-        flow.indicators = gutter.indicators(id, document, options, folded, revision)?;
-        flow.indicators.retain(|line, _| visible.contains(line));
+    if raw.ends_with('\n') {
+        raw.pop();
     }
+    let (normalized, mapping) = ebi_core::text::normalize(&raw, recipe.white_space);
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut columns = Vec::with_capacity(mapping.len());
+    let (mut run_idx, mut run_off, mut run_col, mut paint_run, mut grapheme_end) =
+        (0, 0, 1, None, 0);
+    let mut graphemes = normalized.graphemes(true);
+    for ((offset, ch), source) in normalized.char_indices().zip(mapping) {
+        let prev = run_idx;
+        while runs.get(run_idx + 1).is_some_and(|r| r.start <= source) {
+            run_idx += 1;
+        }
+        let meta = &runs[run_idx];
+        if prev != run_idx {
+            run_col = meta.column;
+            run_off = 0;
+        }
+        let rel = source - meta.start;
+        run_col += raw[meta.start + run_off..meta.start + rel].chars().count();
+        run_off = rel;
+        columns.push((offset, run_col));
+        if offset == grapheme_end {
+            grapheme_end += graphemes.next().expect("source grapheme").len();
+            if paint_run != Some(run_idx) {
+                pieces.push(Piece {
+                    start: offset,
+                    end: offset,
+                    line: meta.line,
+                    column: run_col,
+                    style: meta.style.clone(),
+                    tag: meta.tag,
+                    selected: meta.selected,
+                    template: None,
+                });
+                paint_run = Some(run_idx);
+            }
+        }
+        pieces.last_mut().expect("source grapheme piece").end = offset + ch.len_utf8();
+    }
+    let boundaries = pieces
+        .windows(2)
+        .filter_map(|pair| {
+            (!normalized[pair[0].start..pair[0].end].ends_with(char::is_whitespace)
+                && !normalized[pair[1].start..pair[1].end].starts_with(char::is_whitespace))
+            .then_some(pair[1].start)
+        })
+        .collect();
+    let mut spans: Vec<layout::Span> = Vec::new();
+    for piece in &mut pieces {
+        let (bold, italic) = (
+            piece.style.bold.unwrap_or(false),
+            piece.style.italic.unwrap_or(false),
+        );
+        if bold || italic {
+            if let Some(last) = spans
+                .last_mut()
+                .filter(|s| s.end == piece.start && s.bold == bold && s.italic == italic)
+            {
+                last.end = piece.end;
+            } else {
+                spans.push(layout::Span {
+                    start: piece.start,
+                    end: piece.end,
+                    bold,
+                    italic,
+                });
+            }
+        }
+        let word = &normalized[piece.start..piece.end];
+        if !word.trim().is_empty() || piece.style.background.is_some() && !word.contains('\t') {
+            piece.template = Some(
+                glyph
+                    .build(
+                        word,
+                        (piece.line, piece.column),
+                        [0.; 2],
+                        None,
+                        &piece.style,
+                        piece.tag,
+                    )?
+                    .0,
+            );
+        }
+    }
+    let mut numbers = BTreeMap::new();
+    if options.line_numbers {
+        let style = Style {
+            fill: Some(options.theme.line_number.clone()),
+            ..Default::default()
+        };
+        for &line in &visible {
+            let (mut token, advance) = glyph.build(
+                &line.to_string(),
+                (line, 1),
+                [0.; 2],
+                None,
+                &style,
+                "line-number",
+            )?;
+            token.position.values[0] += gutter.number_width - advance;
+            numbers.insert(line, token);
+        }
+    }
+    let mut indicators = if options.scope_indicators {
+        gutter.indicators(glyph.id, document, options, folded, glyph.revision)?
+    } else {
+        BTreeMap::new()
+    };
+    indicators.retain(|line, _| visible.contains(line));
+    let flow = Flow {
+        document: Arc::new(document.clone()),
+        source: layout::Source::new(normalized.into(), spans, boundaries),
+        columns,
+        pieces,
+        numbers,
+        indicators,
+        font: options.font.clone(),
+        lines: gutter.lines,
+        last_line,
+        source_end: ebi_core::code::view::SourceIndex::new(&document.text)
+            .position(document.text.len())?,
+        revision: glyph.revision,
+    };
     let flow = resolver::flow(&flow_key, Some(flow))?.expect("stored source flow");
-    draw_flow(id, &flow, options, recipe, &gutter, cursors, &mut glyph)
+    draw_flow(&flow, recipe, &gutter, cursors, &glyph)
 }
 
 /// Measure code with the shared paragraph layout while retaining logical source coordinates.
@@ -539,11 +666,11 @@ fn source_flow_key(
     selection: &[Range],
     white_space: ebi_core::text::WhiteSpace,
 ) -> Result<String, String> {
-    serde_json::to_vec(&(
+    digest_json(&(
         "flow",
         id,
         resolver::document_identity(document),
-        options.visual_recipe(resolver::font_identity(&options.font)),
+        options.visual_recipe(FontKey::of(&options.font)),
         matches!(&options.font, Font::Family(_))
             .then(crate::font::system_font_epoch)
             .flatten(),
@@ -551,8 +678,6 @@ fn source_flow_key(
         selection,
         white_space,
     ))
-    .map(|bytes| digest(&bytes))
-    .map_err(|error| error.to_string())
 }
 struct Piece {
     start: usize,
@@ -578,225 +703,41 @@ pub(super) struct Flow {
     revision: [u8; 32],
 }
 impl Flow {
-    fn retained_bytes(&self) -> Result<usize, String> {
-        let mut bytes = resolver::MAX_LAYOUT_BYTES;
-        let mut items = resolver::MAX_LAYOUT_ITEMS;
-        let mut shared = value_budget::Budget::default();
-        value_budget::charge_with_budget(
-            &Value::Code(self.document.clone()),
-            &mut bytes,
-            &mut items,
-            resolver::MAX_LAYOUT_DEPTH,
-            &mut shared,
-        )?;
-        let templates = self
+    fn retained_bytes(&self, extra: usize) -> Result<usize, String> {
+        let tokens = self
             .pieces
             .iter()
             .filter_map(|piece| piece.template.as_ref())
             .chain(self.numbers.values())
-            .chain(self.indicators.values())
-            .map(|token| Value::Element(token.element.clone()))
-            .collect();
-        value_budget::charge_with_budget(
-            &Value::List(List::typed(Type::Element, templates)),
-            &mut bytes,
-            &mut items,
-            resolver::MAX_LAYOUT_DEPTH,
-            &mut shared,
-        )?;
-        value_budget::charge_with_budget(
-            &Value::Font(self.font.clone()),
-            &mut bytes,
-            &mut items,
-            resolver::MAX_LAYOUT_DEPTH,
-            &mut shared,
-        )?;
-        let token_bytes = self
-            .pieces
-            .iter()
-            .filter_map(|piece| piece.template.as_ref())
-            .chain(self.numbers.values())
-            .chain(self.indicators.values())
-            .map(|token| std::mem::size_of::<Token>() + token.key.len())
-            .sum::<usize>();
-        Ok(resolver::MAX_LAYOUT_BYTES - bytes
-            + token_bytes
-            + self.numbers.len() * std::mem::size_of::<(usize, Token)>()
-            + self.indicators.len() * std::mem::size_of::<(usize, Token)>()
-            + std::mem::size_of::<Self>()
-            + self.source.retained_bytes()
-            + self.columns.capacity() * std::mem::size_of::<(usize, usize)>()
-            + self.pieces.capacity() * std::mem::size_of::<Piece>()
-            + self.pieces.len() * std::mem::size_of::<Style>())
+            .chain(self.indicators.values());
+        let values = [
+            Value::Code(self.document.clone()),
+            Value::Font(self.font.clone()),
+        ];
+        retained_bytes(
+            tokens,
+            [],
+            &values,
+            extra
+                + (self.numbers.len() + self.indicators.len())
+                    * std::mem::size_of::<(usize, Token)>()
+                + std::mem::size_of::<Self>()
+                + self.source.retained_bytes()
+                + self.columns.capacity() * std::mem::size_of::<(usize, usize)>()
+                + self.pieces.capacity() * std::mem::size_of::<Piece>()
+                + self.pieces.len() * std::mem::size_of::<Style>(),
+            "code source flow",
+        )
     }
-}
-fn prepare_flow(
-    commands: &[Command],
-    document: &Document,
-    mode: ebi_core::text::WhiteSpace,
-    gutter: &gutter::Gutter,
-    revision: [u8; 32],
-    options: &Options,
-    glyph: &mut impl FnMut(&str, usize, usize, Placement, &Style, &str) -> Result<(Token, f64), String>,
-) -> Result<Flow, String> {
-    let mut raw = String::new();
-    let mut sources = Vec::with_capacity(commands.len());
-    for command in commands {
-        sources.push((raw.len(), command));
-        raw.push_str(&command.word);
-    }
-    if raw.ends_with('\n') {
-        raw.pop();
-    }
-    let (text, mapping) = ebi_core::text::normalize(&raw, mode);
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut columns = Vec::with_capacity(mapping.len());
-    let mut source_index = 0;
-    let mut source_offset = 0;
-    let mut source_column = 1;
-    let mut paint_source = None;
-    let mut graphemes = text.graphemes(true);
-    let mut grapheme_end = 0;
-    for ((offset, ch), source) in text.char_indices().zip(mapping) {
-        let previous_source = source_index;
-        while sources
-            .get(source_index + 1)
-            .is_some_and(|(start, _)| *start <= source)
-        {
-            source_index += 1;
-        }
-        let &(start, command) = &sources[source_index];
-        if previous_source != source_index {
-            source_column = command.column;
-            source_offset = 0;
-        }
-        let relative = source - start;
-        source_column += command.word[source_offset..relative].chars().count();
-        source_offset = relative;
-        columns.push((offset, source_column));
-
-        if offset == grapheme_end {
-            grapheme_end += graphemes.next().expect("source grapheme").len();
-            if paint_source != Some(source_index) {
-                pieces.push(Piece {
-                    start: offset,
-                    end: offset,
-                    line: command.line,
-                    column: source_column,
-                    style: Arc::new(command.style.clone()),
-                    tag: command.tag,
-                    selected: command.selected,
-                    template: None,
-                });
-                paint_source = Some(source_index);
-            }
-        }
-        pieces.last_mut().expect("source grapheme piece").end = offset + ch.len_utf8();
-    }
-    let boundaries = pieces
-        .windows(2)
-        .filter_map(|pair| {
-            let [before, after] = [&pair[0], &pair[1]];
-            (!text[before.start..before.end].ends_with(char::is_whitespace)
-                && !text[after.start..after.end].starts_with(char::is_whitespace))
-            .then_some(after.start)
-        })
-        .collect();
-    let mut spans: Vec<layout::Span> = Vec::new();
-    for piece in &pieces {
-        let bold = piece.style.bold.unwrap_or(false);
-        let italic = piece.style.italic.unwrap_or(false);
-        if !bold && !italic {
-            continue;
-        }
-        if let Some(last) = spans
-            .last_mut()
-            .filter(|last| last.end == piece.start && last.bold == bold && last.italic == italic)
-        {
-            last.end = piece.end;
-        } else {
-            spans.push(layout::Span {
-                start: piece.start,
-                end: piece.end,
-                bold,
-                italic,
-            });
-        }
-    }
-    for piece in &mut pieces {
-        let word = &text[piece.start..piece.end];
-        if !word.trim().is_empty() || piece.style.background.is_some() && !word.contains('\t') {
-            piece.template = Some(
-                glyph(
-                    word,
-                    piece.line,
-                    piece.column,
-                    Placement {
-                        origin: [0.; 2],
-                        advance: None,
-                    },
-                    &piece.style,
-                    piece.tag,
-                )?
-                .0,
-            );
-        }
-    }
-    let mut numbers = BTreeMap::new();
-    if options.line_numbers {
-        let style = Style {
-            fill: Some(options.theme.line_number.clone()),
-            ..Default::default()
-        };
-        let visible: BTreeSet<_> = commands
-            .iter()
-            .filter(|command| command.tag == "newline")
-            .map(|command| command.line)
-            .collect();
-        for line in visible {
-            let (mut token, advance) = glyph(
-                &line.to_string(),
-                line,
-                1,
-                Placement {
-                    origin: [0.; 2],
-                    advance: None,
-                },
-                &style,
-                "line-number",
-            )?;
-            token.position.values[0] += gutter.number_width - advance;
-            numbers.insert(line, token);
-        }
-    }
-    Ok(Flow {
-        document: Arc::new(document.clone()),
-        source: layout::Source::new(text.into(), spans, boundaries),
-        columns,
-        pieces,
-        numbers,
-        indicators: BTreeMap::new(),
-        font: options.font.clone(),
-        lines: gutter.lines,
-        last_line: commands
-            .iter()
-            .rev()
-            .find(|command| command.tag == "newline")
-            .map_or(1, |command| command.line),
-        source_end: ebi_core::code::view::SourceIndex::new(&document.text)
-            .position(document.text.len())?,
-        revision,
-    })
 }
 fn draw_flow(
-    id: &str,
     flow: &Flow,
-    options: &Options,
     recipe: ebi_core::text::Recipe,
     gutter: &gutter::Gutter,
     cursors: &[ebi_core::text::Cursor],
-    glyph: &mut impl FnMut(&str, usize, usize, Placement, &Style, &str) -> Result<(Token, f64), String>,
+    glyph: &GlyphBuilder<'_>,
 ) -> Result<Prepared, String> {
+    let (id, options) = (glyph.id, glyph.options);
     let mut tokens = imbl::Vector::new();
     let mut highlights = imbl::Vector::new();
     let (left, space) = (gutter.left, gutter.space);
@@ -877,41 +818,18 @@ fn draw_flow(
             }
         }
         for (start, end) in merged {
-            let position = [left + start, row as f64 * line_height];
-            let width = math::from_f64(end - start)?;
             let key: Arc<str> =
                 format!("selection:{row}:{start}:{end}:{}", options.line_height).into();
-            let color = &options.theme.selection;
-            let mut background = element(
+            let color = options.theme.selection.clone();
+            let background = box_element(
                 format!("{id}/@live/{key}"),
-                Arc::new(Geometry::Box {
-                    radius: options.theme.selection_radius.into(),
-                    children: imbl::Vector::new(),
-                }),
-                position,
+                [left + start, row as f64 * line_height],
+                [length_f64(end - start)?, length(options.line_height)],
                 color.clone(),
-                1.into(),
+                options.theme.selection_radius.into(),
+                imbl::Vector::new(),
             );
-            background.layout.width = Some(Number {
-                value: width,
-                unit: Unit::Length,
-            });
-            background.layout.height = Some(Number {
-                value: options.line_height,
-                unit: Unit::Length,
-            });
-            highlights.push_back(Token {
-                revision: flow.revision,
-                key,
-                style: Arc::new(Style {
-                    fill: Some(color.clone()),
-                    ..Default::default()
-                }),
-                position: background.position,
-                element: Arc::new(background),
-                line,
-                column: 1,
-            });
+            highlights.push_back(solid_token(flow.revision, key, color, background, line, 1));
         }
         let start_position = row_pieces.first().map_or((line, 1), |piece| {
             (piece.line, source_column(piece, start.max(piece.start)))
@@ -966,18 +884,16 @@ fn draw_flow(
                 let advance = word
                     .contains('\t')
                     .then(|| span.iter().map(|(_, _, end)| *end).fold(x, f64::max) - x);
-                glyph(
-                    word,
-                    piece.line,
-                    column,
-                    Placement {
-                        origin: position,
+                glyph
+                    .build(
+                        word,
+                        (piece.line, column),
+                        position,
                         advance,
-                    },
-                    &piece.style,
-                    piece.tag,
-                )?
-                .0
+                        &piece.style,
+                        piece.tag,
+                    )?
+                    .0
             };
             tokens.push_back(token);
         }
@@ -1067,6 +983,10 @@ fn positioned(template: &Token, position: [f64; 2]) -> Token {
 mod wrapping_tests {
     use super::*;
     use ebi_core::text::{OverflowWrap, WhiteSpace};
+    // Reflow checks require a stable family font epoch. Font registration
+    // changes that process-wide epoch and invalidates the cache by design.
+    static FONT_EPOCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn options() -> Options {
         Options {
             font: Font::family("monospace", "monospace").unwrap(),
@@ -1082,6 +1002,7 @@ mod wrapping_tests {
     }
     #[test]
     fn resizing_reuses_the_source_map_styles_and_normalized_text() {
+        let _epoch = FONT_EPOCH.lock().unwrap();
         let document = crate::code::parse(
             Document::source_shared(
                 "",
@@ -1344,6 +1265,7 @@ mod wrapping_tests {
     #[test]
     #[cfg(feature = "native-text")]
     fn family_font_epoch_invalidates_glyph_templates() {
+        let _epoch = FONT_EPOCH.lock().unwrap();
         let document =
             Document::source_shared("", "a sample".into(), ebi_core::code::Language::Plain)
                 .unwrap();

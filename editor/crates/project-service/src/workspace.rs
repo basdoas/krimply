@@ -1,42 +1,77 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    io,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use shrimply_asset::{Asset, ProjectHttpAssets};
+use shrimply_asset::{Asset, ProjectHttpAssets, remote};
+use shrimply_dependency_queue::AsyncScheduler;
 use shrimply_editing_api::protocol::MediaRewrites;
 use shrimply_project_document::project::{self, Project, ProjectChanges};
 use shrimply_project_protocol::PublishRequest;
 use shrimply_resource_pipeline::fingerprint;
+use shrimply_rpc::project::Blob;
 use uuid::Uuid;
 
-use crate::{MediaBlob, MediaCache, ProjectClient, ProjectVersion, RequestError};
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct ProjectLink {
-    pub server: String,
-    pub project_id: Uuid,
-}
+use crate::{
+    MediaBlob, MediaCache, ProjectClient, ProjectLink, ProjectVersion, RequestError,
+    client::run_async, text,
+};
 
 impl ProjectLink {
     pub fn new(server: &str, project_id: Uuid) -> Result<Self, String> {
-        let server =
-            shrimply_preferences_core::normalize_project_server_url(server).map_err(text)?;
-        Ok(Self { server, project_id })
+        Ok(Self {
+            server: shrimply_preferences_core::normalize_project_server_url(server)?,
+            target: project_id.into(),
+        })
+    }
+
+    fn parse(server: &str, target: &str) -> Result<Self, String> {
+        Ok(Self {
+            server: shrimply_preferences_core::normalize_project_server_url(server)?,
+            target: target.parse().map_err(text)?,
+        })
+    }
+
+    pub fn with_target(&self, target: crate::ProjectTarget) -> Self {
+        Self {
+            server: self.server.clone(),
+            target,
+        }
+    }
+
+    pub fn default_branch(&self) -> Result<Self, String> {
+        let list = match ProjectClient::new(&self.server)?.branches(self.target.project_id) {
+            Ok(list) => list,
+            // Let the existing version mismatch dialog offer the server upgrade.
+            Err(RequestError::Rpc(status)) if status.code() == tonic::Code::Unimplemented => {
+                return Ok(self.clone());
+            }
+            Err(error) => return Err(text(error)),
+        };
+        let branch = list
+            .branches
+            .iter()
+            .find(|b| b.is_default)
+            .ok_or("Missing default branch")?;
+        Ok(self.with_target(self.target.branch(branch)?))
     }
 
     pub fn session_path(&self) -> PathBuf {
         shrimply_path_core::remote_sessions_directory()
             .join(URL_SAFE_NO_PAD.encode(&self.server))
-            .join(format!("{}.shrimp", self.project_id))
-    }
-
-    pub fn argument(&self) -> String {
-        format!("{}#{}", self.server, self.project_id)
+            .join(if self.target.fork.is_some() {
+                format!("{}.shrimp", self.target)
+            } else {
+                format!("{}.shrimp", self.target.project_id)
+            })
     }
 
     fn from_session_path(path: &Path) -> Result<Option<Self>, String> {
@@ -52,54 +87,47 @@ impl ProjectLink {
         else {
             return Err("Invalid shared project session address".into());
         };
-        let server = URL_SAFE_NO_PAD
-            .decode(server.as_encoded_bytes())
-            .map_err(text)?;
-        let server = String::from_utf8(server).map_err(text)?;
+        let server = String::from_utf8(
+            URL_SAFE_NO_PAD
+                .decode(server.as_encoded_bytes())
+                .map_err(text)?,
+        )
+        .map_err(text)?;
         let id = Path::new(filename)
             .file_stem()
             .and_then(OsStr::to_str)
             .ok_or("Invalid shared project ID")?;
-        Ok(Some(Self::new(
-            &server,
-            Uuid::parse_str(id).map_err(text)?,
-        )?))
+        Self::parse(&server, id).map(Some)
     }
 }
 
 /// The path used by local IPC is an identity for a remote session. There is no document at it.
 pub fn project_argument(argument: &OsStr) -> Result<PathBuf, String> {
-    if let Some(url) = argument
-        .to_str()
-        .filter(|value| shrimply_asset::remote::is_url(value))
-    {
+    if let Some(url) = argument.to_str().filter(|value| remote::is_url(value)) {
         let (server, id) = url
             .rsplit_once('#')
             .ok_or("Shared projects need a server URL and a project UUID")?;
-        return Ok(ProjectLink::new(server, Uuid::parse_str(id).map_err(text)?)?.session_path());
+        let link = ProjectLink::parse(server, id)?;
+        return Ok(if id.contains('@') {
+            link
+        } else {
+            link.default_branch()?
+        }
+        .session_path());
     }
-    std::path::absolute(argument).map_err(text)
-}
-
-type KnownBlobs = Arc<Mutex<BTreeMap<String, MediaBlob>>>;
-type HttpBlobs = Arc<Mutex<BTreeMap<String, Asset>>>;
-
-struct Publication<'a> {
-    label: &'a str,
-    operation: Uuid,
-    canceled: &'a std::sync::atomic::AtomicBool,
-    rebase: bool,
+    let path = std::path::absolute(argument).map_err(text)?;
+    crate::local::session_path(&path)
 }
 
 #[derive(Clone)]
 pub struct SharedWorkspace {
     link: ProjectLink,
-    media: KnownBlobs,
-    http: HttpBlobs,
+    media: Arc<Mutex<BTreeMap<String, MediaBlob>>>,
+    http: Arc<Mutex<BTreeMap<String, Asset>>>,
 }
 
 impl SharedWorkspace {
-    fn new(link: ProjectLink) -> Self {
+    pub fn new(link: ProjectLink) -> Self {
         Self {
             link,
             media: Default::default(),
@@ -108,11 +136,11 @@ impl SharedWorkspace {
     }
 
     pub fn open(path: &Path) -> Result<Option<Self>, String> {
-        let link = ProjectLink::from_session_path(path)?;
-        if link.is_some() {
-            return Ok(link.map(Self::new));
-        }
-        Ok(ProjectLink::from_session_path(&project::normalized_project_path(path))?.map(Self::new))
+        Ok(ProjectLink::from_session_path(path)?
+            .or(ProjectLink::from_session_path(
+                &project::normalized_project_path(path),
+            )?)
+            .map(Self::new))
     }
 
     pub fn create(server: &str, initial: &Project) -> Result<(Self, ProjectVersion), String> {
@@ -125,7 +153,9 @@ impl SharedWorkspace {
                 version.protocol
             ));
         }
-        let initial = client.create(link.project_id, initial).map_err(text)?;
+        let initial = client
+            .create(link.target.project_id, initial)
+            .map_err(text)?;
         Ok((Self::new(link), initial))
     }
 
@@ -134,7 +164,7 @@ impl SharedWorkspace {
     }
 
     pub fn get(&self, client: &ProjectClient) -> Result<ProjectVersion, String> {
-        client.get(self.link.project_id).map_err(text)
+        client.get(self.link.target).map_err(text)
     }
 
     pub fn media_cache(&self) -> Result<MediaCache, String> {
@@ -148,26 +178,21 @@ impl SharedWorkspace {
         cache: &MediaCache,
     ) -> Result<(), String> {
         self.bind_document_media(project, client, cache)?;
-        let workspace = self.clone();
-        let client = client.clone();
-        let cache = cache.clone();
+        let project_id = self.link.target.project_id;
+        let (http, client, cache) = (self.http.clone(), client.clone(), cache.clone());
         project.project_http_assets =
             Some(ProjectHttpAssets::new(self.link.argument(), move |url| {
-                if let Some(asset) = workspace
-                    .http
-                    .lock()
-                    .expect("HTTP media cache poisoned")
-                    .get(url)
-                {
-                    return Ok(asset.clone());
+                let (http, client, cache) = (http.clone(), client.clone(), cache.clone());
+                let url = remote::canonical_url(url);
+                async move {
+                    let url = url?;
+                    if let Some(asset) = http.lock().expect("HTTP media cache poisoned").get(&url) {
+                        return Ok(asset.clone());
+                    }
+                    let asset = capture_http_asset(&client, project_id, &cache, &url).await?;
+                    let mut http = http.lock().expect("HTTP media cache poisoned");
+                    Ok(http.entry(url).or_insert(asset).clone())
                 }
-                let asset = crate::http::capture(&client, workspace.link.project_id, &cache, url)?;
-                workspace
-                    .http
-                    .lock()
-                    .expect("HTTP media cache poisoned")
-                    .insert(url.into(), asset.clone());
-                Ok(asset)
             }));
         Ok(())
     }
@@ -175,20 +200,23 @@ impl SharedWorkspace {
     pub fn checkout_revision(&self, revision: u64) -> Result<Project, String> {
         let client = ProjectClient::new(&self.link.server)?;
         let cache = self.media_cache()?;
-        let version = client
-            .revision(self.link.project_id, revision)
-            .map_err(text)?;
-        let mut project = Arc::unwrap_or_clone(version.project);
+        let mut project = Arc::unwrap_or_clone(
+            client
+                .revision(self.link.target.project_id, revision)
+                .map_err(text)?
+                .project,
+        );
         self.bind_document_media(&mut project, &client, &cache)?;
-        let assets = self.captured_assets(&client, &cache)?;
+        let assets = run_async(self.captured_assets(&client, &cache)).map_err(text)?;
         project.project_http_assets = Some(ProjectHttpAssets::new(
             format!("{}@{revision}", self.link.argument()),
             move |url| {
-                let url = shrimply_asset::remote::canonical_url(url)?;
-                assets
-                    .get(&url)
-                    .cloned()
-                    .ok_or_else(|| format!("No captured media for {url}"))
+                std::future::ready(remote::canonical_url(url).and_then(|url| {
+                    assets
+                        .get(&url)
+                        .cloned()
+                        .ok_or_else(|| format!("No captured media for {url}"))
+                }))
             },
         ));
         Ok(project)
@@ -200,55 +228,70 @@ impl SharedWorkspace {
         client: &ProjectClient,
         cache: &MediaCache,
     ) -> Result<(), String> {
-        let mut result = Ok(());
+        let id = self.link.target.project_id;
+        let mut missing = BTreeSet::new();
+        {
+            let media = self.media.lock().expect("shared media indexes poisoned");
+            for asset in project.assets() {
+                if asset.path().as_os_str().is_empty() {
+                    continue;
+                }
+                let digest =
+                    crate::blob_digest(asset.path()).ok_or("Invalid shared media reference")?;
+                if !media.contains_key(digest) {
+                    missing.insert(digest);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            // Bound the RPC fan-out when a large project is opened for the first time.
+            const CONCURRENT_STATS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+            let mut queue = AsyncScheduler::default();
+            let mut stats = Vec::with_capacity(missing.len());
+            for digest in missing {
+                stats.push(queue.schedule("Read media size", [], async move {
+                    client.media_blob(id, digest).await.map_err(text)
+                }));
+            }
+            run_async(async {
+                queue
+                    .run(CONCURRENT_STATS, |_| {})
+                    .await
+                    .map_err(RequestError::InvalidProject)
+            })
+            .map_err(text)?;
+            let mut media = self.media.lock().expect("shared media indexes poisoned");
+            for stat in stats {
+                let blob = stat.take();
+                media.insert(blob.digest.clone(), blob);
+            }
+        }
+        let media = self.media.lock().expect("shared media indexes poisoned");
         project.visit_assets_mut(|asset| {
-            if result.is_ok() && !asset.path().as_os_str().is_empty() {
-                result = self.bind_blob(client, cache, asset);
+            if let Some(digest) = crate::blob_digest(asset.path()) {
+                let blob = media[digest].clone();
+                client.bind_asset(asset, id, blob, cache);
             }
         });
-        result?;
-        project.bind_project_files();
         Ok(())
     }
 
-    fn bind_blob(
+    pub async fn captured_assets(
         &self,
         client: &ProjectClient,
         cache: &MediaCache,
-        asset: &mut Asset,
-    ) -> Result<(), String> {
-        let digest = crate::blob_digest(asset.path()).ok_or("Invalid shared media reference")?;
-        let mut media = self.media.lock().expect("shared media indexes poisoned");
-        let blob = if let Some(blob) = media.get(digest) {
-            blob.clone()
-        } else {
-            let blob = client
-                .media_blob(self.link.project_id, digest)
-                .map_err(text)?;
-            media.insert(digest.to_owned(), blob.clone());
-            blob
-        };
-        bind_asset(asset, client, self.link.project_id, blob, cache);
-        Ok(())
-    }
-
-    pub fn captured_assets(
-        &self,
-        client: &ProjectClient,
-        cache: &MediaCache,
-    ) -> Result<BTreeMap<String, Asset>, String> {
+    ) -> Result<BTreeMap<String, Asset>, RequestError> {
         client
-            .http_assets(self.link.project_id)
-            .map_err(text)?
+            .http_assets(self.link.target.project_id)
+            .await?
             .into_iter()
             .map(|entry| {
-                let blob = entry.blob.ok_or("HTTP asset is missing its blob")?;
-                let blob = MediaBlob {
-                    digest: blob.digest,
-                    length: blob.length,
-                };
+                let blob = entry.blob.ok_or_else(|| {
+                    RequestError::InvalidProject("HTTP asset is missing its blob".into())
+                })?;
                 let asset =
-                    crate::http::asset(client, self.link.project_id, &entry.url, blob, cache)?;
+                    http_asset(client, self.link.target.project_id, &entry.url, blob, cache)
+                        .map_err(RequestError::InvalidProject)?;
                 Ok((entry.url, asset))
             })
             .collect()
@@ -262,7 +305,7 @@ impl SharedWorkspace {
         operation: Uuid,
         dry_run: bool,
     ) -> Result<u64, String> {
-        let id = self.link.project_id;
+        let id = self.link.target.project_id;
         if dry_run {
             let head = self.get(client)?;
             if head.revision != expected_head {
@@ -275,10 +318,11 @@ impl SharedWorkspace {
             return Ok(head.revision);
         }
         client
-            .restore_revision(id, revision, expected_head, operation)
+            .restore_revision(self.link.target, revision, expected_head, operation)
             .map_err(text)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn publish(
         &self,
         client: &ProjectClient,
@@ -286,18 +330,11 @@ impl SharedWorkspace {
         after: Project,
         label: &str,
         operation: Uuid,
-        canceled: &std::sync::atomic::AtomicBool,
+        replay: bool,
+        canceled: &AtomicBool,
     ) -> Result<(ProjectVersion, MediaRewrites), String> {
         self.publish_candidate(
-            client,
-            head,
-            after,
-            Publication {
-                label,
-                operation,
-                canceled,
-                rebase: true,
-            },
+            client, head, after, label, operation, replay, canceled, true,
         )
     }
 
@@ -307,38 +344,34 @@ impl SharedWorkspace {
         head: ProjectVersion,
         after: Project,
         label: &str,
-        canceled: &std::sync::atomic::AtomicBool,
+        canceled: &AtomicBool,
     ) -> Result<ProjectVersion, String> {
-        // Clip metadata was refreshed against this head. Another client may
-        // insert a clip using this asset while its upload is in flight.
         self.publish_candidate(
             client,
             head,
             after,
-            Publication {
-                label,
-                operation: Uuid::new_v4(),
-                canceled,
-                rebase: false,
-            },
+            label,
+            Uuid::new_v4(),
+            false,
+            canceled,
+            false,
         )
         .map(|(version, _)| version)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_candidate(
         &self,
         client: &ProjectClient,
         mut head: ProjectVersion,
         mut after: Project,
-        publication: Publication<'_>,
+        label: &str,
+        operation: Uuid,
+        replay: bool,
+        canceled: &AtomicBool,
+        rebase: bool,
     ) -> Result<(ProjectVersion, MediaRewrites), String> {
-        let Publication {
-            label,
-            operation,
-            canceled,
-            rebase,
-        } = publication;
-        let id = self.link.project_id;
+        let id = self.link.target.project_id;
         let import_sources = std::mem::take(&mut after.asset_import_sources);
         let register_sources = |before: &Project, after: &Project| {
             if import_sources.is_empty() {
@@ -348,7 +381,7 @@ impl SharedWorkspace {
             let existing: BTreeSet<_> = before
                 .asset_files
                 .keys()
-                .map(|path| before.asset_id(path))
+                .map(|p| before.asset_id(p))
                 .collect();
             for (path, asset) in after.asset_files.iter() {
                 let id = after.asset_id(path);
@@ -373,68 +406,67 @@ impl SharedWorkspace {
             }
             Ok::<_, String>(version)
         };
-        if let Some(receipt) = client.receipt(id, operation).map_err(text)? {
+        if replay
+            && let Some(receipt) = client.receipt(self.link.target, operation).map_err(text)?
+        {
             return Ok((
                 recover(&head.project, receipt.revision)?,
                 MediaRewrites::new(),
             ));
         }
-        let staging = crate::staging_directory()?;
-        let (uploads, rewrites) = prepare_uploads(staging.path(), &mut after)?;
+        let staged = prepare_uploads(&mut after)?;
+        let rewrites = staged.rewrites;
         let mut durations = BTreeMap::new();
-        for (source, blob) in uploads {
-            check_canceled(canceled)?;
-            client
-                .upload_blob(
-                    id,
-                    &staging.path().join(&blob.digest),
-                    &blob,
-                    source
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned()),
-                )
+        if let Some(staging) = &staged.staging {
+            for (source, blob) in staged.uploads {
+                check_canceled(canceled)?;
+                let name = source.file_name().map(|n| n.to_string_lossy().into_owned());
+                let metadata = run_async(async {
+                    client
+                        .upload_blob(id, &staging.path().join(&blob.digest), &blob, name)
+                        .await?;
+                    client.blob_metadata(id, &blob.digest).await
+                })
                 .map_err(text)?;
-            let metadata = client.blob_metadata(id, &blob.digest).map_err(text)?;
-            let info: shrimply_media_info::FileInfo =
-                shrimply_rpc::decode(&metadata).map_err(text)?;
-            if let Some(duration) = info.playback_duration() {
-                durations.insert(blob.digest.clone(), duration);
+                let info: shrimply_media_info::FileInfo =
+                    shrimply_rpc::decode(&metadata).map_err(text)?;
+                if let Some(duration) = info.playback_duration() {
+                    durations.insert(blob.digest.clone(), duration);
+                }
+                self.media
+                    .lock()
+                    .expect("shared media indexes poisoned")
+                    .insert(blob.digest.clone(), blob);
             }
-            self.media
-                .lock()
-                .expect("shared media indexes poisoned")
-                .insert(blob.digest.clone(), blob);
         }
         if !durations.is_empty() {
             let duration = |asset: &Asset| {
                 crate::blob_digest(asset.path())
-                    .and_then(|digest| durations.get(digest))
+                    .and_then(|d| durations.get(d))
                     .copied()
             };
-            for item in after
-                .video_items_mut()
-                .filter(|item| item.uses_file_asset())
-            {
-                if let Some(duration) = duration(&item.file) {
-                    item.source_duration = duration;
+            for item in after.video_items_mut().filter(|i| i.uses_file_asset()) {
+                if let Some(d) = duration(&item.file) {
+                    item.source_duration = d;
                 }
             }
-            for item in after
-                .audio_items_mut()
-                .filter(|item| item.uses_file_asset())
-            {
-                if let Some(duration) = duration(&item.file) {
-                    item.source_duration = duration;
+            for item in after.audio_items_mut().filter(|i| i.uses_file_asset()) {
+                if let Some(d) = duration(&item.file) {
+                    item.source_duration = d;
                 }
             }
         }
         let changes = ProjectChanges::between(&head.project, &after).map_err(text)?;
-        let operation_digest = fingerprint::digest(&serde_json::to_vec(&changes).map_err(text)?);
+        if changes.is_empty() {
+            return Ok((head, rewrites));
+        }
+        let patch = serde_json::to_vec(&changes).map_err(text)?;
+        let operation_digest = fingerprint::digest(&patch);
         for _ in 0..4 {
             check_canceled(canceled)?;
             let candidate = changes
                 .apply(&head.project)
-                .map_err(|error| format!("revision conflict: {error}"))?;
+                .map_err(|e| format!("revision conflict: {e}"))?;
             let request = PublishRequest {
                 operation_id: operation,
                 operation_digest: operation_digest.clone(),
@@ -443,7 +475,7 @@ impl SharedWorkspace {
                 media: Vec::new(),
                 label: label.into(),
             };
-            match client.publish(id, &request) {
+            match client.publish(self.link.target, &request, &patch) {
                 Ok(receipt) => {
                     register_sources(&head.project, &candidate);
                     return Ok((
@@ -460,10 +492,23 @@ impl SharedWorkspace {
                     if !rebase {
                         return Err("The project changed while syncing media. Retrying.".into());
                     }
-                    head = self.get(client)?;
+                    head = client
+                        .sync(
+                            self.link.target,
+                            &crate::SyncRequest {
+                                incremental: true,
+                                revision: head.revision,
+                                presence: None,
+                                participants: Vec::new(),
+                            },
+                            &head.project,
+                        )
+                        .map_err(text)?
+                        .version
+                        .ok_or("revision conflict: shared branch changed")?;
                 }
                 Err(error) => {
-                    if let Ok(Some(receipt)) = client.receipt(id, operation) {
+                    if let Ok(Some(receipt)) = client.receipt(self.link.target, operation) {
                         return Ok((recover(&head.project, receipt.revision)?, rewrites));
                     }
                     return Err(text(error));
@@ -474,58 +519,123 @@ impl SharedWorkspace {
     }
 }
 
-fn check_canceled(canceled: &std::sync::atomic::AtomicBool) -> Result<(), String> {
-    if canceled.load(std::sync::atomic::Ordering::Acquire) {
+fn check_canceled(canceled: &AtomicBool) -> Result<(), String> {
+    if canceled.load(Ordering::Acquire) {
         return Err("Project edit was canceled before publication".into());
     }
     Ok(())
 }
 
-pub(super) fn bind_asset(
-    asset: &mut Asset,
+async fn capture_http_asset(
     client: &ProjectClient,
     project: Uuid,
-    blob: MediaBlob,
     cache: &MediaCache,
-) {
-    let digest = blob.digest.clone();
-    let metadata = client.clone();
-    asset.bind_metadata(move || metadata.blob_metadata(project, &digest).map_err(text));
-    let client = client.clone();
-    let cache = cache.clone();
-    asset.bind_reader(blob.length, move || {
-        let reader = client
-            .open_media(project, blob.clone(), cache.clone())
-            .map_err(io::Error::other)?;
-        Ok(Box::new(reader))
-    });
+    url: &str,
+) -> Result<Asset, String> {
+    let deadline = Instant::now() + Duration::from_secs(25 * 60);
+    let blob = loop {
+        let response = client
+            .resolve_http_asset(project, url, "")
+            .await
+            .map_err(text)?;
+        if let Some(blob) = response.blob {
+            break blob;
+        }
+        if let Some(lease) = response.lease {
+            break fetch_http_asset(client, project, url, &lease).await?;
+        }
+        if Instant::now() >= deadline {
+            return Err("The project server timed out waiting for the HTTP asset capture".into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    http_asset(client, project, url, blob, cache)
 }
 
-fn prepare_uploads(
-    directory: &Path,
-    project: &mut Project,
-) -> Result<(Vec<(PathBuf, MediaBlob)>, MediaRewrites), String> {
-    for clip in project.video_items() {
-        use shrimply_project_document::project::VideoItemContent;
-        match &clip.content {
-            VideoItemContent::Ebi(_) if clip.project_text_path().is_none() => {
-                return Err(format!(
-                    "Shared source projects require project-owned Ebi files. Import {} into the project",
-                    clip.file.path().display()
-                ));
+async fn fetch_http_asset(
+    client: &ProjectClient,
+    project: Uuid,
+    url: &str,
+    lease: &str,
+) -> Result<Blob, String> {
+    let renew = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            if matches!(client.resolve_http_asset(project, url, lease).await, Ok(r) if r.lease.is_none())
+            {
+                return;
             }
-            VideoItemContent::Manim(_) | VideoItemContent::Blender(_) => {
-                return Err(format!(
-                    "Shared source projects require a media export before importing {}",
-                    clip.file.path().display()
-                ));
-            }
-            _ => {}
         }
+    };
+    let capture = async {
+        let dir = tokio::task::spawn_blocking(crate::staging_directory)
+            .await
+            .map_err(text)??;
+        let path = dir.path().join("capture");
+        let mut file = tokio::fs::File::create(&path).await.map_err(text)?;
+        remote::copy_once(url, &mut file).await?;
+        drop(file);
+        let source = reqwest::Url::parse(url).map_err(text)?;
+        let filename = Path::new(source.path())
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        let blob = client
+            .upload_named_file(project, &path, filename)
+            .await
+            .map_err(text)?;
+        client
+            .blob_metadata(project, &blob.digest)
+            .await
+            .map_err(text)?;
+        client
+            .finish_http_asset(project, url, lease, Some(blob.digest))
+            .await
+            .map_err(text)?
+            .blob
+            .ok_or_else(|| "The project server did not confirm the HTTP asset".to_string())
+    };
+    tokio::pin!(capture);
+    let result = tokio::select! {
+        result = &mut capture => result,
+        () = renew => capture.await,
+    };
+    if result.is_err() {
+        let _ = client.finish_http_asset(project, url, lease, None).await;
     }
-    let mut rewrites = MediaRewrites::new();
-    let mut sources = BTreeMap::<PathBuf, MediaBlob>::new();
-    let mut result = Ok(());
+    result
+}
+
+fn http_asset(
+    client: &ProjectClient,
+    project: Uuid,
+    url: &str,
+    blob: Blob,
+    cache: &MediaCache,
+) -> Result<Asset, String> {
+    let url = reqwest::Url::parse(url).map_err(text)?;
+    let blob = MediaBlob {
+        digest: blob.digest,
+        length: blob.length,
+    };
+    let mut asset = Asset::new(blob.reference_path(Path::new(url.path())));
+    client.bind_asset(&mut asset, project, blob, cache);
+    Ok(asset)
+}
+
+struct StagedUploads {
+    staging: Option<tempfile::TempDir>,
+    uploads: Vec<(PathBuf, MediaBlob)>,
+    rewrites: MediaRewrites,
+}
+
+fn prepare_uploads(project: &mut Project) -> Result<StagedUploads, String> {
+    project.validate_shared()?;
+    let (mut staging, mut rewrites, mut sources, mut result) = (
+        None::<tempfile::TempDir>,
+        MediaRewrites::new(),
+        BTreeMap::<PathBuf, MediaBlob>::new(),
+        Ok(()),
+    );
     project.visit_assets_mut(|asset| {
         if result.is_err()
             || asset.path().as_os_str().is_empty()
@@ -534,10 +644,16 @@ fn prepare_uploads(
             return;
         }
         let source = asset.path().to_path_buf();
-        let blob = sources
-            .get(&source)
-            .cloned()
-            .map_or_else(|| stage_media(directory, asset), Ok);
+        let blob = match sources.get(&source).cloned() {
+            Some(blob) => Ok(blob),
+            None => (|| {
+                let directory = match &staging {
+                    Some(dir) => dir.path(),
+                    None => staging.insert(crate::staging_directory()?).path(),
+                };
+                stage_media(directory, asset)
+            })(),
+        };
         match blob {
             Ok(blob) => {
                 let reference = blob.reference_path(&source);
@@ -551,27 +667,24 @@ fn prepare_uploads(
     result?;
     project.bind_project_files();
     let mut seen = BTreeSet::new();
-    Ok((
-        sources
+    Ok(StagedUploads {
+        staging,
+        uploads: sources
             .into_iter()
-            .filter(|(_, blob)| seen.insert(blob.digest.clone()))
+            .filter(|(_, b)| seen.insert(b.digest.clone()))
             .collect(),
         rewrites,
-    ))
+    })
 }
 
 fn stage_media(directory: &Path, asset: &Asset) -> Result<MediaBlob, String> {
     let snapshot = asset.snapshot()?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(text)?;
-    let (length, digest) = snapshot.copy_verified(&mut temporary)?;
-    let destination = directory.join(&digest);
-    if !destination.is_file() {
-        temporary.as_file().sync_all().map_err(text)?;
-        temporary.persist_noclobber(destination).map_err(text)?;
+    let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(text)?;
+    let (length, digest) = snapshot.copy_verified(&mut temp)?;
+    let dest = directory.join(&digest);
+    if !dest.is_file() {
+        temp.as_file().sync_all().map_err(text)?;
+        temp.persist_noclobber(dest).map_err(text)?;
     }
     Ok(MediaBlob { length, digest })
-}
-
-fn text(error: impl std::fmt::Display) -> String {
-    error.to_string()
 }

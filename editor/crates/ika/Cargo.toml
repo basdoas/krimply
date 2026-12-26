@@ -5,29 +5,34 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [features]
+webgl = ["ika-wgpu/webgl"]
 animation = ["dep:ika-animation"]
+asciinema = ["dep:avt", "dep:serde", "dep:serde_json", "dep:panko", "dep:panko-core", "fonts"]
+asciinema-render = ["asciinema", "draw", "scene", "ika-fonts/system", "portable-text", "dep:shrimply-resource-pipeline"]
 compositing = ["dep:ika-compositing"]
-draw = ["dep:ika-2d"]
+draw = ["dep:ika-2d", "dep:panko"]
 draw-svg = ["draw", "ika-2d/svg"]
 fonts = ["dep:ika-fonts"]
-portable-text = ["fonts", "ika-fonts/system", "image", "scene", "dep:panko"]
+portable-text = ["dep:ab_glyph_rasterizer", "dep:objc2-app-kit", "dep:objc2-core-text", "dep:objc2-core-graphics", "dep:objc2-core-foundation", "fonts", "ika-fonts/system", "image", "scene", "draw", "dep:panko", "dep:shrimply-resource-pipeline"]
 gpu = ["dep:ika-wgpu"]
 icons = ["dep:ika-icons"]
 icon-draw = ["icons", "draw-svg", "scene", "dep:usvg", "dep:panko", "dep:shrimply-resource-pipeline"]
 image = ["dep:ika-image"]
 image-codecs = ["image", "ika-image/codecs"]
-media = ["svg-native-text", "dep:panko-geometry", "dep:shrimply-resource-pipeline"]
+media = ["svg", "dep:panko-geometry", "dep:shrimply-resource-pipeline"]
 svg-paint = ["draw-svg", "scene", "dep:usvg", "dep:panko"]
-svg = ["svg-paint", "image", "ika-image/codecs", "dep:svgtypes"]
-svg-native-text = ["svg", "fonts", "ika-fonts/native", "dep:quick-xml", "dep:pango"]
+svg = ["svg-paint", "image", "ika-image/codecs", "dep:svgtypes", "fonts", "ika-fonts/system", "dep:quick-xml"]
 layout = ["dep:ika-layout"]
-loading = ["draw", "fonts", "ika-fonts/system", "scene", "dep:panko"]
 overlay = ["icon-draw", "fonts", "ika-fonts/system", "dep:lyon_path", "dep:panko-geometry"]
-scene = ["gpu", "ika-wgpu/scene", "dep:wgpu"]
+scene = ["draw", "gpu", "ika-wgpu/scene", "dep:wgpu"]
 video = ["dep:ika-video"]
 
 [dependencies]
+avt = { version = "0.18", optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, optional = true }
 panko = { workspace = true, optional = true }
+panko-core = { workspace = true, optional = true }
 panko-geometry = { workspace = true, optional = true }
 shrimply-resource-pipeline = { workspace = true, optional = true }
 ika-animation = { path = "crates/ika-animation", optional = true }
@@ -38,7 +43,6 @@ ika-wgpu = { path = "crates/ika-wgpu", optional = true }
 usvg = { workspace = true, optional = true }
 svgtypes = { version = "0.16", optional = true }
 quick-xml = { workspace = true, optional = true }
-pango = { workspace = true, optional = true }
 lyon_path = { version = "1", optional = true }
 ika-icons = { path = "../ika-icons", optional = true }
 ika-image = { path = "crates/ika-image", optional = true }
@@ -48,8 +52,17 @@ ika-video = { path = "crates/ika-video", optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"], optional = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+ab_glyph_rasterizer = { version = "0.1", optional = true }
+
 [target.'cfg(windows)'.dependencies]
 wgpu = { workspace = true, features = ["dx12", "vulkan"], optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 wgpu = { workspace = true, features = ["metal"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { workspace = true, optional = true, features = ["NSFont", "NSFontDescriptor", "objc2-core-text", "objc2-core-foundation"] }
+objc2-core-graphics = { workspace = true, optional = true }
+objc2-core-foundation = { version = "0.3", optional = true }
+objc2-core-text = { version = "0.3", default-features = false, features = ["CTFont", "CTFontDescriptor", "objc2-core-graphics"], optional = true }

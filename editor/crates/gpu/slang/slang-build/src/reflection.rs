@@ -32,71 +32,6 @@ struct StructOptions {
     native: bool,
 }
 
-pub fn generate_module(
-    module: &str,
-    spirv_filename: &str,
-    reflection: &Value,
-    abi_reflection: &[u8],
-) -> String {
-    let module = rust_identifier(module);
-    assert_eq!(
-        spirv_filename,
-        format!("{module}.spv"),
-        "SPIR-V artifact must be the module filename under OUT_DIR"
-    );
-    let parameters = reflection
-        .get("parameters")
-        .and_then(Value::as_array)
-        .expect("Slang reflection has no parameters array");
-    let entry_points = reflection
-        .get("entryPoints")
-        .and_then(Value::as_array)
-        .expect("Slang reflection has no entryPoints array");
-
-    let abi = parse_abi(abi_reflection);
-    let mut output = format!("pub mod {module} {{\n");
-    generate_enums(&abi.enums, &abi.rust_types, &mut output);
-    let mut generated_structs = HashSet::new();
-    for parameter in parameters {
-        let ty = required(parameter, "type");
-        let element = match required_string(ty, "kind") {
-            "constantBuffer" => Some(required(ty, "elementType")),
-            "resource"
-                if ty.get("baseShape").and_then(Value::as_str) == Some("structuredBuffer") =>
-            {
-                ty.get("resultType")
-                    .filter(|result| required_string(result, "kind") == "struct")
-            }
-            _ => None,
-        };
-        if let Some(element) = element {
-            let size = ty
-                .get("elementVarLayout")
-                .and_then(|layout| layout.get("binding"))
-                .map(|binding| required_usize(binding, "size"))
-                .unwrap_or_else(|| reflected_struct_size(element));
-            generate_structs(
-                element,
-                size,
-                &abi,
-                StructOptions {
-                    alignment_override: Some(CONSTANT_BUFFER_ALIGNMENT),
-                    native: false,
-                },
-                &mut generated_structs,
-                &mut output,
-            );
-        }
-    }
-
-    generate_descriptors(parameters, &mut output);
-    generate_entry_points(entry_points, &mut output);
-    output.push_str(&format!(
-        "    pub static SPIRV_BYTES: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{spirv_filename}\"));\n}}\n"
-    ));
-    output
-}
-
 pub fn generate_abi(reflection: &Value, abi_reflection: &[u8]) -> String {
     let entry_points = reflection
         .get("entryPoints")
@@ -104,7 +39,7 @@ pub fn generate_abi(reflection: &Value, abi_reflection: &[u8]) -> String {
         .expect("Slang reflection has no entryPoints array");
     let abi = parse_abi(abi_reflection);
     let mut output = String::from("// @generated from Slang host reflection.\n");
-    generate_enums(&abi.enums, &abi.rust_types, &mut output);
+    generate_enums(&abi.enums, &abi.rust_types, true, &mut output);
     let mut generated_structs = HashSet::new();
     for entry_point in entry_points {
         for parameter in required(entry_point, "parameters")
@@ -131,199 +66,6 @@ pub fn generate_abi(reflection: &Value, abi_reflection: &[u8]) -> String {
     output
 }
 
-pub fn generate_metal_module(
-    module: &str,
-    metal_filename: &str,
-    reflection: &[u8],
-    rust_types: &[(&str, &str)],
-) -> String {
-    let module = rust_identifier(module);
-    assert_eq!(
-        std::path::Path::new(metal_filename)
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str),
-        Some(metal_filename),
-        "Metal artifact must be a filename under OUT_DIR"
-    );
-    assert!(
-        metal_filename.ends_with(".metal"),
-        "Metal artifact must have a .metal extension"
-    );
-    let reflection: Value = serde_json::from_slice(reflection)
-        .unwrap_or_else(|error| panic!("parse Slang Metal reflection: {error}"));
-    let parameters = reflection
-        .get("parameters")
-        .and_then(Value::as_array)
-        .expect("Slang Metal reflection has no parameters array");
-    let entry_points = reflection
-        .get("entryPoints")
-        .and_then(Value::as_array)
-        .expect("Slang Metal reflection has no entryPoints array");
-
-    let rust_types = rust_types.iter().copied().collect::<HashMap<_, _>>();
-    let mut output = format!(
-        "pub mod {module} {{\n    pub const METAL_SOURCE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/{metal_filename}\"));\n"
-    );
-    let mut generated_layouts = HashSet::new();
-    for parameter in parameters {
-        let name = required_string(parameter, "name");
-        rust_identifier(name);
-        let binding = required(parameter, "binding");
-        validate_metal_binding(parameter, required_string(binding, "kind"));
-        output.push_str(&format!(
-            "    pub const {}_BINDING: usize = {};\n",
-            screaming_snake(name),
-            required_usize(binding, "index")
-        ));
-        let ty = required(parameter, "type");
-        if ty.get("baseShape").and_then(Value::as_str) == Some("structuredBuffer") {
-            let element = required(ty, "resultType");
-            let size = metal_uniform_size(element);
-            output.push_str(&format!(
-                "    pub const {}_ELEMENT_SIZE: usize = {size};\n",
-                screaming_snake(name)
-            ));
-            generate_metal_layout_assertions(
-                element,
-                &rust_types,
-                &mut generated_layouts,
-                &mut output,
-            );
-        } else if required_string(ty, "kind") == "constantBuffer" {
-            let element = required(ty, "elementType");
-            let size = metal_uniform_size(element);
-            output.push_str(&format!(
-                "    pub const {}_ELEMENT_SIZE: usize = {size};\n",
-                screaming_snake(name)
-            ));
-            generate_metal_layout_assertions(
-                element,
-                &rust_types,
-                &mut generated_layouts,
-                &mut output,
-            );
-        }
-    }
-    for entry in entry_points {
-        let name = required_string(entry, "name");
-        rust_identifier(name);
-        let constant = screaming_snake(name);
-        let stage = required_string(entry, "stage");
-        assert!(
-            matches!(stage, "compute" | "vertex" | "fragment"),
-            "unsupported Metal shader stage `{stage}`"
-        );
-        output.push_str(&format!(
-            "    pub const {constant}_ENTRY_POINT: &str = {name:?};\n"
-        ));
-        if stage == "compute" {
-            let group = required(entry, "threadGroupSize")
-                .as_array()
-                .expect("Metal compute entry has no thread group size");
-            assert_eq!(group.len(), 3, "Metal compute thread group must be 3D");
-            output.push_str(&format!(
-                "    pub const {constant}_THREAD_GROUP: [usize; 3] = [{}, {}, {}];\n",
-                group[0].as_u64().expect("Metal thread group x"),
-                group[1].as_u64().expect("Metal thread group y"),
-                group[2].as_u64().expect("Metal thread group z")
-            ));
-        }
-    }
-    output.push_str("}\n");
-    output
-}
-
-fn generate_metal_layout_assertions(
-    layout: &Value,
-    rust_types: &HashMap<&str, &str>,
-    generated: &mut HashSet<String>,
-    output: &mut String,
-) {
-    match required_string(layout, "kind") {
-        "array" => generate_metal_layout_assertions(
-            required(layout, "elementType"),
-            rust_types,
-            generated,
-            output,
-        ),
-        "struct" => {
-            let name = required_string(layout, "name");
-            if !generated.insert(name.to_owned()) {
-                return;
-            }
-            for field in required(layout, "fields")
-                .as_array()
-                .expect("reflected Metal struct has no fields")
-            {
-                generate_metal_layout_assertions(
-                    required(field, "type"),
-                    rust_types,
-                    generated,
-                    output,
-                );
-            }
-            let Some(rust_type) = rust_types.get(name) else {
-                return;
-            };
-            output.push_str(&format!(
-                "    const _: () = {{\n        assert!(::std::mem::size_of::<{rust_type}>() == {});\n",
-                metal_uniform_size(layout)
-            ));
-            for field in required(layout, "fields")
-                .as_array()
-                .expect("reflected Metal struct has no fields")
-            {
-                let field_name = rust_identifier(required_string(field, "name"));
-                output.push_str(&format!(
-                    "        assert!(::std::mem::offset_of!({rust_type}, {field_name}) == {});\n",
-                    required_usize(required(field, "binding"), "offset")
-                ));
-            }
-            output.push_str("    };\n");
-        }
-        _ => {}
-    }
-}
-
-fn metal_uniform_size(layout: &Value) -> usize {
-    required(layout, "sizes")
-        .as_array()
-        .expect("reflected Metal type has no sizes")
-        .iter()
-        .find(|size| required_string(size, "kind") == "uniform")
-        .map(|size| required_usize(size, "value"))
-        .expect("reflected Metal type has no uniform size")
-}
-
-fn validate_metal_binding(parameter: &Value, kind: &str) {
-    let ty = required(parameter, "type");
-    let type_kind = required_string(ty, "kind");
-    let valid = match kind {
-        "constantBuffer" => {
-            type_kind == "constantBuffer"
-                || type_kind == "resource"
-                    && matches!(
-                        ty.get("baseShape").and_then(Value::as_str),
-                        Some("structuredBuffer" | "accelerationStructure")
-                    )
-        }
-        "shaderResource" => {
-            type_kind == "resource"
-                && matches!(
-                    ty.get("baseShape").and_then(Value::as_str),
-                    Some("texture1D" | "texture2D" | "texture3D" | "textureCube")
-                )
-        }
-        "samplerState" => type_kind == "samplerState",
-        _ => false,
-    };
-    assert!(
-        valid,
-        "unsupported Metal binding `{kind}` for `{}`",
-        required_string(parameter, "name")
-    );
-}
-
 fn parse_abi(reflection: &[u8]) -> AbiReflection<'_> {
     let reflection = std::str::from_utf8(reflection).expect("Slang ABI reflection must be UTF-8");
     let mut enums = Vec::<ReflectedEnum>::new();
@@ -333,6 +75,9 @@ fn parse_abi(reflection: &[u8]) -> AbiReflection<'_> {
     for line in reflection.lines() {
         let mut columns = line.split('\t');
         let kind = columns.next().expect("ABI declaration kind");
+        if kind.starts_with("webgpu-") {
+            continue;
+        }
         if kind == "rust-type" {
             let slang = rust_identifier(columns.next().expect("Slang type name"));
             let rust = columns.next().expect("Rust type name");
@@ -430,6 +175,7 @@ fn parse_abi(reflection: &[u8]) -> AbiReflection<'_> {
 fn generate_enums(
     enums: &[ReflectedEnum<'_>],
     rust_types: &HashMap<&str, &str>,
+    with_serde: bool,
     output: &mut String,
 ) {
     for reflected in enums {
@@ -462,9 +208,15 @@ fn generate_enums(
             output.push_str("    };\n");
             continue;
         }
-        output.push_str(&format!(
-            "    #[repr({rust_representation})]\n    #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]\n    #[serde(rename_all = \"snake_case\")]\n    pub enum {name} {{\n"
-        ));
+        if with_serde {
+            output.push_str(&format!(
+                "    #[repr({rust_representation})]\n    #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]\n    #[serde(rename_all = \"snake_case\")]\n    pub enum {name} {{\n"
+            ));
+        } else {
+            output.push_str(&format!(
+                "    #[repr({rust_representation})]\n    #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]\n    pub enum {name} {{\n"
+            ));
+        }
         for (index, (variant, value)) in reflected.variants.iter().enumerate() {
             if index == 0 {
                 output.push_str("        #[default]\n");
@@ -472,61 +224,14 @@ fn generate_enums(
             output.push_str(&format!("        {variant} = {value},\n"));
         }
         output.push_str("    }\n");
-    }
-}
-
-fn generate_descriptors(parameters: &[Value], output: &mut String) {
-    output.push_str(
-        "    #[derive(Clone, Copy, Debug, Eq, PartialEq)]\n    pub enum DescriptorKind {\n        UniformBuffer,\n        SampledImage,\n        Sampler,\n        AccelerationStructure,\n        StorageImage,\n        StorageBuffer,\n    }\n    #[derive(Clone, Copy, Debug, Eq, PartialEq)]\n    pub struct Descriptor {\n        pub binding: u32,\n        pub set: u32,\n        pub kind: DescriptorKind,\n    }\n",
-    );
-    let mut descriptors = String::from("    pub const DESCRIPTORS: &[Descriptor] = &[\n");
-    for parameter in parameters {
-        let Some(binding) = parameter.get("binding") else {
-            continue;
-        };
-        if required_string(binding, "kind") != "descriptorTableSlot" {
-            continue;
+        output.push_str(&format!(
+            "    impl {name} {{\n        pub fn from_raw(value: {rust_representation}) -> Self {{\n            match value {{\n"
+        ));
+        for (variant, value) in &reflected.variants {
+            output.push_str(&format!("                {value} => Self::{variant},\n"));
         }
-        let name = screaming_snake(required_string(parameter, "name"));
-        let index = required_usize(binding, "index");
-        let set = binding.get("space").map_or(0, |space| {
-            space
-                .as_u64()
-                .expect("Slang descriptor space must be an integer") as usize
-        });
         output.push_str(&format!(
-            "    pub const {name}_BINDING: u32 = {index};\n    pub const {name}_DESCRIPTOR_SET: u32 = {set};\n"
-        ));
-        let ty = required(parameter, "type");
-        let kind = match required_string(ty, "kind") {
-            "constantBuffer" => "UniformBuffer",
-            "samplerState" => "Sampler",
-            "resource" => match required_string(ty, "baseShape") {
-                "accelerationStructure" => "AccelerationStructure",
-                "structuredBuffer" => "StorageBuffer",
-                "texture2D" if ty.get("access").and_then(Value::as_str) == Some("readWrite") => {
-                    "StorageImage"
-                }
-                "texture2D" => "SampledImage",
-                shape => panic!("unsupported reflected descriptor resource `{shape}`"),
-            },
-            kind => panic!("unsupported reflected descriptor type `{kind}`"),
-        };
-        descriptors.push_str(&format!(
-            "        Descriptor {{ binding: {index}, set: {set}, kind: DescriptorKind::{kind} }},\n"
-        ));
-    }
-    descriptors.push_str("    ];\n");
-    output.push_str(&descriptors);
-}
-
-fn generate_entry_points(entry_points: &[Value], output: &mut String) {
-    for entry_point in entry_points {
-        let name = required_string(entry_point, "name");
-        rust_identifier(name);
-        output.push_str(&format!(
-            "    pub const {}_ENTRY_POINT: &::std::ffi::CStr = c\"{name}\";\n",
-            screaming_snake(name)
+            "                other => panic!(\"invalid {name} value {{other}}\"),\n            }}\n        }}\n    }}\n"
         ));
     }
 }
@@ -588,7 +293,7 @@ fn generate_struct(
                 abi.enum_fields
                     .get(name)
                     .and_then(|fields| fields.get(field_name))
-                    .map(|name| (*name).to_owned())
+                    .map(|en| abi.rust_types.get(en).copied().unwrap_or(en).to_owned())
             })
             .unwrap_or_else(|| {
                 reflected_rust_type(required(field, "type"), field_size, &abi.rust_types)
@@ -740,12 +445,18 @@ fn reflected_rust_type(ty: &Value, size: usize, rust_types: &HashMap<&str, &str>
             let scalar = reflected_scalar(required(ty, "elementType"));
             let rows = required_usize(ty, "rowCount");
             let columns = required_usize(ty, "columnCount");
-            assert_eq!(
-                size,
-                scalar.1 * rows * columns,
-                "padded matrices are not supported"
-            );
-            format!("[{}; {}]", scalar.0, rows * columns)
+            if size == scalar.1 * rows * columns {
+                format!("[{}; {}]", scalar.0, rows * columns)
+            } else if let Some(stride) = ty.get("matrixLayoutMode").map(|_| size / columns)
+                && stride * columns == size
+                && stride.is_multiple_of(scalar.1)
+            {
+                format!("[[{}; {}]; {columns}]", scalar.0, stride / scalar.1)
+            } else if size.is_multiple_of(scalar.1) {
+                format!("[{}; {}]", scalar.0, size / scalar.1)
+            } else {
+                panic!("padded matrices of size {size} are not supported")
+            }
         }
         "struct" => {
             let name = rust_identifier(required_string(ty, "name"));
@@ -877,92 +588,585 @@ fn screaming_snake(identifier: &str) -> String {
     output
 }
 
-/// Generate WebGPU resource bindings, uniform layouts, and stage interfaces.
-pub fn generate_webgpu(abi: &[u8], reflection: &[u8]) -> String {
+/// Generate a complete typed Rust module for a WGSL shader:
+/// - `WGSL` source constant
+/// - `#[repr(C)]` enums and structs with exact WGSL layout assertions & `as_bytes()`
+/// - `BINDINGS` metadata + per-binding `GROUP` / `BINDING` constants
+/// - `KERNELS` compute entry metadata (entry name, workgroup size, flattened uniform field table)
+/// - vertex varying input locations
+pub fn generate_wgpu_module(
+    module: &str,
+    wgsl_filename: &str,
+    abi: &[u8],
+    reflection: &[u8],
+) -> String {
+    generate_wgpu_module_with_types(module, wgsl_filename, abi, reflection, None)
+}
+
+pub fn generate_wgpu_module_with_types(
+    module: &str,
+    wgsl_filename: &str,
+    abi: &[u8],
+    reflection: &[u8],
+    shared_types: Option<&str>,
+) -> String {
     use std::fmt::Write;
 
-    let mut output = String::new();
-    for line in std::str::from_utf8(abi)
-        .expect("Slang WebGPU ABI must be UTF-8")
-        .lines()
-    {
-        let fields = line.split('\t').collect::<Vec<_>>();
-        match fields.as_slice() {
-            ["enum", name, representation, variant, value] => {
-                let name = screaming_snake(name);
-                let variant = screaming_snake(variant);
-                let ty = match *representation {
-                    "uint32" => "u32",
-                    "int32" => "i32",
-                    "uint8" => "u8",
-                    _ => panic!("Unsupported reflected enum representation {representation}"),
-                };
-                writeln!(output, "pub const {name}_{variant}: {ty} = {value};").unwrap();
+    let module = rust_identifier(module);
+    let layout: Value = serde_json::from_slice(reflection).expect("Slang WGSL reflection JSON");
+    let parameters = layout
+        .get("parameters")
+        .and_then(Value::as_array)
+        .expect("Slang WGSL reflection has no parameters array");
+    let entry_points = layout
+        .get("entryPoints")
+        .and_then(Value::as_array)
+        .expect("Slang WGSL reflection has no entryPoints array");
+    let parsed_abi = parse_abi(abi);
+
+    let mut out = format!(
+        "#[allow(dead_code, clippy::too_many_arguments)]\npub mod {module} {{\n    pub const WGSL: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/{wgsl_filename}\"));\n"
+    );
+
+    generate_enums(&parsed_abi.enums, &parsed_abi.rust_types, false, &mut out);
+
+    let mut generated_structs = HashSet::new();
+    for parameter in parameters {
+        let ty = required(parameter, "type");
+        let element = match required_string(ty, "kind") {
+            "constantBuffer" => Some((required(ty, "elementType"), true)),
+            "resource"
+                if ty.get("baseShape").and_then(Value::as_str) == Some("structuredBuffer") =>
+            {
+                ty.get("resultType")
+                    .filter(|r| required_string(r, "kind") == "struct")
+                    .map(|r| (r, false))
             }
-            ["webgpu-binding", name, group, binding] => {
-                let name = screaming_snake(name);
-                writeln!(output, "pub const {name}_GROUP: u32 = {group};").unwrap();
-                writeln!(output, "pub const {name}_BINDING: u32 = {binding};").unwrap();
+            _ => None,
+        };
+        if let Some((element, is_cbuf)) = element {
+            let size = ty
+                .get("elementVarLayout")
+                .and_then(|l| l.get("binding"))
+                .and_then(|b| b.get("size"))
+                .and_then(Value::as_u64)
+                .map(|s| s as usize)
+                .or_else(|| reflected_uniform_size(element))
+                .unwrap_or_else(|| reflected_struct_size(element));
+            let alignment = reflected_uniform_alignment(element).unwrap_or(if is_cbuf {
+                CONSTANT_BUFFER_ALIGNMENT
+            } else {
+                4
+            });
+            generate_wgpu_structs(
+                element,
+                size,
+                alignment,
+                &parsed_abi,
+                &mut generated_structs,
+                &mut out,
+            );
+        }
+    }
+
+    // Binding metadata
+    if let Some(module) = shared_types {
+        writeln!(
+            out,
+            "    pub use super::{module}::{{BindingKind, BindingSpec, FieldSpec, KernelSpec}};"
+        )
+        .unwrap();
+    } else {
+        out.push_str(
+        "    #[repr(C)]\n    #[derive(Clone, Copy, Debug, Eq, PartialEq)]\n    pub enum BindingKind {\n        UniformBuffer,\n        StorageBuffer { read_only: bool },\n        Texture2d,\n        StorageTexture2d,\n        Sampler,\n        AccelerationStructure,\n    }\n    #[repr(C)]\n    #[derive(Clone, Copy, Debug, Eq, PartialEq)]\n    pub struct BindingSpec {\n        pub name: &'static str,\n        pub group: u32,\n        pub binding: u32,\n        pub kind: BindingKind,\n    }\n    #[repr(C)]\n    #[derive(Clone, Copy, Debug, Eq, PartialEq)]\n    pub struct FieldSpec {\n        pub name: &'static str,\n        pub offset: usize,\n        pub size: usize,\n        pub is_bool: bool,\n        pub is_unsigned: bool,\n        pub words: &'static [usize],\n    }\n    #[repr(C)]\n    #[derive(Clone, Copy, Debug, Eq, PartialEq)]\n    pub struct KernelSpec {\n        pub name: &'static str,\n        pub workgroup: [u32; 3],\n        pub uniform_binding: Option<u32>,\n        pub uniform_size: usize,\n        pub bindings: &'static [BindingSpec],\n        pub fields: &'static [FieldSpec],\n    }\n",
+    );
+        out.push_str(include_str!("field.rs"));
+    }
+    let mut binding_rows = String::from("    pub const BINDINGS: &[BindingSpec] = &[\n");
+    let mut uniform_fields_by_param: HashMap<&str, (usize, Vec<UniformFieldLayout>)> =
+        HashMap::new();
+    for parameter in parameters {
+        let Some(binding) = parameter.get("binding") else {
+            continue;
+        };
+        let bkind = required_string(binding, "kind");
+        if !matches!(
+            bkind,
+            "descriptorTableSlot"
+                | "constantBuffer"
+                | "shaderResource"
+                | "samplerState"
+                | "unorderedAccess"
+        ) {
+            continue;
+        }
+        let pname = required_string(parameter, "name");
+        let const_name = screaming_snake(pname);
+        let index = required_usize(binding, "index");
+        let group = binding.get("space").and_then(Value::as_u64).unwrap_or(0) as usize;
+        writeln!(out, "    pub const {const_name}_GROUP: u32 = {group};").unwrap();
+        writeln!(out, "    pub const {const_name}_BINDING: u32 = {index};").unwrap();
+        let ty = required(parameter, "type");
+        let kind_expr = wgpu_binding_kind_expr(ty);
+        if required_string(ty, "kind") == "constantBuffer" {
+            let elem = required(ty, "elementType");
+            let size = reflected_uniform_size(elem).unwrap_or_else(|| reflected_struct_size(elem));
+            let mut fields = Vec::new();
+            collect_flat_fields(elem, "", 0, size, &mut fields);
+            uniform_fields_by_param.insert(pname, (size, fields));
+        }
+        writeln!(
+            binding_rows,
+            "        BindingSpec {{ name: {pname:?}, group: {group}, binding: {index}, kind: {kind_expr} }},"
+        )
+        .unwrap();
+    }
+    binding_rows.push_str("    ];\n");
+    out.push_str(&binding_rows);
+
+    // Emit flat uniform tables for global constant buffers (when present)
+    for (pname, (size, fields)) in &uniform_fields_by_param {
+        let cname = screaming_snake(pname);
+        writeln!(out, "    pub const {cname}_SIZE: usize = {size};").unwrap();
+        writeln!(out, "    pub const {cname}_FIELDS: &[FieldSpec] = &[").unwrap();
+        write_fields(&mut out, fields);
+        out.push_str("    ];\n");
+    }
+
+    // Entry points + compute kernels
+    let mut kernel_rows = String::from("    pub const KERNELS: &[KernelSpec] = &[\n");
+    for entry in entry_points {
+        let ename = required_string(entry, "name");
+        rust_identifier(ename);
+        let cname = screaming_snake(ename);
+        let stage = required_string(entry, "stage");
+        writeln!(out, "    pub const {cname}_ENTRY: &str = {ename:?};").unwrap();
+        if stage == "compute" {
+            let group = required(entry, "threadGroupSize")
+                .as_array()
+                .expect("WGSL compute entry missing threadGroupSize");
+            let [x, y, z] = [
+                group[0].as_u64().expect("wg x"),
+                group[1].as_u64().expect("wg y"),
+                group[2].as_u64().expect("wg z"),
+            ];
+            writeln!(
+                out,
+                "    pub const {cname}_WORKGROUP: [u32; 3] = [{x}, {y}, {z}];"
+            )
+            .unwrap();
+            let mut ep_fields = Vec::new();
+            let mut ep_bindings = Vec::new();
+            let mut ep_size = 0usize;
+            if let Some(params) = entry.get("parameters").and_then(Value::as_array) {
+                for p in params {
+                    let Some(b) = p.get("binding") else {
+                        continue;
+                    };
+                    match b.get("kind").and_then(Value::as_str) {
+                        Some("uniform") => {
+                            let offset = required_usize(b, "offset");
+                            let size = required_usize(b, "size");
+                            ep_size = ep_size.max(offset + size);
+                            collect_flat_fields(
+                                required(p, "type"),
+                                required_string(p, "name"),
+                                offset,
+                                size,
+                                &mut ep_fields,
+                            );
+                        }
+                        Some(
+                            "descriptorTableSlot"
+                            | "constantBuffer"
+                            | "shaderResource"
+                            | "samplerState"
+                            | "unorderedAccess",
+                        ) => {
+                            let pname = required_string(p, "name");
+                            let index = required_usize(b, "index");
+                            let space =
+                                b.get("space").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let kind_expr = wgpu_binding_kind_expr(required(p, "type"));
+                            ep_bindings.push((pname, space, index, kind_expr));
+                        }
+                        _ => {}
+                    }
+                }
             }
-            ["webgpu-layout", name, size] => {
-                let name = screaming_snake(name);
-                writeln!(output, "pub const {name}_SIZE: usize = {size};").unwrap();
-            }
-            ["webgpu-field", name, field, offset, size] => {
-                let name = screaming_snake(name);
-                let field = screaming_snake(field);
-                writeln!(output, "pub const {name}_{field}_OFFSET: usize = {offset};").unwrap();
-                writeln!(output, "pub const {name}_{field}_SIZE: usize = {size};").unwrap();
-            }
-            ["webgpu-entry", name] => {
-                let symbol = screaming_snake(name);
-                writeln!(output, "pub const {symbol}_ENTRY: &str = {name:?};").unwrap();
-            }
-            ["webgpu-workgroup", name, x, y, z] => {
-                let symbol = screaming_snake(name);
+            let uniform_binding = if ep_size > 0 {
+                entry
+                    .get("scope")
+                    .filter(|s| s.get("kind").and_then(Value::as_str) == Some("constantBuffer"))
+                    .and_then(|s| s.get("binding"))
+                    .and_then(|b| b.get("index"))
+                    .and_then(Value::as_u64)
+                    .map(|idx| idx as u32)
+            } else {
+                None
+            };
+            let ep_aligned_size = ep_size.next_multiple_of(16);
+            let bindings_const = format!("{cname}_BINDINGS");
+            writeln!(out, "    pub const {bindings_const}: &[BindingSpec] = &[").unwrap();
+            for (pname, space, index, kind_expr) in &ep_bindings {
                 writeln!(
-                    output,
-                    "pub const {symbol}_WORKGROUP: [u32; 3] = [{x}, {y}, {z}];"
+                    out,
+                    "        BindingSpec {{ name: {pname:?}, group: {space}, binding: {index}, kind: {kind_expr} }},"
                 )
                 .unwrap();
+            }
+            out.push_str("    ];\n");
+            let fields_const = format!("{cname}_FIELDS");
+            writeln!(out, "    pub const {fields_const}: &[FieldSpec] = &[").unwrap();
+            write_fields(&mut out, &ep_fields);
+            out.push_str("    ];\n");
+            writeln!(
+                kernel_rows,
+                "        KernelSpec {{ name: {ename:?}, workgroup: [{x}, {y}, {z}], uniform_binding: {uniform_binding:?}, uniform_size: {ep_aligned_size}, bindings: {bindings_const}, fields: {fields_const} }},"
+            )
+            .unwrap();
+        } else if stage == "vertex" {
+            for parameter in required(entry, "parameters")
+                .as_array()
+                .expect("WGSL vertex parameters")
+            {
+                let binding = &parameter["binding"];
+                if binding["kind"] != "varyingInput" {
+                    continue;
+                }
+                let fields = parameter["type"]["fields"].as_array();
+                let base = fields.map_or(0, |_| required_usize(binding, "index"));
+                for field in fields.map_or(std::slice::from_ref(parameter), Vec::as_slice) {
+                    if field["semanticName"]
+                        .as_str()
+                        .is_some_and(|semantic| semantic.starts_with("SV_"))
+                    {
+                        continue;
+                    }
+                    let location = base + required_usize(&field["binding"], "index");
+                    let field_name = screaming_snake(required_string(field, "name"));
+                    writeln!(
+                        out,
+                        "    pub const {cname}_INPUT_{field_name}: u32 = {location};"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    kernel_rows.push_str("    ];\n");
+    out.push_str(&kernel_rows);
+
+    out.push_str("}\n");
+    out
+}
+
+fn reflected_uniform_size(layout: &Value) -> Option<usize> {
+    layout
+        .get("sizes")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|s| s.get("kind").and_then(Value::as_str) == Some("uniform"))
+        .and_then(|s| s.get("value").or_else(|| s.get("size")))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+}
+
+fn reflected_uniform_alignment(layout: &Value) -> Option<usize> {
+    layout
+        .get("sizes")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|s| s.get("kind").and_then(Value::as_str) == Some("uniform"))
+        .and_then(|s| s.get("alignment"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+}
+
+fn wgpu_binding_kind_expr(ty: &Value) -> &'static str {
+    match required_string(ty, "kind") {
+        "constantBuffer" => "BindingKind::UniformBuffer",
+        "samplerState" => "BindingKind::Sampler",
+        "resource" => match required_string(ty, "baseShape") {
+            "accelerationStructure" => "BindingKind::AccelerationStructure",
+            "structuredBuffer" | "byteBuffer" | "byteAddressBuffer" => {
+                if ty.get("access").and_then(Value::as_str) == Some("readWrite") {
+                    "BindingKind::StorageBuffer { read_only: false }"
+                } else {
+                    "BindingKind::StorageBuffer { read_only: true }"
+                }
+            }
+            "texture1D" | "texture2D" | "texture3D" | "textureCube"
+                if ty.get("access").and_then(Value::as_str) == Some("readWrite") =>
+            {
+                "BindingKind::StorageTexture2d"
+            }
+            "texture1D" | "texture2D" | "texture3D" | "textureCube" => "BindingKind::Texture2d",
+            shape => panic!("unsupported WGSL resource `{shape}`"),
+        },
+        other => panic!("unsupported WGSL binding type `{other}`"),
+    }
+}
+
+struct UniformFieldLayout {
+    name: String,
+    offset: usize,
+    size: usize,
+    is_bool: bool,
+    is_unsigned: bool,
+    words: Vec<usize>,
+}
+
+fn write_fields(out: &mut String, fields: &[UniformFieldLayout]) {
+    use std::fmt::Write;
+    for UniformFieldLayout {
+        name,
+        offset,
+        size,
+        is_bool,
+        is_unsigned,
+        words,
+    } in fields
+    {
+        writeln!(out,"        FieldSpec {{ name: {name:?}, offset: {offset}, size: {size}, is_bool: {is_bool}, is_unsigned: {is_unsigned}, words: &{words:?} }},").unwrap();
+    }
+}
+
+/// Return the scalar offsets in packed argument order relative to this field.
+/// Slang inserts padding at each struct and array boundary in WGSL uniforms.
+fn collect_flat_fields(
+    ty: &Value,
+    prefix: &str,
+    base_offset: usize,
+    total_size: usize,
+    out: &mut Vec<UniformFieldLayout>,
+) -> Vec<usize> {
+    let mut field = UniformFieldLayout {
+        name: prefix.to_owned(),
+        offset: base_offset,
+        size: total_size,
+        is_bool: false,
+        is_unsigned: false,
+        words: Vec::new(),
+    };
+    let mut words = Vec::new();
+    match required_string(ty, "kind") {
+        "struct" => {
+            for f in required(ty, "fields").as_array().expect("struct fields") {
+                let name = required_string(f, "name");
+                let full = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                let b = required(f, "binding");
+                let offset = required_usize(b, "offset");
+                let children = collect_flat_fields(
+                    required(f, "type"),
+                    &full,
+                    base_offset + offset,
+                    required_usize(b, "size"),
+                    out,
+                );
+                words.extend(children.into_iter().map(|i| i + offset));
+            }
+        }
+        "array" => {
+            if let (Some(count), Some(stride)) =
+                (ty["elementCount"].as_u64(), ty["uniformStride"].as_u64())
+            {
+                for i in 0..count as usize {
+                    let offset = i * stride as usize;
+                    let children = collect_flat_fields(
+                        required(ty, "elementType"),
+                        &format!("{prefix}[{i}]"),
+                        base_offset + offset,
+                        stride as usize,
+                        out,
+                    );
+                    words.extend(children.into_iter().map(|v| v + offset));
+                }
+            }
+        }
+        "scalar" => {
+            let scalar = required_string(ty, "scalarType");
+            field.is_bool = scalar == "bool";
+            field.is_unsigned = matches!(scalar, "uint32" | "uint16" | "uint8" | "uint64");
+            field.size = rust_scalar(scalar).1;
+            if field.size == 4 {
+                words.push(0);
+            }
+        }
+        "vector" => words.extend((0..required_usize(ty, "elementCount")).map(|i| 4 * i)),
+        "matrix" => {}
+        _ => return Vec::new(),
+    }
+    if !prefix.is_empty() {
+        if words.len() * 4 < field.size {
+            field.words = words.clone();
+        }
+        out.push(field);
+    }
+    words
+}
+
+fn generate_wgpu_structs(
+    layout: &Value,
+    size: usize,
+    alignment: usize,
+    abi: &AbiReflection<'_>,
+    generated: &mut HashSet<String>,
+    output: &mut String,
+) {
+    let name = required_string(layout, "name");
+    if generated.contains(name) {
+        return;
+    }
+    if abi.rust_types.contains_key(name) {
+        generated.insert(name.to_owned());
+        let rust_type = abi.rust_types[name];
+        output.push_str(&format!(
+            "    const _: () = {{\n        assert!(::std::mem::size_of::<{rust_type}>() == {size});\n"
+        ));
+        for field in required(layout, "fields")
+            .as_array()
+            .expect("reflected WGSL struct fields")
+        {
+            let field_name = rust_identifier(required_string(field, "name"));
+            let offset = required_usize(required(field, "binding"), "offset");
+            output.push_str(&format!(
+                "        assert!(::std::mem::offset_of!({rust_type}, {field_name}) == {offset});\n"
+            ));
+        }
+        output.push_str("    };\n");
+        return;
+    }
+    for field in required(layout, "fields")
+        .as_array()
+        .expect("reflected WGSL struct fields")
+    {
+        let field_type = required(field, "type");
+        match required_string(field_type, "kind") {
+            "struct" => {
+                let fsize = required_usize(required(field, "binding"), "size");
+                let falign = reflected_uniform_alignment(field_type).unwrap_or(4);
+                generate_wgpu_structs(field_type, fsize, falign, abi, generated, output);
+            }
+            "array" => {
+                let element = required(field_type, "elementType");
+                if required_string(element, "kind") == "struct" {
+                    let stride = required_usize(field_type, "uniformStride");
+                    let ealign = reflected_uniform_alignment(element).unwrap_or(4);
+                    generate_wgpu_structs(element, stride, ealign, abi, generated, output);
+                }
             }
             _ => {}
         }
     }
-    let layout: Value = serde_json::from_slice(reflection).expect("Slang WebGPU reflection");
-    for entry in layout["entryPoints"]
-        .as_array()
-        .expect("Slang WebGPU entry points")
-        .iter()
-        .filter(|entry| entry["stage"] == "vertex")
-    {
-        let name = screaming_snake(required_string(entry, "name"));
-        for parameter in required(entry, "parameters")
-            .as_array()
-            .expect("Slang vertex parameters")
-        {
-            let binding = &parameter["binding"];
-            if binding["kind"] != "varyingInput" {
-                continue;
-            }
-            let fields = parameter["type"]["fields"].as_array();
-            let base = fields.map_or(0, |_| required_usize(binding, "index"));
-            for field in fields.map_or(std::slice::from_ref(parameter), Vec::as_slice) {
-                if field["semanticName"]
-                    .as_str()
-                    .is_some_and(|semantic| semantic.starts_with("SV_"))
-                {
-                    continue;
-                }
-                let location = base + required_usize(&field["binding"], "index");
-                let field_name = screaming_snake(required_string(field, "name"));
-                writeln!(
-                    output,
-                    "pub const {name}_INPUT_{field_name}: u32 = {location};"
-                )
-                .unwrap();
-            }
+    assert!(
+        generated.insert(name.to_owned()),
+        "duplicate reflected WGSL struct `{name}`"
+    );
+    let align = alignment.max(1);
+    let fields = layout
+        .get("fields")
+        .and_then(Value::as_array)
+        .expect("reflected WGSL struct has no fields array");
+    // A reflected array may exceed Rust's 32-element limit for derived Default.
+    let mut defaults = Vec::new();
+    let mut large_array = false;
+    let mut struct_str = format!(
+        "    #[repr(C, align({align}))]\n    #[derive(Clone, Copy, Debug, PartialEq)]\n    pub struct {name} {{\n"
+    );
+    let mut end = 0usize;
+    let mut padding = 0usize;
+    let mut assertions = String::new();
+    let mut ctor_args = Vec::new();
+    let mut ctor_inits = Vec::new();
+    let mut add_padding =
+        |layout: &mut String, ctor: &mut Vec<String>, defaults: &mut Vec<String>, pad: usize| {
+            layout.push_str(&format!("        _padding_{padding}: [u8; {pad}],\n"));
+            let init = format!("_padding_{padding}: [0; {pad}]");
+            defaults.push(init.clone());
+            ctor.push(init);
+            padding += 1;
+        };
+    for field in fields {
+        let field_name = rust_identifier(required_string(field, "name"));
+        let binding = required(field, "binding");
+        let offset = required_usize(binding, "offset");
+        let field_size = required_usize(binding, "size");
+        assert!(offset >= end, "overlapping reflected fields in {name}");
+        if offset > end {
+            add_padding(
+                &mut struct_str,
+                &mut ctor_inits,
+                &mut defaults,
+                offset - end,
+            );
+            large_array |= offset - end > 32;
         }
+        let rust_type = abi
+            .enum_fields
+            .get(name)
+            .and_then(|fs| fs.get(field_name))
+            .map(|en| abi.rust_types.get(en).copied().unwrap_or(en).to_owned())
+            .unwrap_or_else(|| {
+                reflected_rust_type(required(field, "type"), field_size, &abi.rust_types)
+            });
+        struct_str.push_str(&format!("        pub {field_name}: {rust_type},\n"));
+        assertions.push_str(&format!(
+            "        assert!(::std::mem::offset_of!({name}, {field_name}) == {offset});\n"
+        ));
+        let ty = required(field, "type");
+        if required_string(ty, "kind") == "array" && required_usize(ty, "elementCount") > 32 {
+            large_array = true;
+            defaults.push(format!(
+                "{field_name}: ::std::array::from_fn(|_| Default::default())"
+            ));
+        } else {
+            defaults.push(format!("{field_name}: Default::default()"));
+        }
+        ctor_args.push(format!("{field_name}: {rust_type}"));
+        ctor_inits.push(field_name.to_owned());
+        end = offset + field_size;
     }
-    output
+    let aligned_size = size.next_multiple_of(align);
+    assert!(
+        aligned_size >= end,
+        "reflected size of {name} is smaller than its fields"
+    );
+    if aligned_size > end {
+        add_padding(
+            &mut struct_str,
+            &mut ctor_inits,
+            &mut defaults,
+            aligned_size - end,
+        );
+        large_array |= aligned_size - end > 32;
+    }
+    struct_str.push_str("    }\n");
+    if large_array {
+        struct_str.push_str(&format!(
+            "    impl Default for {name} {{ fn default() -> Self {{ Self {{ {} }} }} }}\n",
+            defaults.join(", ")
+        ));
+    } else {
+        struct_str.insert_str(0, "    #[derive(Default)]\n");
+    }
+    struct_str.push_str(&format!("    impl {name} {{\n"));
+    if ctor_args.len() <= 16 {
+        struct_str.push_str(&format!(
+            "        pub const fn new({}) -> Self {{\n            Self {{ {} }}\n        }}\n",
+            ctor_args.join(", "),
+            ctor_inits.join(", ")
+        ));
+    }
+    struct_str.push_str(
+        "        pub fn as_bytes(&self) -> &[u8] {\n            unsafe { ::std::slice::from_raw_parts((self as *const Self).cast::<u8>(), ::std::mem::size_of::<Self>()) }\n        }\n    }\n",
+    );
+    struct_str.push_str(&format!(
+        "    const _: () = {{\n        assert!(::std::mem::size_of::<{name}>() == {aligned_size});\n        assert!(::std::mem::align_of::<{name}>() == {align});\n{assertions}    }};\n"
+    ));
+    output.push_str(&struct_str);
 }

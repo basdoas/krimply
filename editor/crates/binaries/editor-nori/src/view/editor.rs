@@ -1,397 +1,390 @@
+mod inspector;
+mod scopes;
+mod transport;
+pub(crate) use transport::PlaybackControls;
+
 use super::*;
-use crate::editor::{DesktopInspector, Editor, Layout};
+use crate::cross_ui::editor::{EditorTitle, project_menu};
+use crate::editor::{Editor, Layout, layout::BUTTON};
+use nori_signals::Memo;
+use nori_ui::{Layer, Mount, ToolRail, View, WindowHeader};
+use shrimply_editor_state::preferences::SharedPreferences;
+use shrimply_preview_render_core::playback::toolbar;
+use shrimply_timeline_nori::{ToolState, tools};
+use std::{rc::Rc, sync::Arc};
+
+pub(super) struct PtrRc<T: ?Sized>(pub Rc<T>);
+impl<T: ?Sized> Clone for PtrRc<T> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+impl<T: ?Sized> PartialEq for PtrRc<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+type HeaderProps = (PtrRc<EditorTitle>, [bool; 3], (f32, f32), Option<u64>);
+pub(crate) struct Layers {
+    preview_error: Option<String>,
+    scope_error: Option<String>,
+    console: Layer<Action, (u64, f32)>,
+    header: Layer<Action, HeaderProps>,
+    tools: View<Action, Theme>,
+    pub(crate) meter: Layer<Action, ()>,
+    tracks: Layer<Action, f64>,
+    inspector_header: Layer<Action, inspector::Header>,
+    pub(crate) inspector: Layer<Action, ((usize, Option<u64>), f32)>,
+    pub(crate) media_bin: nori_ui::RecycledList<Action, (usize, bool, u64)>,
+    pub(crate) playback: PlaybackControls,
+}
+
+impl Layers {
+    pub fn new(
+        runtime: &nori_signals::Runtime,
+        window: Arc<winit::window::Window>,
+        prefs: SharedPreferences,
+        state: Memo<ToolState>,
+        guides: Memo<bool>,
+    ) -> Self {
+        let mount = Mount::new(runtime, move || window.request_redraw());
+        Self {
+            preview_error: None,
+            scope_error: None,
+            console: mount.layer(),
+            header: mount.layer(),
+            meter: mount.layer(),
+            tracks: mount.layer(),
+            inspector_header: mount.layer(),
+            inspector: mount.layer(),
+            media_bin: nori_ui::RecycledList::default(),
+            tools: tools::toolbar(&mount, prefs.clone(), state, Action::Tool),
+            playback: PlaybackControls::new(&mount, prefs, guides),
+        }
+    }
+}
 
 pub(super) struct Context<'a> {
     pub size: Vec2,
-    pub body: Rect,
     pub scale: f32,
+    pub header_height: f32,
     pub chrome: (f32, f32),
     pub gpu: &'a mut Gpu,
     pub nodes: &'a mut Nodes,
-    pub status: &'a mut String,
-    pub pane_focus: Option<Pane>,
-    pub divider_axis: Option<Axis>,
-    pub inspector_tab: InspectorTab,
-    pub inspector_scroll: &'a mut usize,
-    pub inspector_limit: &'a mut usize,
-    pub properties: &'a mut Vec<Property>,
+    pub toasts: &'a mut nori_ui::ToastOverlay,
+    pub expression_expanded: bool,
+    pub drop_clip: Option<&'a shrimply_project_document::project::ItemAddress>,
+    pub inspector_tab: &'a mut usize,
+    pub inspector_scroll: &'a mut nori::virtual_list::VirtualList,
 }
 
-pub(super) fn draw(editor: &mut Editor, ui: &mut Ui<'_>, context: Context<'_>) {
-    let Context {
-        size,
-        body,
-        scale,
-        chrome: (leading, trailing),
-        gpu,
-        nodes,
-        status,
-        pane_focus,
-        divider_axis,
-        inspector_tab,
-        inspector_scroll,
-        inspector_limit,
-        properties,
-    } = context;
-    let canvas = ui.painter.canvas();
-    let theme = ui.theme;
-    let layout = Layout::new(body, editor.view, editor.fullscreen);
-    let panel_rows = [
-        (
-            12.0,
-            88.0,
-            "Project",
-            Action::ProjectMenu,
-            ButtonStyle::TEXT,
-            false,
-        ),
-        (
-            104.0,
-            96.0,
-            "Inspector",
-            Action::Inspector,
-            ButtonStyle::TEXT,
-            editor.view.inspector_visible,
-        ),
-        (
-            204.0,
-            98.0,
-            "Timeline",
-            Action::Timeline,
-            ButtonStyle::TEXT,
-            editor.view.timeline_visible,
-        ),
-        (
-            size.x - trailing - 92.0,
-            84.0,
-            "Export…",
-            Action::Export,
-            ButtonStyle::PRIMARY,
-            false,
-        ),
-    ];
-    for (x, width, label, action, role, selected) in panel_rows {
-        button(
-            ui,
-            Rect::from_xywh(
-                x + if action == Action::Export {
-                    0.0
-                } else {
-                    leading
-                },
-                8.0,
-                width,
-                CONTROL_HEIGHT,
-            ),
-            label,
-            action,
-            role,
-            selected,
-        );
+// A failed paint may repeat every frame. Notify once until the surface recovers.
+fn report_draw_error(
+    toasts: &mut nori_ui::ToastOverlay,
+    previous: &mut Option<String>,
+    error: Option<String>,
+) {
+    if *previous != error {
+        if let Some(message) = &error {
+            tracing::warn!(%message, "Nori draw");
+            toasts.push(message.as_str());
+        }
+        *previous = error;
     }
-    ui.panel(layout.viewer);
-    if let Err(error) = editor.draw_preview(canvas, gpu, layout.preview, scale)
-        && *status != error
-    {
-        tracing::warn!(%error, "Nori preview could not draw");
-        *status = error;
+}
+
+pub(super) fn draw(editor: &mut Editor, ui: &mut Ui<'_>, layout: &Layout, mut ctx: Context<'_>) {
+    if !editor.fullscreen {
+        header(editor, ui, &mut ctx);
     }
-    nodes.push(("preview", "canvas", layout.preview));
-    focus_ring(ui, layout.viewer, pane_focus == Some(Pane::Preview));
-    let transport = layout.transport;
-    let player = player_state::snapshot(&editor.session.player_state);
-    let left = transport.left() + 8.0;
-    let y = transport.center().y - CONTROL_HEIGHT * 0.5;
-    for (offset, width, label, action, role) in [
-        (0.0, 38.0, "‹", Action::Previous, ButtonStyle::TEXT),
-        (
-            42.0,
-            63.0,
-            if player.playing { "Pause" } else { "Play" },
-            Action::Play,
-            ButtonStyle::SURFACE,
-        ),
-        (109.0, 38.0, "›", Action::Next, ButtonStyle::TEXT),
-    ] {
-        button(
-            ui,
-            Rect::from_xywh(left + offset, y, width, CONTROL_HEIGHT),
-            label,
-            action,
-            role,
-            false,
-        );
-    }
-    ui.label(
-        Rect::from_xywh(
-            left + 160.0,
-            y,
-            (transport.width() - 280.0).max(0.0),
-            CONTROL_HEIGHT,
-        ),
-        &time_format::playback_readout(player.position, player.duration, true),
-        13.0,
-    );
-    button(
-        ui,
-        Rect::from_xywh(transport.right() - 92.0, y, 82.0, CONTROL_HEIGHT),
-        if editor.fullscreen {
-            "Restore"
+    let prefs = editor.render_prefs.clone();
+    let preview = prefs.with(|p| {
+        editor
+            .preview()
+            .draw_preview(p, ui, ctx.gpu, layout.preview, ctx.scale)
+    });
+    report_draw_error(ctx.toasts, &mut editor.layers.preview_error, preview.err());
+    ctx.nodes.push(("preview", "canvas", layout.preview));
+    let covered = layout.preview_covered();
+    if let Some(split) = &layout.scopes {
+        let bounds = split.trailing;
+        let mut draw = |ui: &mut Ui<'_>| scopes::draw(editor, ui, layout, &mut ctx, bounds);
+        if covered {
+            ui.without_input(draw);
         } else {
-            "Expand"
-        },
-        Action::Fullscreen,
-        ButtonStyle::TEXT,
-        editor.fullscreen,
-    );
-    if !status.is_empty() {
-        ui.painter
-            .with_clip_rect(layout.preview)
-            .system_text_ellipsized(
-                Rect::from_xywh(
-                    layout.preview.left() + 12.0,
-                    layout.preview.top() + 12.0,
-                    (layout.preview.width() - 24.0).max(0.0),
-                    30.0,
-                ),
-                status.as_str(),
-                FontId::proportional(13.0),
-                Color::WHITE,
-            );
+            draw(ui);
+        }
+        ctx.nodes.push(("scopes", "canvas", bounds));
+    }
+    editor.sync_scope_target();
+    if covered || layout.scopes.is_none() {
+        editor.scope.tree.detach();
+        editor.console_scroll.detach();
+    }
+    let mut transport = |ui: &mut Ui<'_>| transport::draw(editor, ui, layout);
+    if covered {
+        ui.without_input(transport);
+        editor.layers.playback.scroll.detach();
+    } else {
+        transport(ui);
     }
 
-    if let Some(split) = &layout.inspector {
-        ui.panel(split.leading);
-        focus_ring(ui, split.leading, pane_focus == Some(Pane::Inspector));
-        ui.divider(split.divider, divider_axis == Some(Axis::Horizontal));
-        nodes.push(("inspector-divider", "separator", split.divider));
-        nodes.push(("inspector", "panel", split.leading));
-        let bounds = split.leading;
-        let x = bounds.left() + 10.0;
-        let y = bounds.top() + 8.0;
-        let width = (bounds.width() - 20.0) / 3.0;
-        for (index, (label, tab)) in [
-            ("Inspect", InspectorTab::Inspect),
-            ("Files", InspectorTab::Files),
-            ("Settings", InspectorTab::Settings),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            button(
-                ui,
-                Rect::from_xywh(
-                    x + index as f32 * width,
-                    y,
-                    width - BUTTON_GAP,
-                    CONTROL_HEIGHT,
-                ),
-                label,
-                Action::InspectorTab(tab),
-                ButtonStyle::TEXT,
-                inspector_tab == tab,
-            );
+    if let Some(panes) = &layout.inspector {
+        panes.paint(ui, ui.colors().background);
+        let bounds = panes.split.leading;
+        ui.with_clip(bounds, |ui| {
+            inspector::draw(editor, ui, &mut ctx, bounds, layout.inspection.as_ref())
+        });
+
+        ctx.nodes.push(("inspector", "panel", panes.split.leading));
+    } else {
+        ctx.inspector_scroll.detach();
+    }
+    if layout.timeline.is_some() {
+        if let Some(bounds) = layout.track_toolbar {
+            editor.layers.tools.draw(ui, bounds, &());
         }
-        let content = Rect::from_xywh(
-            x,
-            y + 44.0,
-            bounds.width() - 20.0,
-            (bounds.height() - 58.0).max(0.0),
-        );
-        let painter = ui.painter.with_clip_rect(content);
-        let mut rows = Vec::new();
-        match inspector_tab {
-            InspectorTab::Inspect => {
-                let document = DesktopInspector::inspector_document(&editor.inspector);
-                let target = document.target;
-                let mut rows = vec![(document.title, None)];
-                if !matches!(target, shrimply_inspector_core::InspectorTarget::MediaBin) {
-                    for category in document.categories {
-                        for item in category.items {
-                            let section = match item {
-                                InspectorListItem::Item(item) => {
-                                    rows.push((item.presentation.title.clone(), None));
-                                    item.section
-                                }
-                                InspectorListItem::Flat(section) => section,
-                            };
-                            for control in section
-                                .controls
-                                .into_iter()
-                                .filter(|control| control.visible)
-                            {
-                                if matches!(
-                                    control.kind,
-                                    ControlKind::InfoArtwork | ControlKind::Action
-                                ) {
-                                    continue;
-                                }
-                                let editable = control.sensitive
-                                    && control.editable
-                                    && matches!(
-                                        control.kind,
-                                        ControlKind::Boolean
-                                            | ControlKind::Number
-                                            | ControlKind::Fraction
-                                            | ControlKind::Text
-                                            | ControlKind::Selector
-                                            | ControlKind::OptionalSelector
-                                            | ControlKind::LayeredNumber
-                                            | ControlKind::LayeredBoolean
-                                            | ControlKind::LayeredSelector,
-                                    );
-                                let text = format!("{}  {}", control.label, control.value);
-                                if editable {
-                                    let index = properties.len();
-                                    properties.push(Property {
-                                        target: target.clone(),
-                                        control,
-                                    });
-                                    rows.push((text, Some(index)));
-                                } else {
-                                    rows.push((text, None));
-                                }
-                            }
-                        }
-                    }
-                }
-                let visible = (content.height() / 32.0).floor() as usize;
-                *inspector_limit = rows.len().saturating_sub(visible);
-                *inspector_scroll = (*inspector_scroll).min(*inspector_limit);
-                for (index, (text, property)) in rows
-                    .into_iter()
-                    .skip(*inspector_scroll)
-                    .take(visible)
-                    .enumerate()
+        if let Some(bounds) = layout.meter {
+            ctx.nodes.push(("audio-meter", "meter", bounds));
+            editor
+                .layers
+                .meter
+                .draw_local(ui, bounds, &(), |ui, local| {
+                    editor
+                        .meter
+                        .draw(&ui.painter, local.size(), &ui.theme.colors);
+                });
+        }
+        if let Some(tracks) = layout.tracks {
+            ctx.nodes.push(("timeline", "canvas", tracks));
+            let timeline = &mut editor.timeline;
+            if timeline.tracks_changed() {
+                editor.layers.tracks.invalidate();
+            }
+            let controls = layout.track_controls_progress;
+            editor
+                .layers
+                .tracks
+                .draw_local(ui, tracks, &controls, |ui, local| {
+                    timeline.draw_tracks(&ui.painter, local.size(), &ui.theme, controls);
+                });
+            let canvas = ui.painter.canvas();
+            canvas.save();
+            canvas.clip_rect(ika_rect(tracks), ika::draw::Corners::Round(0.0));
+            canvas.transform(Affine2::from_translation(tracks.min));
+            timeline.draw_overlay(&ui.painter, &ui.theme, ctx.drop_clip);
+            canvas.restore();
+            let project = editor.session.project.borrow();
+            if let Some(id) = project.active_sequence() {
+                let rail = Rect::from_min_size(tracks.min, Vec2::splat(ToolRail::WIDTH));
+                ui.draw(
+                    ToolRail::button("Back to parent sequence", Action::SequenceBack)
+                        .child(Icon::new("go-previous-symbolic")),
+                    ToolRail::new(rail).slot(),
+                );
+                let width = timeline.track_label_width() - rail.width();
+                if width > 0.
+                    && let Some(name) = project.sequence_name(id)
                 {
-                    let row = Rect::from_xywh(
-                        content.left(),
-                        content.top() + index as f32 * 32.0,
-                        content.width(),
-                        30.0,
-                    );
-                    if let Some(property) = property {
-                        button(
-                            ui,
-                            row,
-                            &text,
-                            Action::Property(property),
-                            ButtonStyle::SURFACE,
-                            false,
-                        );
-                    } else {
-                        ui.label(row, &text, if index == 0 { 16.0 } else { 13.0 });
-                    }
-                }
-            }
-            InspectorTab::Files => {
-                button(
-                    ui,
-                    Rect::from_xywh(content.left(), content.top(), 98.0, CONTROL_HEIGHT),
-                    "Add files…",
-                    Action::ImportBin,
-                    ButtonStyle::SURFACE,
-                    false,
-                );
-                const ROW_HEIGHT: f32 = 28.0;
-                let visible = ((content.height() - CONTROL_HEIGHT) / ROW_HEIGHT)
-                    .max(0.0)
-                    .floor() as usize;
-                let files = editor.media_files();
-                *inspector_limit = files.len().saturating_sub(visible);
-                let first = (*inspector_scroll).min(*inspector_limit);
-                for (row, (path, status)) in files.iter().skip(first).take(visible).enumerate() {
-                    let label = if status.is_empty() {
-                        path.clone()
-                    } else {
-                        format!("{path}  {}", shrimply_i18n::text(status))
-                    };
-                    button(
-                        ui,
-                        Rect::from_xywh(
-                            content.left(),
-                            content.top() + CONTROL_HEIGHT + row as f32 * ROW_HEIGHT,
-                            content.width(),
-                            ROW_HEIGHT,
-                        ),
-                        &label,
-                        Action::MediaFile(first + row),
-                        ButtonStyle::TEXT,
-                        false,
+                    ui.label(
+                        Rect::from_xywh(rail.right(), rail.top(), width, rail.height()),
+                        &name,
+                        12.,
                     );
                 }
             }
-            InspectorTab::Settings => {
-                let project = shrimply_inspector_core::project::presentation(
-                    &editor.session.project.borrow(),
-                );
-                rows.push((project.name.clone(), 16.0));
-                for detail in project.details() {
-                    rows.push((
-                        format!("{}  {}", shrimply_i18n::text(detail.label), detail.value),
-                        13.0,
-                    ));
-                }
-                let y = content.top() + rows.len() as f32 * 28.0;
-                button(
-                    ui,
-                    Rect::from_xywh(content.left(), y, 152.0, CONTROL_HEIGHT),
-                    "Project settings…",
-                    Action::ProjectSettings,
-                    ButtonStyle::SURFACE,
-                    false,
-                );
+            ui.controls.animating |= timeline.tracks_animating();
+            if let Some(at) = timeline.next_redraw() {
+                ui.controls.redraw_at(at);
             }
         }
-        for (index, (text, font)) in rows.into_iter().enumerate() {
-            let y = content.top() + (index as f32 - *inspector_scroll as f32) * 28.0;
-            painter.system_text_ellipsized(
-                Rect::from_xywh(content.left(), y, content.width(), 28.0),
-                text,
-                FontId::proportional(font),
-                theme.colors.window_fg,
-            );
+    }
+    use crate::editor::Panel;
+    for (panel, id) in [
+        (Panel::Inspector, "inspector-divider"),
+        (Panel::Inspection, "inspection-divider"),
+        (Panel::Scopes, "scopes-divider"),
+        (Panel::Elements, "elements-divider"),
+        (Panel::Timeline, "timeline-divider"),
+    ] {
+        if let Some(split) = layout.handle(panel) {
+            ctx.nodes
+                .push((id, "separator", ui.resize_handle(split, false)));
         }
     }
-    if let Some(split) = &layout.timeline {
-        ui.panel(split.trailing);
-        ui.divider(split.divider, divider_axis == Some(Axis::Vertical));
-        nodes.push(("timeline-divider", "separator", split.divider));
-    }
-    if let Some(toolbar) = layout.track_toolbar {
-        let tools = TimelineTools::new(editor.session.preferences.clone());
-        let state = tools.state();
-        let x = toolbar.left() + 8.0;
-        let y = toolbar.center().y - CONTROL_HEIGHT * 0.5;
-        button(
-            ui,
-            Rect::from_xywh(x, y, 94.0, CONTROL_HEIGHT),
-            "Add track",
-            Action::AddTrack,
-            ButtonStyle::SURFACE,
-            false,
-        );
-        for (index, tool) in TimelineTool::ALL.into_iter().enumerate() {
-            let label = match tool {
-                TimelineTool::Overwrite => "Insert",
-                _ => tool.description().label,
+}
+
+fn header(editor: &mut Editor, ui: &mut Ui<'_>, ctx: &mut Context<'_>) {
+    let (leading, trailing) = ctx.chrome;
+    let bounds = Rect::from_xywh(0.0, 0.0, ctx.size.x, ctx.header_height);
+    let layout = editor.panel_layout.get();
+    let toggles = [
+        layout.inspector_visible,
+        layout.timeline_visible,
+        editor.scopes_visible,
+    ];
+    let props = (
+        PtrRc(editor.title.clone()),
+        toggles,
+        ctx.chrome,
+        editor
+            .rename
+            .as_ref()
+            .map(nori_ui::text_entry::TextEntry::revision),
+    );
+    let header = ui.theme.header_style();
+    let mut paint = |ui: &mut Ui<'_>, bounds: Rect| {
+        let (start, end, button, stride, inset) = if header.glass_actions {
+            let button = WindowHeader::ACTION_SIZE;
+            let edge = (bounds.height() - button) * 0.5;
+            // Ika paints the interactive glass contour outside the face.
+            let rim = match ui.theme.action_surface() {
+                nori_ui::theme::ButtonSurface::Glass(_) => 0.5,
+                _ => 0.,
             };
-            let bounds = Rect::from_xywh(x + 102.0 + index as f32 * 76.0, y, 72.0, CONTROL_HEIGHT);
-            button(
-                ui,
-                bounds,
-                label,
-                Action::Tool(index),
-                ButtonStyle::TEXT,
-                tool.active(state),
+            (
+                leading + edge,
+                bounds.right() - trailing - edge,
+                button,
+                WindowHeader::ACTION_STRIDE,
+                WindowHeader::ACTION_INSET + Vec2::splat(rim),
+            )
+        } else {
+            (
+                if leading <= 10. { 6. } else { leading + 6. },
+                bounds.right() - trailing - 6.,
+                BUTTON,
+                40.,
+                Vec2::ZERO,
+            )
+        };
+        let has_status = editor.title.saving || editor.title.save_error.is_some();
+        let middle_left = start + toggles.len() as f32 * stride;
+        let middle_right = end - 2. * stride;
+        let left = middle_left + if has_status { button } else { 0.0 };
+        let right = middle_right - button;
+        let raw_title = right - left;
+        let title_width = if raw_title >= 48.0 {
+            raw_title
+                .min(168.0_f32.max(FontId::label().semibold().width(&editor.title.name) + 24.0))
+        } else {
+            0.0
+        };
+        let center = (ctx.size.x * 0.5).clamp(
+            left + title_width / 2.0,
+            (right - title_width / 2.0).max(left + title_width / 2.0),
+        );
+        let title =
+            Rect::from_center_size(vec2(center, bounds.center().y), vec2(title_width, button));
+        ui.painter
+            .rect_filled(bounds, 0.0, ui.theme.colors.window_bg);
+        let square = |x| Rect::from_xywh(x, bounds.center().y - button * 0.5, button, button);
+        let group = Rect::from_min_max(square(start).min, square(middle_left - stride).max);
+        ui.action_group(group, |ui, radius| {
+            for (i, (action, name, label)) in [
+                (
+                    Action::Inspector,
+                    "sidebar-show-symbolic",
+                    "Toggle Inspector",
+                ),
+                (Action::Timeline, "panel-bottom-symbolic", "Toggle Timeline"),
+                (
+                    Action::Scopes,
+                    "sidebar-show-right-symbolic",
+                    "Toggle Scopes",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.draw(
+                    Button::new(&shrimply_i18n::text(label), action)
+                        .style(ButtonStyle::TEXT)
+                        .radius(radius)
+                        .selected(toggles[i])
+                        .child(Icon::new(name)),
+                    square(start + i as f32 * stride),
+                );
+            }
+        });
+        let middle = middle_right - middle_left;
+        let (status_x, settings_x) = if title_width > 0.0 {
+            (Some(title.left() - button), Some(title.right()))
+        } else if has_status && middle >= button * 2.0 {
+            let x = middle_left + (middle - button * 2.0) * 0.5;
+            (Some(x), Some(x + button))
+        } else if middle >= button {
+            let x = middle_left + (middle - button) * 0.5;
+            if editor.title.save_error.is_some() {
+                (Some(x), None)
+            } else {
+                (None, Some(x))
+            }
+        } else {
+            (None, None)
+        };
+        if let Some(status_x) = status_x {
+            if editor.title.saving {
+                ui.draw(
+                    nori_ui::Spinner::default(),
+                    Rect::from_center_size(square(status_x).center(), Vec2::splat(16.0)),
+                );
+            } else if editor.title.save_error.is_some() {
+                ui.draw(
+                    Button::new("Save failed", Action::SaveError)
+                        .style(ButtonStyle::TEXT)
+                        .child(Icon::new("dialog-error-symbolic")),
+                    square(status_x),
+                );
+            }
+        }
+        if let Some(settings_x) = settings_x {
+            ui.draw(
+                Button::new(
+                    &shrimply_i18n::text("Project Settings"),
+                    Action::ProjectSettings,
+                )
+                .style(ButtonStyle::TEXT)
+                .child(Icon::new("sliders-symbolic")),
+                square(settings_x),
             );
         }
-    }
-    if let Some(tracks) = layout.tracks {
-        nodes.push(("timeline", "canvas", tracks));
-        editor.draw_tracks(canvas, tracks, theme.colors.accent_bg);
-        if let Some(split) = &layout.timeline {
-            focus_ring(ui, split.trailing, pane_focus == Some(Pane::Timeline));
+        for (x, action, name, label) in [
+            (
+                end - button - stride,
+                Action::Export,
+                "share-symbolic",
+                "Export",
+            ),
+            (
+                end - button,
+                Action::ProjectMenu,
+                project_menu::ICON,
+                project_menu::LABEL,
+            ),
+        ] {
+            ui.draw(
+                Button::new(&shrimply_i18n::text(label), action)
+                    .style(ButtonStyle::ACTION)
+                    .inset(inset)
+                    .child(Icon::new(name)),
+                square(x),
+            );
         }
+        if title_width > 0. {
+            ui.draw(
+                nori_ui::EditableLabel::new(&editor.title.name, Action::Rename)
+                    .draft(editor.rename.as_mut(), Action::Entry, "Project name")
+                    .font(FontId::label().semibold())
+                    .centered(true),
+                title,
+            );
+        }
+    };
+    if header.glass_actions {
+        paint(ui, bounds);
+    } else {
+        editor.layers.header.draw(ui, bounds, &props, paint);
     }
 }

@@ -4,6 +4,9 @@ use crate::CompositeAccuracy;
 pub use events::{EventReceiver, EventSender, Wake};
 use panko_core::{Fraction, Time};
 use shrimply_preview_provider_nori::accuracy::LOCAL_SCRUB_WINDOW_SECONDS;
+pub use shrimply_preview_provider_nori::performance::{
+    RenderEvent as PlaybackRenderEvent, RenderObserver as PlaybackRenderObserver,
+};
 use shrimply_project_document::project::{CanvasSize, ItemAddress, Project};
 use shrimply_project_evaluation::FrameAudioAnalysis;
 use std::{
@@ -18,6 +21,8 @@ use std::{
 use uuid::Uuid;
 
 const PREVIEW_DISPLAY_SURFACES: usize = shrimply_render_core::PREVIEW_FRAMES_IN_FLIGHT;
+const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
+const SOURCE_POLL_INTERVAL: Duration = Duration::from_millis(32);
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ProjectInvalidation {
@@ -37,11 +42,9 @@ impl ProjectInvalidation {
             Self::Visual
         }
     }
-
     pub const fn invalidates_audio(self) -> bool {
         !matches!(self, Self::Visual)
     }
-
     pub const fn invalidates_assets(self) -> bool {
         matches!(self, Self::Assets)
     }
@@ -55,7 +58,7 @@ pub enum VideoCommand {
         live_preview: bool,
     },
     SetPreviewExclusion(Option<Uuid>),
-    SetScopeTarget(Option<Arc<ItemAddress>>),
+    SetScopeTarget(Option<Arc<ItemAddress>>, bool),
     SetPreviewExtent(Option<[u32; 2]>),
     ConfigureResources(RenderResourceConfig),
     Render {
@@ -63,22 +66,6 @@ pub enum VideoCommand {
         accuracy: CompositeAccuracy,
     },
     Stop,
-}
-
-impl VideoCommand {
-    pub fn set_project(
-        project: Arc<Project>,
-        revision: u64,
-        invalidation: ProjectInvalidation,
-        live_preview: bool,
-    ) -> Self {
-        Self::SetProject {
-            project,
-            revision,
-            invalidation,
-            live_preview,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,19 +78,50 @@ impl Default for RenderResourceConfig {
     fn default() -> Self {
         Self {
             maximum_temporal_decoders: shrimply_video_decoder::DEFAULT_VIDEO_DECODER_POOL_SIZE,
-            gpu_host_memory_gib: shrimply_preferences_core::physical_system_memory_gib()
-                / Fraction::from(2_u8),
+            gpu_host_memory_gib: Fraction::from(0_u8),
         }
     }
 }
 
-pub struct PendingProjectUpdate {
-    pub project: Arc<Project>,
-    pub revision: u64,
-    pub invalidation: ProjectInvalidation,
+struct PendingProjectUpdate {
+    project: Arc<Project>,
+    revision: u64,
+    invalidation: ProjectInvalidation,
 }
 
-pub type PendingProject = Arc<Mutex<Option<PendingProjectUpdate>>>;
+#[derive(Clone, Default)]
+struct PendingProjectSlot {
+    update: Arc<Mutex<Option<PendingProjectUpdate>>>,
+    notified: Arc<AtomicBool>,
+}
+
+impl PendingProjectSlot {
+    fn take(&self) -> Option<PendingProjectUpdate> {
+        let project = self.update.lock().expect("pending project mutex").take();
+        self.notified.store(false, Ordering::Release);
+        project
+    }
+}
+
+struct PendingProjectReset(PendingProjectSlot);
+impl Drop for PendingProjectReset {
+    fn drop(&mut self) {
+        self.0.take();
+    }
+}
+
+enum WorkerCommand {
+    SourcesChanged,
+    SetProject,
+    ScheduleSam2Analysis,
+    Video(VideoCommand),
+    Render {
+        position: Time,
+        accuracy: CompositeAccuracy,
+        request_id: u64,
+        cancel_generation: u64,
+    },
+}
 
 #[derive(Clone)]
 pub struct VideoCommandSender {
@@ -111,21 +129,16 @@ pub struct VideoCommandSender {
     next_request_id: Arc<AtomicU64>,
     cancel_generation: Arc<AtomicU64>,
     last_render: Arc<Mutex<Option<(Time, CompositeAccuracy)>>>,
-    pending_project: PendingProject,
-    project_notification_pending: Arc<AtomicBool>,
+    pending_project: PendingProjectSlot,
     playback_observer: Option<PlaybackRenderObserver>,
 }
-
-pub use shrimply_preview_provider_nori::performance::{
-    RenderEvent as PlaybackRenderEvent, RenderObserver as PlaybackRenderObserver,
-};
 
 impl VideoCommandSender {
     pub fn render_generation_is_current(&self, generation: u64) -> bool {
         self.cancel_generation.load(Ordering::Acquire) == generation
     }
 
-    pub fn send(&self, command: VideoCommand) -> Result<(), mpsc::SendError<Box<VideoCommand>>> {
+    pub fn send(&self, command: VideoCommand) -> Result<(), &'static str> {
         let worker_command = match command {
             VideoCommand::SetProject {
                 project,
@@ -133,61 +146,38 @@ impl VideoCommandSender {
                 invalidation,
                 live_preview,
             } => {
-                // Live visual edits let an in-flight GPU composite finish and
-                // display while replacing the next queued frame with the latest
-                // project state. Non-live or audio/asset edits fence old frames.
                 if !live_preview || invalidation.invalidates_audio() {
                     self.cancel_generation.fetch_add(1, Ordering::AcqRel);
-                    self.last_render
-                        .lock()
-                        .expect("last video render mutex poisoned")
-                        .take();
+                    self.last_render.lock().expect("last render mutex").take();
                 }
                 let mut pending = self
                     .pending_project
+                    .update
                     .lock()
-                    .expect("pending video project mutex poisoned");
+                    .expect("pending project mutex");
                 let previous = pending.take();
-                let merged_invalidation = previous
+                let merged = previous
                     .as_ref()
-                    .map_or(invalidation, |prev| prev.invalidation.max(invalidation));
+                    .map_or(invalidation, |p| p.invalidation.max(invalidation));
                 *pending = Some(PendingProjectUpdate {
                     project,
                     revision,
-                    invalidation: merged_invalidation,
+                    invalidation: merged,
                 });
-                if self
-                    .project_notification_pending
-                    .swap(true, Ordering::AcqRel)
-                {
-                    drop(pending);
-                    drop(previous);
+                if self.pending_project.notified.swap(true, Ordering::AcqRel) {
+                    drop((pending, previous));
                     return Ok(());
                 }
                 if self.sender.send(WorkerCommand::SetProject).is_err() {
-                    self.project_notification_pending
+                    self.pending_project
+                        .notified
                         .store(false, Ordering::Release);
-                    let update = pending
-                        .take()
-                        .expect("pending video project disappeared while sending notification");
                     *pending = previous;
-                    return Err(mpsc::SendError(Box::new(VideoCommand::SetProject {
-                        project: update.project,
-                        revision: update.revision,
-                        invalidation,
-                        live_preview,
-                    })));
+                    return Err("video worker channel disconnected");
                 }
-                drop(pending);
-                drop(previous);
+                drop((pending, previous));
                 return Ok(());
             }
-            VideoCommand::SetPreviewExclusion(item_id) => {
-                self.cancel_generation.fetch_add(1, Ordering::AcqRel);
-                WorkerCommand::SetPreviewExclusion(item_id)
-            }
-            VideoCommand::SetScopeTarget(target) => WorkerCommand::SetScopeTarget(target),
-            VideoCommand::SetPreviewExtent(extent) => WorkerCommand::SetPreviewExtent(extent),
             VideoCommand::Render { position, accuracy } => {
                 if accuracy.continuous_playback() {
                     shrimply_profiling::increment(
@@ -195,13 +185,13 @@ impl VideoCommandSender {
                     );
                 }
                 let request_id = self.next_request_id.fetch_add(1, Ordering::AcqRel) + 1;
-                let mut previous = self
-                    .last_render
-                    .lock()
-                    .expect("last video render mutex poisoned");
+                let mut previous = self.last_render.lock().expect("last render mutex");
                 let coalesces = previous.is_some_and(|(prev_pos, prev_acc)| {
                     prev_acc == accuracy
-                        && ((accuracy.continuous_playback() && position >= prev_pos)
+                        && ((accuracy.continuous_playback()
+                            && (position >= prev_pos
+                                || prev_pos.saturating_sub(position)
+                                    <= Time::from_seconds(LOCAL_SCRUB_WINDOW_SECONDS)))
                             || (prev_pos == position
                                 && accuracy == CompositeAccuracy::TIME_ACCURATE)
                             || (accuracy == CompositeAccuracy::LOCAL_TIME_ACCURATE
@@ -228,53 +218,16 @@ impl VideoCommandSender {
                     cancel_generation,
                 }
             }
-            VideoCommand::ConfigureResources(config) => WorkerCommand::ConfigureResources(config),
-            VideoCommand::Stop => {
+            cmd @ (VideoCommand::SetPreviewExclusion(_) | VideoCommand::Stop) => {
                 self.cancel_generation.fetch_add(1, Ordering::AcqRel);
-                WorkerCommand::Stop
+                WorkerCommand::Video(cmd)
             }
+            cmd => WorkerCommand::Video(cmd),
         };
-        self.sender.send(worker_command).map_err(|error| {
-            mpsc::SendError(Box::new(match error.0 {
-                WorkerCommand::SourcesChanged => unreachable!("source notifications are internal"),
-                WorkerCommand::SetProject => {
-                    unreachable!("project notifications return before common send handling")
-                }
-                WorkerCommand::SetPreviewExclusion(item_id) => {
-                    VideoCommand::SetPreviewExclusion(item_id)
-                }
-                WorkerCommand::SetScopeTarget(target) => VideoCommand::SetScopeTarget(target),
-                WorkerCommand::SetPreviewExtent(extent) => VideoCommand::SetPreviewExtent(extent),
-                WorkerCommand::Render {
-                    position, accuracy, ..
-                } => VideoCommand::Render { position, accuracy },
-                WorkerCommand::ConfigureResources(config) => {
-                    VideoCommand::ConfigureResources(config)
-                }
-                WorkerCommand::ScheduleSam2Analysis => {
-                    unreachable!("SAM2 scheduling is an internal compositor command")
-                }
-                WorkerCommand::Stop => VideoCommand::Stop,
-            }))
-        })
+        self.sender
+            .send(worker_command)
+            .map_err(|_| "video worker channel disconnected")
     }
-}
-
-pub enum WorkerCommand {
-    SourcesChanged,
-    SetProject,
-    SetPreviewExclusion(Option<Uuid>),
-    SetScopeTarget(Option<Arc<ItemAddress>>),
-    SetPreviewExtent(Option<[u32; 2]>),
-    ConfigureResources(RenderResourceConfig),
-    ScheduleSam2Analysis,
-    Render {
-        position: Time,
-        accuracy: CompositeAccuracy,
-        request_id: u64,
-        cancel_generation: u64,
-    },
-    Stop,
 }
 
 pub enum VideoEvent<F> {
@@ -317,91 +270,62 @@ pub fn channels<F>(
 ) {
     let (command_tx, command_rx) = mpsc::channel();
     let (event_tx, event_rx) = EventSender::channel(PREVIEW_DISPLAY_SURFACES, wake);
-    let next_request_id = Arc::new(AtomicU64::new(0));
     let cancel_generation = Arc::new(AtomicU64::new(0));
-    let last_render = Arc::new(Mutex::new(None));
-    let pending_project = Arc::new(Mutex::new(None));
-    let project_notification_pending = Arc::new(AtomicBool::new(false));
+    let pending_project = PendingProjectSlot::default();
     let sam2_scheduler = shrimply_visual_core::sam2::analysis::Scheduler::new({
-        let command_tx = command_tx.clone();
+        let tx = command_tx.clone();
         move || {
-            let _ = command_tx.send(WorkerCommand::ScheduleSam2Analysis);
+            let _ = tx.send(WorkerCommand::ScheduleSam2Analysis);
         }
     });
     let source_waker: shrimply_visual_core::generated::SourceWake = Arc::new({
-        let command_tx = command_tx.clone();
+        let tx = command_tx.clone();
         move || {
-            let _ = command_tx.send(WorkerCommand::SourcesChanged);
+            let _ = tx.send(WorkerCommand::SourcesChanged);
         }
     });
     let sender = VideoCommandSender {
         sender: command_tx,
-        next_request_id,
+        next_request_id: Arc::new(AtomicU64::new(0)),
         cancel_generation: cancel_generation.clone(),
-        last_render,
+        last_render: Arc::new(Mutex::new(None)),
         pending_project: pending_project.clone(),
-        project_notification_pending: project_notification_pending.clone(),
         playback_observer: playback_observer.clone(),
     };
     let channels = VideoWorkerChannels {
         source_waker,
         command_rx,
         sam2_scheduler,
-        event_tx,
+        event_tx: Arc::new(event_tx),
         cancel_generation,
         pending_project,
-        project_notification_pending,
         playback_observer,
-        live_inputs: true,
+        editable: true,
     };
     (sender, event_rx, channels)
 }
 
 pub struct VideoWorkerChannels<F> {
-    pub source_waker: shrimply_visual_core::generated::SourceWake,
-    pub command_rx: Receiver<WorkerCommand>,
-    pub sam2_scheduler: shrimply_visual_core::sam2::analysis::Scheduler,
-    pub event_tx: EventSender<VideoEvent<F>>,
-    pub cancel_generation: Arc<AtomicU64>,
-    pub pending_project: PendingProject,
-    pub project_notification_pending: Arc<AtomicBool>,
-    pub playback_observer: Option<PlaybackRenderObserver>,
-    pub live_inputs: bool,
+    source_waker: shrimply_visual_core::generated::SourceWake,
+    command_rx: Receiver<WorkerCommand>,
+    sam2_scheduler: shrimply_visual_core::sam2::analysis::Scheduler,
+    pub event_tx: Arc<EventSender<VideoEvent<F>>>,
+    cancel_generation: Arc<AtomicU64>,
+    pending_project: PendingProjectSlot,
+    playback_observer: Option<PlaybackRenderObserver>,
+    pub editable: bool,
 }
-
-pub fn take_pending_project(
-    pending: &PendingProject,
-    notification_pending: &AtomicBool,
-) -> Option<PendingProjectUpdate> {
-    let mut pending = pending
-        .lock()
-        .expect("pending video project mutex poisoned");
-    let project = pending.take();
-    notification_pending.store(false, Ordering::Release);
-    project
-}
-
-pub struct PendingProjectReset {
-    pub project: PendingProject,
-    pub notification: Arc<AtomicBool>,
-}
-
-impl Drop for PendingProjectReset {
-    fn drop(&mut self) {
-        self.project
-            .lock()
-            .expect("pending video project mutex poisoned")
-            .take();
-        self.notification.store(false, Ordering::Release);
-    }
-}
-
-const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 pub trait PendingGpuFrame {
     type Frame: Send + 'static;
-
     fn completed(&self) -> Result<bool, String>;
+    fn wait_timeout(&self, timeout: Duration) -> Result<bool, String> {
+        let done = self.completed()?;
+        if !done {
+            std::thread::sleep(timeout);
+        }
+        Ok(done)
+    }
     fn loading(&self) -> bool;
     fn settled(&self) -> bool;
     fn into_frame(self) -> (Self::Frame, FrameAudioAnalysis);
@@ -414,7 +338,6 @@ pub enum PreviewSubmission<P> {
 
 pub trait GpuCompositor {
     type Pending: PendingGpuFrame;
-
     fn scene(&mut self) -> &mut crate::Scene;
     fn set_decoder_limit(&mut self, maximum: usize);
     fn invalidate(&mut self);
@@ -448,11 +371,13 @@ pub fn schedule_sam2_analysis<F, S, Build>(
     S: shrimply_visual_core::sam2::analysis::ProxyFrameSource + 'static,
     Build: FnOnce() -> Result<S, String> + Send + 'static,
 {
-    let event_tx = channels.event_tx.clone();
+    let event_tx = Arc::downgrade(&channels.event_tx);
     if let Err(error) = channels
         .sam2_scheduler
         .schedule_next_with(project, build, move |error| {
-            let _ = event_tx.try_send(VideoEvent::Error(error));
+            if let Some(events) = event_tx.upgrade() {
+                let _ = events.try_send(VideoEvent::Error(error));
+            }
         })
     {
         let _ = channels.event_tx.try_send(VideoEvent::Error(error));
@@ -478,9 +403,8 @@ struct PendingSubmission<P> {
     submitted: Instant,
 }
 
-/// Shared non-blocking GPU preview worker loop used by Vulkan and Metal backends.
 pub fn run_gpu_worker<C, F>(
-    backend: C,
+    mut compositor: C,
     project: Project,
     config: RenderResourceConfig,
     mut channels: VideoWorkerChannels<F>,
@@ -488,59 +412,80 @@ pub fn run_gpu_worker<C, F>(
     C: GpuCompositor,
     F: From<<C::Pending as PendingGpuFrame>::Frame> + Send + 'static,
 {
-    // Event channel closure acknowledges shutdown after the GPU resources are released.
-    let mut compositor = backend;
-    let _reset = PendingProjectReset {
-        project: channels.pending_project.clone(),
-        notification: channels.project_notification_pending.clone(),
-    };
-    if channels.live_inputs {
+    let _reset = PendingProjectReset(channels.pending_project.clone());
+    if channels.editable {
         compositor.scene().enable_live_recording();
     }
     compositor.scene().media.reduced_raw = true;
     compositor
         .scene()
         .set_source_waker(Some(channels.source_waker.clone()));
+    apply_gpu_memory_budget(config.gpu_host_memory_gib);
     compositor.set_decoder_limit(config.maximum_temporal_decoders);
     let mut project = Arc::new(project);
-    let mut revision = 0;
-    let mut exclusion = None;
-    let mut request: Option<GpuRequest> = None;
-    let mut last_request: Option<GpuRequest> = None;
+    let (mut revision, mut exclusion) = (0u64, None);
+    let mut rgb_scope = false;
+    let (mut request, mut last_request): (Option<GpuRequest>, Option<GpuRequest>) = (None, None);
     let mut pending: VecDeque<PendingSubmission<C::Pending>> = VecDeque::new();
-    compositor.schedule_analysis(&project, &mut channels);
-    loop {
+    if channels.editable {
+        compositor.schedule_analysis(&project, &mut channels);
+    }
+    let mut retry_wait = false;
+    'worker: loop {
+        let can_submit = !retry_wait
+            && request.is_some_and(|current| {
+                !(current.accuracy.realtime_playback() && !pending.is_empty())
+                    && pending.len() < PREVIEW_DISPLAY_SURFACES
+                    && !pending.iter().any(|p| p.request.id == current.id)
+            });
         let next = if pending
             .front()
-            .is_some_and(|submission| matches!(submission.output, PreviewSubmission::Clear(_)))
+            .is_some_and(|s| matches!(s.output, PreviewSubmission::Clear(_)))
+            || can_submit
         {
-            None
-        } else if request.is_some() || !pending.is_empty() {
-            match channels.command_rx.recv_timeout(GPU_POLL_INTERVAL) {
-                Ok(command) => Some(command),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            match channels.command_rx.try_recv() {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        } else if let Some(front) = pending.front() {
+            match channels.command_rx.try_recv() {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if let PreviewSubmission::Frame(frame) = &front.output {
+                        let _ = frame.wait_timeout(GPU_POLL_INTERVAL);
+                    }
+                    None
+                }
+            }
+        } else if request.is_some() {
+            match channels.command_rx.recv_timeout(SOURCE_POLL_INTERVAL) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    retry_wait = false;
+                    None
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break 'worker,
             }
         } else {
             match channels.command_rx.recv() {
-                Ok(command) => Some(command),
-                Err(_) => return,
+                Ok(cmd) => Some(cmd),
+                Err(_) => break 'worker,
             }
         };
         let mut needs_analysis = false;
         for command in next.into_iter().chain(channels.command_rx.try_iter()) {
+            retry_wait = false;
             match command {
-                WorkerCommand::Stop => return,
+                WorkerCommand::Video(VideoCommand::Stop) => break 'worker,
                 WorkerCommand::SourcesChanged => {
                     if request.is_none() && compositor.needs_update() {
                         request = last_request;
                     }
                 }
                 WorkerCommand::SetProject => {
-                    if let Some(update) = take_pending_project(
-                        &channels.pending_project,
-                        &channels.project_notification_pending,
-                    ) {
+                    if let Some(update) = channels.pending_project.take() {
                         project = update.project;
                         revision = update.revision;
                         if update.invalidation.invalidates_assets() {
@@ -551,19 +496,24 @@ pub fn run_gpu_worker<C, F>(
                         }
                         compositor.scene().refresh_ebi_sources(&project);
                         request = None;
+                        last_request = None;
                         needs_analysis = true;
                     }
                 }
-                WorkerCommand::SetPreviewExclusion(item) => {
+                WorkerCommand::Video(VideoCommand::SetPreviewExclusion(item)) => {
                     exclusion = item;
                     compositor.scene().set_exclusion(item);
                 }
-                WorkerCommand::SetScopeTarget(target) => compositor.scene().scope_target = target,
-                WorkerCommand::SetPreviewExtent(extent) => {
-                    compositor.scene().preview_extent = extent
+                WorkerCommand::Video(VideoCommand::SetScopeTarget(target, rgb)) => {
+                    rgb_scope = rgb;
+                    compositor.scene().scope_target = target;
                 }
-                WorkerCommand::ConfigureResources(config) => {
-                    compositor.set_decoder_limit(config.maximum_temporal_decoders);
+                WorkerCommand::Video(VideoCommand::SetPreviewExtent(extent)) => {
+                    compositor.scene().preview_extent = extent;
+                }
+                WorkerCommand::Video(VideoCommand::ConfigureResources(cfg)) => {
+                    apply_gpu_memory_budget(cfg.gpu_host_memory_gib);
+                    compositor.set_decoder_limit(cfg.maximum_temporal_decoders);
                 }
                 WorkerCommand::ScheduleSam2Analysis => {
                     channels.sam2_scheduler.consume_notification();
@@ -575,8 +525,6 @@ pub fn run_gpu_worker<C, F>(
                     request_id,
                     cancel_generation,
                 } => {
-                    // A prior submission at this position may be cancelled
-                    // before publication. An explicit request must render again.
                     compositor.scene().request_frame();
                     request = Some(GpuRequest {
                         position,
@@ -587,9 +535,14 @@ pub fn run_gpu_worker<C, F>(
                     });
                     last_request = request;
                 }
+                WorkerCommand::Video(
+                    VideoCommand::SetProject { .. } | VideoCommand::Render { .. },
+                ) => {
+                    unreachable!("routed via dedicated worker commands")
+                }
             }
         }
-        if needs_analysis {
+        if channels.editable && needs_analysis {
             compositor.schedule_analysis(&project, &mut channels);
         }
         if let Err(error) = compositor.poll_deferred() {
@@ -614,89 +567,83 @@ pub fn run_gpu_worker<C, F>(
                     submission.submitted.elapsed(),
                 );
             }
-            let submission = pending
-                .pop_front()
-                .expect("polled preview submission disappeared");
-            let current = submission.request;
-            if channels.cancel_generation.load(Ordering::Acquire) == current.generation
-                && submission.exclusion == exclusion
+            let sub = pending.pop_front().expect("polled submission");
+            let current = sub.request;
+            if channels.cancel_generation.load(Ordering::Acquire) != current.generation
+                || sub.exclusion != exclusion
             {
-                let completed = Instant::now();
-                let render_elapsed = completed.duration_since(submission.render_started);
-                let (event, loading) = match submission.output {
-                    PreviewSubmission::Frame(frame) => {
-                        shrimply_profiling::increment("GPU compositor / GPU frames completed");
-                        shrimply_profiling::record(
-                            shrimply_profiling::PREVIEW_FRAME_RENDER,
-                            render_elapsed,
-                        );
-                        let loading = frame.loading();
-                        let settled = frame.settled();
-                        let (frame, audio_analysis) = frame.into_frame();
-                        (
-                            VideoEvent::Frame {
-                                frame: F::from(frame),
-                                audio_analysis,
-                                position: current.position,
-                                revision: submission.revision,
-                                excluded_item_id: exclusion,
-                                accuracy: current.accuracy,
-                                settled,
-                                loading,
-                                render_elapsed,
-                                render_generation: current.generation,
-                            },
-                            loading,
-                        )
-                    }
-                    PreviewSubmission::Clear(audio_analysis) => (
-                        VideoEvent::Clear {
-                            size: submission.size,
+                continue;
+            }
+            let completed = Instant::now();
+            let render_elapsed = completed.duration_since(sub.render_started);
+            let (event, loading) = match sub.output {
+                PreviewSubmission::Frame(frame) => {
+                    shrimply_profiling::increment("GPU compositor / GPU frames completed");
+                    shrimply_profiling::record(
+                        shrimply_profiling::PREVIEW_FRAME_RENDER,
+                        render_elapsed,
+                    );
+                    let (loading, settled) = (frame.loading(), frame.settled());
+                    let (frame, audio_analysis) = frame.into_frame();
+                    (
+                        VideoEvent::Frame {
+                            frame: F::from(frame),
                             audio_analysis,
                             position: current.position,
-                            revision: submission.revision,
+                            revision: sub.revision,
                             excluded_item_id: exclusion,
+                            accuracy: current.accuracy,
+                            settled,
+                            loading,
                             render_elapsed,
                             render_generation: current.generation,
                         },
-                        false,
-                    ),
-                };
-                if current.accuracy.continuous_playback()
-                    && let Some(observer) = &channels.playback_observer
-                {
-                    observer(PlaybackRenderEvent::Completed {
-                        request_id: current.id,
+                        loading,
+                    )
+                }
+                PreviewSubmission::Clear(audio_analysis) => (
+                    VideoEvent::Clear {
+                        size: sub.size,
+                        audio_analysis,
                         position: current.position,
-                        elapsed: completed.duration_since(current.started),
-                        project_fps: project.fps,
-                    });
+                        revision: sub.revision,
+                        excluded_item_id: exclusion,
+                        render_elapsed,
+                        render_generation: current.generation,
+                    },
+                    false,
+                ),
+            };
+            if current.accuracy.continuous_playback()
+                && let Some(observer) = &channels.playback_observer
+            {
+                observer(PlaybackRenderEvent::Completed {
+                    request_id: current.id,
+                    position: current.position,
+                    elapsed: completed.duration_since(current.started),
+                    project_fps: project.fps,
+                });
+            }
+            if current.accuracy.realtime_playback() {
+                if channels.event_tx.replace_preview(event) {
+                    shrimply_profiling::increment("Preview / Superseded playback frames");
                 }
-                if current.accuracy.realtime_playback() {
-                    if channels.event_tx.replace_preview(event) {
-                        shrimply_profiling::increment("Preview / Superseded playback frames");
-                    }
-                } else {
-                    let _ = channels.event_tx.send(event);
-                }
-                if !loading
-                    && request.is_some_and(|request| request.id == current.id)
-                    && !compositor.needs_update()
-                {
+            } else {
+                let _ = channels.event_tx.send(event);
+            }
+            if request.is_some_and(|r| r.id == current.id) {
+                if loading {
+                    retry_wait = true;
+                } else if !compositor.needs_update() {
                     request = None;
                 }
             }
         }
-        let Some(current) = request else {
-            continue;
-        };
-        // Realtime frames use a single GPU slot. When the GPU falls behind,
-        // the next slot goes to the newest clock position, skipping the backlog.
-        if (current.accuracy.realtime_playback() && !pending.is_empty())
+        let Some(current) = request else { continue };
+        if retry_wait
+            || (current.accuracy.realtime_playback() && !pending.is_empty())
             || pending.len() >= PREVIEW_DISPLAY_SURFACES
-            || pending
-                .iter()
-                .any(|pending| pending.request.id == current.id)
+            || pending.iter().any(|p| p.request.id == current.id)
         {
             continue;
         }
@@ -708,7 +655,13 @@ pub fn run_gpu_worker<C, F>(
         let position = compositor
             .scene()
             .inspection_position(&project, current.position);
-        let rendered = compositor.render(&project, position, current.accuracy);
+        // Keep real-time scheduling, but measure RGB on the same grid as a paused frame.
+        let accuracy = if rgb_scope && current.accuracy.continuous_playback() {
+            CompositeAccuracy::CONTINUOUS_FULLY_ACCURATE
+        } else {
+            current.accuracy
+        };
+        let rendered = compositor.render(&project, position, accuracy);
         for error in compositor.scene().take_ebi_errors() {
             let _ = channels.event_tx.try_send(VideoEvent::RenderError {
                 error,
@@ -716,14 +669,15 @@ pub fn run_gpu_worker<C, F>(
             });
         }
         for update in compositor.take_manim_updates() {
-            if !channels.event_tx.send(VideoEvent::Manim(update)) {
-                return;
+            if channels.editable && !channels.event_tx.send(VideoEvent::Manim(update)) {
+                break 'worker;
             }
         }
         match rendered {
             Ok(Some(output)) => {
+                let loading = matches!(&output, PreviewSubmission::Frame(f) if f.loading());
                 if current.accuracy.continuous_playback()
-                    && !matches!(&output, PreviewSubmission::Frame(frame) if frame.loading())
+                    && (!loading || current.accuracy.realtime_playback())
                 {
                     if let Some(observer) = &channels.playback_observer {
                         observer(PlaybackRenderEvent::Submitted {
@@ -731,10 +685,7 @@ pub fn run_gpu_worker<C, F>(
                             position: current.position,
                         });
                     }
-                    if current.accuracy.realtime_playback() {
-                        // The next clock step will sample the newest decoded sources.
-                        // A source wake after this submission must not spend another
-                        // display interval compositing the same playback position.
+                    if current.accuracy.realtime_playback() && !loading {
                         request = None;
                         last_request = None;
                     }
@@ -750,7 +701,9 @@ pub fn run_gpu_worker<C, F>(
                 });
             }
             Ok(None) => {
-                if !compositor.needs_update() {
+                if compositor.needs_update() {
+                    retry_wait = true;
+                } else {
                     request = None;
                 }
             }
@@ -763,6 +716,11 @@ pub fn run_gpu_worker<C, F>(
             }
         }
     }
+    // Release GPU submissions and pipelines before disconnecting `event_tx` so
+    // callers waiting on worker shutdown never exit while GPU drop is running.
+    drop(pending);
+    drop(compositor);
+    drop(channels);
 }
 
 #[cfg(test)]
@@ -775,19 +733,15 @@ mod cancellation_tests {
 
     impl PendingGpuFrame for TestFrame {
         type Frame = (Time, usize);
-
         fn completed(&self) -> Result<bool, String> {
             Ok(true)
         }
-
         fn loading(&self) -> bool {
             self.1 == 0
         }
-
         fn settled(&self) -> bool {
             !self.loading()
         }
-
         fn into_frame(self) -> (Self::Frame, FrameAudioAnalysis) {
             ((self.0, self.1), FrameAudioAnalysis::silent(0))
         }
@@ -802,34 +756,27 @@ mod cancellation_tests {
 
     impl GpuCompositor for TestCompositor {
         type Pending = TestFrame;
-
         fn scene(&mut self) -> &mut crate::Scene {
             &mut self.scene
         }
-
         fn set_decoder_limit(&mut self, maximum: usize) {
             self.configured.send(maximum).expect("test receiver");
         }
-
         fn invalidate(&mut self) {}
-
         fn request_project_frame(&mut self, _: bool) {}
-
         fn needs_update(&mut self) -> bool {
             true
         }
-
         fn take_manim_updates(&mut self) -> Vec<shrimply_manim_state::Update> {
             Vec::new()
         }
-
         fn schedule_analysis<F: Send + 'static>(
             &self,
             _: &Project,
             _: &mut VideoWorkerChannels<F>,
         ) {
+            panic!("Read-only playback must not start analysis");
         }
-
         fn render(
             &mut self,
             _: &Project,
@@ -849,7 +796,7 @@ mod cancellation_tests {
     #[test]
     fn playback_moves_between_sources_and_retries_loading_frames() {
         let (commands, events, mut channels) = channels::<(Time, usize)>(None, None);
-        channels.live_inputs = false;
+        channels.editable = false;
         let source_wake = channels.source_waker.clone();
         let source = Arc::new(AtomicUsize::new(1));
         let (configured, acknowledged) = mpsc::channel();
@@ -890,7 +837,6 @@ mod cancellation_tests {
 
         source.store(2, Ordering::Release);
         source_wake();
-        // Confirm the worker processed the source wake before sending the cut.
         commands
             .send(VideoCommand::ConfigureResources(config))
             .expect("worker barrier");
@@ -943,9 +889,16 @@ mod cancellation_tests {
             next_request_id: Arc::new(AtomicU64::new(0)),
             cancel_generation: cancel_generation.clone(),
             last_render: Arc::new(Mutex::new(None)),
-            pending_project: Arc::new(Mutex::new(None)),
-            project_notification_pending: Arc::new(AtomicBool::new(false)),
+            pending_project: PendingProjectSlot::default(),
             playback_observer: None,
+        };
+        let recv_render = || match receiver.recv().expect("render cmd") {
+            WorkerCommand::Render {
+                request_id,
+                cancel_generation,
+                ..
+            } => (request_id, cancel_generation),
+            _ => panic!("expected render command"),
         };
 
         commands
@@ -953,110 +906,62 @@ mod cancellation_tests {
                 position: Time::ZERO,
                 accuracy: CompositeAccuracy::CONTINUOUS_TIME_ACCURATE,
             })
-            .expect("send first playback render");
-        let first_generation = match receiver.recv().expect("receive first playback render") {
-            WorkerCommand::Render {
-                request_id,
-                cancel_generation,
-                ..
-            } => {
-                assert_eq!(request_id, 1);
-                cancel_generation
-            }
-            _ => panic!("first playback command was not a render"),
-        };
-        let active = DecodeControl::new(first_generation, cancel_generation.clone());
+            .unwrap();
+        let (id, first_gen) = recv_render();
+        assert_eq!(id, 1);
+        let active = DecodeControl::new(first_gen, cancel_generation.clone());
 
         commands
             .send(VideoCommand::Render {
                 position: Time::from_fraction(1, 30),
                 accuracy: CompositeAccuracy::CONTINUOUS_TIME_ACCURATE,
             })
-            .expect("send adjacent playback render");
-        match receiver.recv().expect("receive adjacent playback render") {
-            WorkerCommand::Render {
-                request_id,
-                cancel_generation,
-                ..
-            } => {
-                assert_eq!(request_id, 2);
-                assert_eq!(cancel_generation, first_generation);
-            }
-            _ => panic!("adjacent playback command was not a render"),
-        }
-        assert!(
-            !active.superseded(),
-            "adjacent playback canceled active work"
-        );
+            .unwrap();
+        assert_eq!(recv_render(), (2, first_gen));
+        assert!(!active.superseded());
 
         commands
             .send(VideoCommand::Render {
-                position: Time::from_seconds(1),
+                position: Time::from_seconds(5),
                 accuracy: CompositeAccuracy::CONTINUOUS_TIME_ACCURATE,
             })
-            .expect("send accelerated playback render");
-        match receiver
-            .recv()
-            .expect("receive accelerated playback render")
-        {
-            WorkerCommand::Render {
-                request_id,
-                cancel_generation,
-                ..
-            } => {
-                assert_eq!(request_id, 3);
-                assert_eq!(cancel_generation, first_generation);
-            }
-            _ => panic!("accelerated playback command was not a render"),
-        }
-        assert!(
-            !active.superseded(),
-            "accelerated playback canceled active work"
-        );
+            .unwrap();
+        assert_eq!(recv_render(), (3, first_gen));
+        assert!(!active.superseded());
 
         commands
             .send(VideoCommand::Render {
                 position: Time::ZERO,
                 accuracy: CompositeAccuracy::CONTINUOUS_TIME_ACCURATE,
             })
-            .expect("send playback rewind");
-        let WorkerCommand::Render {
-            request_id,
-            cancel_generation: rewind_generation,
-            ..
-        } = receiver.recv().expect("receive playback rewind")
-        else {
-            panic!("playback rewind command was not a render");
-        };
-        assert_eq!(request_id, 4);
-        assert!(rewind_generation > first_generation);
-        assert!(active.superseded(), "rewind left an old frame active");
+            .unwrap();
+        let (id, rewind_gen) = recv_render();
+        assert_eq!(id, 4);
+        assert!(rewind_gen > first_gen);
+        assert!(active.superseded());
 
         commands
             .send(VideoCommand::Render {
                 position: Time::from_seconds(2),
                 accuracy: CompositeAccuracy::TIME_ACCURATE,
             })
-            .expect("send discontinuous render");
-        match receiver.recv().expect("receive discontinuous render") {
-            WorkerCommand::Render {
-                request_id,
-                cancel_generation,
-                ..
-            } => {
-                assert_eq!(request_id, 5);
-                assert!(cancel_generation > rewind_generation);
-            }
-            _ => panic!("discontinuous command was not a render"),
-        }
-        assert!(
-            active.superseded(),
-            "discontinuity did not cancel active work"
-        );
-        assert!(
-            !commands.render_generation_is_current(first_generation),
-            "queued output from the old playback generation remained current"
-        );
+            .unwrap();
+        let (id, disc_gen) = recv_render();
+        assert_eq!(id, 5);
+        assert!(disc_gen > rewind_gen);
+        assert!(!commands.render_generation_is_current(first_gen));
         assert!(commands.render_generation_is_current(cancel_generation.load(Ordering::Acquire)));
     }
+}
+
+fn apply_gpu_memory_budget(gib: Fraction) {
+    let bytes = gib
+        .numer()
+        .zip(gib.denom())
+        .filter(|&(n, d)| *n > 0 && *d > 0)
+        .map(|(n, d)| {
+            (u128::from(*n).saturating_mul(1024 * 1024 * 1024) / u128::from(*d))
+                .min(u128::from(u64::MAX)) as u64
+        });
+    ika_video_render::device::set_user_gpu_memory_budget_bytes(bytes);
 }

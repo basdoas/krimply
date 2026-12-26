@@ -22,13 +22,27 @@ static METADATA_CACHE: LazyLock<Mutex<HashMap<DiscoveryKey, Metadata>>> =
     LazyLock::new(Mutex::default);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct FileStamp {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    size: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        let meta = path.metadata().ok();
+        Self {
+            path: path.to_path_buf(),
+            modified: meta.as_ref().and_then(|m| m.modified().ok()),
+            size: meta.as_ref().map_or(0, std::fs::Metadata::len),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct DiscoveryKey {
-    binary: PathBuf,
-    binary_modified: Option<SystemTime>,
-    binary_size: u64,
-    blend: PathBuf,
-    blend_modified: Option<SystemTime>,
-    blend_size: u64,
+    binary: FileStamp,
+    blend: FileStamp,
 }
 
 pub fn require_support() -> Result<(), String> {
@@ -173,64 +187,44 @@ pub fn probe(binary: &Path) -> Result<(), String> {
     session.shutdown()
 }
 
+fn metadata_cache() -> std::sync::MutexGuard<'static, HashMap<DiscoveryKey, Metadata>> {
+    METADATA_CACHE
+        .lock()
+        .expect("Blender metadata cache lock poisoned")
+}
+
 pub fn discover(binary: &Path, blend: &Path) -> Result<Metadata, String> {
     let blend = shrimply_trust_core::require(blend)?;
     let blend = blend.as_path();
-    let key = DiscoveryKey::new(binary, blend);
-    if let Some(metadata) = METADATA_CACHE
-        .lock()
-        .expect("Blender metadata cache lock poisoned")
-        .get(&key)
-        .cloned()
-    {
+    let key = DiscoveryKey {
+        binary: FileStamp::of(binary),
+        blend: FileStamp::of(blend),
+    };
+    if let Some(metadata) = metadata_cache().get(&key).cloned() {
         return Ok(metadata);
     }
     let mut session = Session::spawn(binary, Some(blend))?;
     let metadata = session.metadata.clone();
     session.shutdown()?;
-    let mut cache = METADATA_CACHE
-        .lock()
-        .expect("Blender metadata cache lock poisoned");
-    cache.retain(|cached, _| cached.binary != binary || cached.blend != blend);
+    let mut cache = metadata_cache();
+    cache.retain(|cached, _| cached.binary.path != binary || cached.blend.path != blend);
     cache.insert(key, metadata.clone());
     Ok(metadata)
 }
 
 pub fn invalidate_metadata(blend: &Path) {
-    METADATA_CACHE
-        .lock()
-        .expect("Blender metadata cache lock poisoned")
-        .retain(|key, _| key.blend != blend);
-}
-
-impl DiscoveryKey {
-    fn new(binary: &Path, blend: &Path) -> Self {
-        let binary_metadata = binary.metadata().ok();
-        let blend_metadata = blend.metadata().ok();
-        Self {
-            binary: binary.to_path_buf(),
-            binary_modified: binary_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.modified().ok()),
-            binary_size: binary_metadata.as_ref().map_or(0, std::fs::Metadata::len),
-            blend: blend.to_path_buf(),
-            blend_modified: blend_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.modified().ok()),
-            blend_size: blend_metadata.as_ref().map_or(0, std::fs::Metadata::len),
-        }
-    }
+    metadata_cache().retain(|key, _| key.blend.path != blend);
 }
 
 impl Session {
     pub fn open(binary: &Path, blend: &Path) -> Result<Self, String> {
-        Self::spawn(binary, Some(blend))
+        require_support()?;
+        let blend = shrimply_trust_core::require(blend)?;
+        Self::spawn(binary, Some(&blend))
     }
 
     fn spawn(binary: &Path, blend: Option<&Path>) -> Result<Self, String> {
         require_support()?;
-        let blend = blend.map(shrimply_trust_core::require).transpose()?;
-        let blend = blend.as_deref();
         if !binary.is_file() {
             return Err(format!(
                 "Blender binary does not exist: {}",
@@ -281,20 +275,17 @@ impl Session {
                         .try_wait()
                         .map_err(|error| format!("poll Blender worker: {error}"))?
                     {
-                        return Err(worker_exit_error(
-                            "Blender worker exited before connecting",
-                            status,
+                        return Err(with_worker_output(
+                            format!("Blender worker exited before connecting: {status}"),
                             &stderr_file,
                         ));
                     }
                     if started.elapsed() >= CONNECT_TIMEOUT {
-                        terminate(&mut child);
-                        let output = worker_output(&stderr_file);
-                        return Err(if output.is_empty() {
-                            "Blender worker did not connect within 30 seconds".into()
-                        } else {
-                            format!("Blender worker did not connect within 30 seconds\n\n{output}")
-                        });
+                        child.terminate();
+                        return Err(with_worker_output(
+                            "Blender worker did not connect within 30 seconds",
+                            &stderr_file,
+                        ));
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -306,12 +297,8 @@ impl Session {
         // macOS inherits the listener's nonblocking mode on accepted sockets.
         socket
             .set_nonblocking(false)
-            .map_err(|error| format!("configure Blender worker socket: {error}"))?;
-        socket
-            .set_read_timeout(Some(MESSAGE_TIMEOUT))
-            .map_err(|error| format!("configure Blender worker socket: {error}"))?;
-        socket
-            .set_write_timeout(Some(MESSAGE_TIMEOUT))
+            .and_then(|()| socket.set_read_timeout(Some(MESSAGE_TIMEOUT)))
+            .and_then(|()| socket.set_write_timeout(Some(MESSAGE_TIMEOUT)))
             .map_err(|error| format!("configure Blender worker socket: {error}"))?;
         let mut session = Self {
             child,
@@ -325,12 +312,10 @@ impl Session {
             Response::Hello { protocol } => {
                 return Err(format!("unsupported Blender worker protocol {protocol}"));
             }
-            Response::Error { message } => return Err(message),
             _ => return Err("Blender worker did not send its protocol handshake".into()),
         }
         session.metadata = match session.receive()? {
             Response::Metadata { scenes } => Metadata { scenes },
-            Response::Error { message } => return Err(message),
             _ => return Err("Blender worker did not send scene metadata".into()),
         };
         Ok(session)
@@ -359,20 +344,13 @@ impl Session {
                 byte_len,
                 pixel_format,
             } => {
-                let expected = usize::try_from(width)
-                    .ok()
-                    .and_then(|width| usize::try_from(height).ok().map(|height| (width, height)))
-                    .and_then(|(width, height)| width.checked_mul(height))
-                    .and_then(|pixels| pixels.checked_mul(4))
-                    .ok_or_else(|| "Blender frame dimensions overflow".to_string())?;
-                let byte_len = usize::try_from(byte_len)
-                    .map_err(|_| "Blender frame is too large for this system".to_string())?;
-                if byte_len != expected || byte_len > MAX_FRAME_BYTES {
+                let expected = (u64::from(width) * u64::from(height)).checked_mul(4);
+                if expected != Some(byte_len) || byte_len > MAX_FRAME_BYTES as u64 {
                     return Err(format!(
                         "Blender sent {byte_len} bytes for a {width}x{height} RGBA frame"
                     ));
                 }
-                let mut pixels = vec![0; byte_len];
+                let mut pixels = vec![0; byte_len as usize];
                 self.socket
                     .read_exact(&mut pixels)
                     .map_err(|error| format!("read Blender frame pixels: {error}"))?;
@@ -381,13 +359,11 @@ impl Session {
                         pixel.swap(0, 2);
                     }
                 }
-                let row_bytes = width as usize * 4;
-                for top in 0..height as usize / 2 {
-                    let bottom = height as usize - top - 1;
-                    let bottom_start = bottom * row_bytes;
-                    let (before_bottom, bottom_and_after) = pixels.split_at_mut(bottom_start);
-                    before_bottom[top * row_bytes..(top + 1) * row_bytes]
-                        .swap_with_slice(&mut bottom_and_after[..row_bytes]);
+                if !pixels.is_empty() {
+                    let mut rows = pixels.chunks_exact_mut(width as usize * 4);
+                    while let (Some(top), Some(bottom)) = (rows.next(), rows.next_back()) {
+                        top.swap_with_slice(bottom);
+                    }
                 }
                 Ok(RenderedFrame {
                     pixels,
@@ -395,7 +371,6 @@ impl Session {
                     height,
                 })
             }
-            Response::Error { message } => Err(message),
             _ => Err("unexpected Blender worker response while rendering".into()),
         }
     }
@@ -424,9 +399,12 @@ impl Session {
         self.socket
             .read_exact(&mut bytes)
             .map_err(|error| format!("read Blender worker response: {error}"))?;
-        let response = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("decode Blender worker response: {error}"))?;
-        Ok(response)
+        match serde_json::from_slice(&bytes)
+            .map_err(|error| format!("decode Blender worker response: {error}"))?
+        {
+            Response::Error { message } => Err(message),
+            response => Ok(response),
+        }
     }
 
     fn shutdown(&mut self) -> Result<(), String> {
@@ -442,42 +420,21 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
-            terminate(&mut self.child);
+            self.child.terminate();
         }
     }
 }
 
-fn terminate(child: &mut Child) {
-    child.terminate();
-}
-
-fn worker_exit_error(
-    context: &str,
-    status: std::process::ExitStatus,
-    stderr: &tempfile::NamedTempFile,
-) -> String {
-    let output = worker_output(stderr);
-    if output.is_empty() {
-        format!("{context}: {status}")
-    } else {
-        format!("{context}: {status}\n\n{output}")
-    }
-}
-
-fn worker_output(stderr: &tempfile::NamedTempFile) -> String {
-    let Ok(bytes) = std::fs::read(stderr.path()) else {
-        return String::new();
-    };
+fn with_worker_output(message: impl std::fmt::Display, stderr: &tempfile::NamedTempFile) -> String {
     const MAX_CAPTURE_BYTES: usize = 16 * 1024;
-    let start = bytes.len().saturating_sub(MAX_CAPTURE_BYTES);
-    String::from_utf8_lossy(&bytes[start..]).trim().to_string()
-}
-
-pub fn binary_label(path: Option<&Path>) -> String {
-    path.map_or_else(
-        || "Not configured".to_string(),
-        |path| path.display().to_string(),
-    )
+    let output = std::fs::read(stderr.path()).ok().map(|bytes| {
+        let start = bytes.len().saturating_sub(MAX_CAPTURE_BYTES);
+        String::from_utf8_lossy(&bytes[start..]).trim().to_string()
+    });
+    match output {
+        Some(output) if !output.is_empty() => format!("{message}\n\n{output}"),
+        _ => message.to_string(),
+    }
 }
 
 pub fn canonical_binary(path: &Path) -> Result<PathBuf, String> {

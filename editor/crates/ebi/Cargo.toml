@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ebi-core", "crates/ebi-data", "crates/ebi-lang", "crates/ebi-render", "crates/ebi-runtime", "crates/ebi-cli", "crates/ebi-lsp", "crates/ebi-presenter", "crates/ebi-web", "crates/ebi-editor"]
+members = ["crates/ebi-core", "crates/ebi-data", "crates/ebi-lang", "crates/ebi-render", "crates/ebi-runtime", "crates/ebi-cli", "crates/ebi-lsp", "crates/ebi-web", "crates/ebi-editor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,7 +10,9 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 ika = { path = "../ika" }
 nori = { path = "../nori" }
+nori-input = { path = "../nori-input", default-features = false }
 ika-fonts = { path = "../../../core/crates/ika-fonts" }
+shrimply-dependency-queue = { path = "../../../core/crates/dependency-queue" }
 shrimply-resource-pipeline = { path = "../../../core/crates/resource-pipeline" }
 shrimply-asset = { path = "../../../core/crates/asset" }
 panko = { path = "../../../core/crates/panko" }
@@ -23,7 +25,7 @@ ebi-editor = { path = "crates/ebi-editor" }
 ebi-lang = { path = "crates/ebi-lang", default-features = false }
 ebi-render = { path = "crates/ebi-render" }
 ebi-runtime = { path = "crates/ebi-runtime" }
-shrimply-cross-ui-theme = { path = "../ui/theme/cross-ui-theme" }
+nori-theme = { path = "../nori-theme" }
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 pollster = "1"
 lyon_path = "1"
@@ -41,14 +43,18 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 toml = "1"
 tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 turso_core = { version = "=0.8.4", default-features = false, features = ["fs", "json", "uuid"] }
 turso_parser = "=0.8.4"
 serde_yaml_ng = "0.10"
 notify = "9"
-imbl = { version = "7.0.2", features = ["serde"] }
+imbl = { version = "7", features = ["serde"] }
 regex = "1"
 
 [profile.release]
 lto = "thin"
 
+[patch.crates-io]
+naga = { path = "../../../target/wgpu/naga" }
+wgpu = { path = "../../../target/wgpu/wgpu" }

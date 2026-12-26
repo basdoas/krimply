@@ -11,69 +11,139 @@ pub(super) struct Context<'a> {
     pub peers: &'a RefCell<peers::Peers>,
 }
 
+impl Context<'_> {
+    pub(super) async fn commit(
+        &self,
+        candidate: Project,
+        original: &str,
+        label: &str,
+        change: Option<ProjectChange>,
+        canceled: &CancelToken,
+    ) -> Result<(), String> {
+        let (candidate, _) = commit_candidate(
+            self.project,
+            self.remote,
+            candidate,
+            original,
+            label,
+            None,
+            false,
+            canceled,
+        )
+        .await?;
+        replace_live_project(self.project, self.player, self.selection, candidate, change);
+        Ok(())
+    }
+}
+
 pub(super) async fn call(
     context: Context<'_>,
     mut call: ApiCall,
-    canceled: Arc<AtomicBool>,
+    canceled: CancelToken,
 ) -> Result<Value, String> {
-    let Context {
-        project,
-        player,
-        selection,
-        preferences,
-        remote,
-        peers,
-    } = context;
     let definition = commands::get(&call.name)?;
     call.arguments = (definition.validate)(call.arguments)?;
     call.name = definition.name.into();
     if call.arguments.get("scope").is_some_and(Value::is_null) {
         call.arguments["scope"] = json!({"sequence_path":[]});
     }
-    if call
-        .if_revision
-        .as_ref()
-        .is_some_and(|expected| preview::revision(&project.borrow()).as_ref() != Ok(expected))
-    {
+    if call.if_revision.as_ref().is_some_and(|expected| {
+        preview::revision(&context.project.borrow()).as_ref() != Ok(expected)
+    }) {
         return Err("revision conflict: project changed; inspect it and retry".into());
     }
-    if matches!(
-        call.name.as_str(),
-        "list_project_versions"
-            | "show_project_version"
-            | "diff_project_versions"
-            | "name_project_version"
-            | "restore_project_version"
-    ) {
-        if remote.is_none() {
-            return Err("Version history requires a shared project".into());
+    if call.name == "export_snapshot" {
+        let req = decode!(ExportSnapshotRequest, call.arguments);
+        let destination = PathBuf::from(req.destination);
+        if !destination.is_absolute()
+            || !document::is_snapshot_path(&destination)
+            || destination.try_exists().map_err(text)?
+        {
+            return Err("Choose a new .shrimp snapshot file".into());
         }
-        let path = shrimply_project_document::project::active_project_path();
-        return super::project_history::execute(path, call, canceled).await;
+        if !call.dry_run {
+            let snapshot = context.project.borrow().clone();
+            attached::save_copy(&destination, snapshot, document::create_new_project_file).await?;
+        }
+        return Ok(json!({"destination":destination,"dry_run":call.dry_run}));
+    }
+    if project_history::handles(&call.name) {
+        if context.remote.is_none() && call.name == "restore_project_version" {
+            let req = decode!(RestoreVersionRequest, call.arguments);
+            if req.operation_id.is_some() {
+                return Err("--operation-id is only supported by the project server".into());
+            }
+            let original = content_revision(&context.project.borrow())?;
+            let path = document::active_project_path();
+            let head = context
+                .project
+                .borrow()
+                .shared_revision
+                .clone()
+                .ok_or("Missing local revision")?;
+            let current = head.load(Ordering::Acquire);
+            if req.expected_head != current {
+                return Err(format!(
+                    "revision conflict: expected {}, found {current}",
+                    req.expected_head
+                ));
+            }
+            let mut candidate = run_blocking("Read local revision", move || {
+                shrimply_project_service::HistoryWorkspace::open(&path)?
+                    .ok_or("Missing project history")?
+                    .checkout_revision(req.revision)
+            })
+            .await?;
+            let revision = if call.dry_run {
+                req.expected_head
+            } else {
+                candidate.copy_view_state_from(&context.project.borrow());
+                context
+                    .commit(
+                        candidate,
+                        &original,
+                        &format!("Restore r{}", req.revision),
+                        None,
+                        &canceled,
+                    )
+                    .await?;
+                head.load(Ordering::Acquire)
+            };
+            return Ok(
+                json!({"revision":revision,"restored_from":req.revision,"dry_run":call.dry_run}),
+            );
+        }
+        return project_history::execute(document::active_project_path(), call, canceled).await;
+    }
+    if context.remote.is_some()
+        && matches!(
+            call.name.as_str(),
+            "get_manim_clip" | "set_manim_clip" | "reload_manim_source"
+        )
+    {
+        return Err("Manim clips are only supported in local projects".into());
     }
     if call.dry_run {
-        return preview::dry_run(&call, &snapshot(project, player, selection)?);
+        return preview::dry_run(
+            &call,
+            &snapshot(context.project, context.player, context.selection)?,
+        );
     }
     if preview::is_snapshot_query(&call.name) {
-        let snapshot = snapshot(project, player, selection)?;
+        let snapshot = snapshot(context.project, context.player, context.selection)?;
         if call.name == "get_clip_info" {
-            let (sender, receiver) = async_channel::bounded(1);
-            thread::Builder::new()
-                .name("shrimply-clip-metadata".into())
-                .spawn(move || {
-                    let result = preview::query_call(&call.name, call.arguments, &snapshot)
-                        .and_then(|value| preview::with_state(value, &snapshot.project, "saved"));
-                    let _ = sender.send_blocking(result);
-                })
-                .map_err(|error| error.to_string())?;
-            return receiver.recv().await.map_err(|error| error.to_string())?;
+            return run_blocking("clip metadata", move || {
+                preview::query_call(&call.name, call.arguments, &snapshot)
+                    .and_then(|value| preview::with_state(value, &snapshot.project, "saved"))
+            })
+            .await;
         }
         return preview::query_call(&call.name, call.arguments, &snapshot);
     }
     if let Some(request) = preview::edit_request(&call.name, call.arguments.clone())? {
-        return apply_edit(context, request, call.if_revision.is_none(), canceled).await;
+        return apply_edit(&context, request, call.if_revision.is_none(), canceled).await;
     }
-    if remote.is_some()
+    if context.remote.is_some()
         && !definition.read_only
         && !matches!(
             call.name.as_str(),
@@ -90,129 +160,159 @@ pub(super) async fn call(
     {
         return Err("this operation requires a shared document edit".into());
     }
-    macro_rules! decode {
-        ($type:ty) => {
-            serde_json::from_value::<$type>(call.arguments).map_err(|error| error.to_string())?
-        };
-    }
     let query_revision = definition
         .read_only
-        .then(|| content_revision(&project.borrow()))
+        .then(|| content_revision(&context.project.borrow()))
         .transpose()?;
-    let result = match call.name.as_str() {
-        "player_performance" => Ok(peers.borrow_mut().performance()),
+    let mut result = match call.name.as_str() {
+        "player_performance" => Ok(context.peers.borrow_mut().performance()),
         "get_ebi_clip" => {
-            super::ebi::get_ebi_clip(project, decode!(GetEbiClipRequest), canceled).await
+            ebi::get_ebi_clip(
+                context.project,
+                decode!(GetEbiClipRequest, call.arguments),
+                canceled,
+            )
+            .await
         }
         "set_ebi_clip" => {
-            super::ebi::set_ebi_clip(
-                project,
-                player,
-                selection,
-                remote,
-                decode!(SetEbiClipRequest),
+            ebi::set_ebi_clip(
+                &context,
+                decode!(SetEbiClipRequest, call.arguments),
                 canceled,
             )
             .await
         }
         "check_project_ebi" => {
-            let request = decode!(ProjectFileRequest);
-            super::ebi::check_project_file(
-                project,
-                request.path,
-                preferences::snapshot(preferences).default_visual_duration,
+            ebi::check_project_file(
+                &context,
+                decode!(ProjectFileRequest, call.arguments).path,
                 canceled,
             )
             .await
         }
-        "get_manim_clip" => get_manim_clip(project, decode!(GetManimClipRequest), canceled).await,
-        "set_manim_clip" => {
-            set_manim_clip(project, player, decode!(SetManimClipRequest), canceled).await
+        "get_manim_clip" => {
+            manim::get_manim_clip(
+                context.project,
+                decode!(GetManimClipRequest, call.arguments),
+                canceled,
+            )
+            .await
         }
-        "reload_manim_source" => reload_manim_source(project, decode!(ReloadManimSourceRequest)),
-        "list_tts_models" => list_tts_models(preferences, canceled).await,
-        "list_stt_models" => list_stt_models(preferences, canceled).await,
+        "set_manim_clip" => {
+            manim::set_manim_clip(
+                &context,
+                decode!(SetManimClipRequest, call.arguments),
+                canceled,
+            )
+            .await
+        }
+        "reload_manim_source" => manim::reload_manim_source(
+            context.project,
+            decode!(ReloadManimSourceRequest, call.arguments),
+        ),
+        "list_tts_models" => speech::list_tts_models(context.preferences, canceled).await,
+        "list_stt_models" => speech::list_stt_models(context.preferences, canceled).await,
         "transcribe_audio" => {
-            transcribe_audio(
-                project,
-                player,
-                selection,
-                preferences,
-                remote,
-                decode!(TranscribeAudioRequest),
+            speech::transcribe_audio(
+                &context,
+                decode!(TranscribeAudioRequest, call.arguments),
                 canceled,
             )
             .await
         }
         "generate_tts" => {
-            generate_tts(
-                project,
-                player,
-                selection,
-                preferences,
-                remote,
-                decode!(GenerateTtsRequest),
+            speech::generate_tts(
+                &context,
+                decode!(GenerateTtsRequest, call.arguments),
                 canceled,
             )
             .await
         }
-        "view_frame" => view_frame(project, decode!(ViewFrameRequest).frame, canceled).await,
+        "view_frame" => {
+            frames::view_frame(
+                context.project,
+                decode!(ViewFrameRequest, call.arguments).frame,
+                canceled,
+            )
+            .await
+        }
         "analyze_transparent_fill" => {
-            analyze_transparent_fill(
-                project,
-                player,
-                decode!(AnalyzeTransparentFillRequest),
+            frames::analyze_transparent_fill(
+                &context,
+                decode!(AnalyzeTransparentFillRequest, call.arguments),
                 canceled,
             )
             .await
         }
         "seek_playhead" => {
-            let frame = decode!(SeekPlayheadRequest).frame;
-            let fps = project.borrow().fps;
+            let SeekPlayheadRequest { frame, editor_id } =
+                decode!(SeekPlayheadRequest, call.arguments);
+            let fps = context.project.borrow().fps;
             let position =
                 time_from_frame(frame, fps).ok_or("frame exceeds the supported exact range")?;
-            player_state::seek_time(player, position);
-            {
-                let mut current = project.borrow_mut();
-                current.cursor_position = Some(position);
-                shrimply_project_document::project::save_view_state(&current);
+            let editor = peers::seek(context.peers, editor_id, position).await?;
+            player_state::seek_time(context.player, position);
+            context.project.borrow_mut().cursor_position = Some(position);
+            let mut result = to_json(&shrimply_editing_api::query::frame_time_from_time(
+                position, fps, false,
+            ))?;
+            if let Some(id) = editor {
+                result["editor_id"] = json!(id);
+            } else {
+                document::save_view_state(&context.project.borrow());
+                document::save()?;
             }
-            shrimply_project_document::project::save()?;
-            serde_json::to_value(shrimply_editing_api::query::frame_time(frame, fps)?)
-                .map_err(|error| error.to_string())
+            Ok(result)
         }
-        "project_save" => {
-            shrimply_project_document::project::save()?;
-            Ok(json!({"saved":true}))
-        }
-        "project_close" => {
-            shrimply_project_document::project::save()?;
-            Ok(json!({"saved":true,"closing":true}))
+        "project_save" | "project_close" => {
+            if call.name == "project_close"
+                && context.remote.is_none()
+                && !context.peers.borrow_mut().active().is_empty()
+            {
+                return Err(
+                    "Close all editor windows on this branch before stopping its session.".into(),
+                );
+            }
+            document::save()?;
+            if context.remote.is_none() {
+                let path = active_project_path();
+                run_blocking("Flush local project", move || {
+                    shrimply_project_service::local::flush(&path)
+                })
+                .await?;
+            }
+            Ok(if call.name == "project_close" {
+                json!({"saved":true,"closing":true})
+            } else {
+                json!({"saved":true})
+            })
         }
         "history_undo" | "history_redo" => {
-            if canceled.load(Ordering::Acquire) {
+            if canceled.is_cancelled() {
                 return Err("request was canceled before history commit".into());
             }
-            use shrimply_project_document::project as document;
-
             let redo = call.name == "history_redo";
-            let captured = EditorSelection::capture(selection, &project.borrow());
-            let changed = if let Some(remote) = remote {
+            let captured = EditorSelection::capture(context.selection, &context.project.borrow());
+            let changed = if let Some(remote) = context.remote {
                 if let Some(mut candidate) = document::history_destination(redo) {
-                    let before = project.borrow().clone();
+                    let before = context.project.borrow().clone();
                     candidate.copy_view_state_from(&before);
-                    let (candidate, _) = super::remote::Session::publish(
+                    let (candidate, _) = remote::Session::publish(
                         remote,
                         before,
                         candidate,
                         if redo { "Redo edit" } else { "Undo edit" },
                         Uuid::new_v4(),
-                        canceled.clone(),
+                        false,
+                        canceled,
                     )
                     .await?;
-                    let mut current = project.borrow_mut();
+                    let mut current = context.project.borrow_mut();
                     let changed = if redo { document::redo } else { document::undo }(&mut current);
                     if changed {
+                        if content_revision(&current)? != content_revision(&candidate)? {
+                            document::commit_peer_snapshot(&candidate)?;
+                        }
                         *current = candidate;
                     }
                     changed
@@ -220,37 +320,24 @@ pub(super) async fn call(
                     false
                 }
             } else {
-                document::change_history_saved(&mut project.borrow_mut(), redo)?
+                document::change_history_saved(&mut context.project.borrow_mut(), redo)?
             };
             if changed {
-                let project = project.borrow();
-                captured.reconcile(&project).restore(selection, &project);
-                player_state::refresh_project(
-                    player,
-                    ProjectChange {
-                        duration: Some(project.duration()),
-                        frame_rate: Some(project.fps),
-                        audio: true,
-                        video: true,
-                        captions: true,
-                        inspector: true,
-                        audio_beats: true,
-                        audio_waveforms: true,
-                        live_preview: true,
-                        ..Default::default()
-                    },
-                );
+                let current = context.project.borrow();
+                captured
+                    .reconcile(&current)
+                    .restore(context.selection, &current);
+                player_state::refresh_project(context.player, full_project_change(&current));
             }
-            Ok(
-                json!({"changed":changed,"can_undo":shrimply_project_document::project::can_undo(),"can_redo":shrimply_project_document::project::can_redo()}),
-            )
+            Ok(json!({
+                "changed": changed,
+                "can_undo": document::can_undo(),
+                "can_redo": document::can_redo(),
+            }))
         }
-        "get_version" => {
-            serde_json::to_value(BuildVersion::current()).map_err(|error| error.to_string())
-        }
+        "get_version" => to_json(&BuildVersion::current()),
         _ => Err(format!("{} is a CLI lifecycle command", call.name)),
     }?;
-    let mut result = result;
     if let Some(revision) = query_revision
         && let Some(object) = result.as_object_mut()
     {

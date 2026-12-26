@@ -1,335 +1,178 @@
-use serde::de::DeserializeOwned;
-use shrimply_project_document::project::VideoItem;
+use shrimply_editor_state::player_state::ProjectChange;
+use shrimply_project_document::project::{Time, VideoItem};
 use shrimply_visual_modifiers::{
     ModifierEffect, RasterModifierEffect,
-    color_grading::{ColorGradingGamut, ColorGradingModifier, ColorGradingTransfer},
+    color_grading::{
+        ColorGradingGamut, ColorGradingModifier, ColorGradingTransfer, ColorSpaceTransformModifier,
+        LutModifier,
+    },
 };
 
-use crate::{ControlKind, InspectorControl, InspectorRuntime, InspectorSection, NumberSpec};
+use crate::{
+    ControlKind, InspectorCommit, InspectorControl, InspectorController, InspectorRuntime,
+    InspectorSection, InspectorTarget,
+    present::{SectionBuilder, UNIT, choice, enum_text},
+};
+
+fn evaluate_grading(value: &ColorGradingModifier, t: Time) -> [f32; 31] {
+    [
+        value.lift[0].value_at(t),
+        value.lift[1].value_at(t),
+        value.lift[2].value_at(t),
+        value.gamma[0].value_at(t),
+        value.gamma[1].value_at(t),
+        value.gamma[2].value_at(t),
+        value.gain[0].value_at(t),
+        value.gain[1].value_at(t),
+        value.gain[2].value_at(t),
+        value.offset[0].value_at(t),
+        value.offset[1].value_at(t),
+        value.offset[2].value_at(t),
+        value.lift_saturation.value_at(t),
+        value.gamma_saturation.value_at(t),
+        value.gain_saturation.value_at(t),
+        value.kelvin.value_at(t),
+        value.tint.value_at(t),
+        value.exposure.value_at(t),
+        value.highlight_recovery.value_at(t),
+        value.contrast.value_at(t),
+        value.midpoint.value_at(t),
+        value.highlights.value_at(t),
+        value.shadows.value_at(t),
+        value.saturation.value_at(t),
+        value.vibrance.value_at(t),
+        value.hue_shift.value_at(t),
+        value.mix.value_at(t),
+        value.hue_center.value_at(t),
+        value.hue_range.value_at(t),
+        value.luma_min.value_at(t),
+        value.luma_max.value_at(t),
+    ]
+}
 
 pub(super) fn presentation(
     value: &ColorGradingModifier,
+    index: usize,
+    modifier_id: uuid::Uuid,
+    runtime: InspectorRuntime,
+) -> InspectorSection {
+    let mut b = SectionBuilder::new(format!("/modifiers/{index}/effect/effect/config"), runtime);
+    let vals = evaluate_grading(value, runtime.local_time.unwrap_or(Time::ZERO));
+    let mut control =
+        InspectorControl::new(ControlKind::ColorGrading, b.path("grading"), "").target(modifier_id);
+    control.components = vals.iter().map(|v| format!("{v}")).collect();
+    b.add(control);
+    b.finish(None)
+}
+
+pub(super) fn cst_presentation(
+    value: &ColorSpaceTransformModifier,
+    index: usize,
+    modifier_id: uuid::Uuid,
+    runtime: InspectorRuntime,
+) -> InspectorSection {
+    let mut b = SectionBuilder::new(format!("/modifiers/{index}/effect/effect/config"), runtime);
+    let sel = |path, label, val: String, commit, choices: &[(&str, &str)]| {
+        choice(path, label, val, choices, commit).target(modifier_id)
+    };
+    for (field, label, selection, commit, choices, tip) in [
+        (
+            "input_transfer",
+            "Input transfer",
+            enum_text(value.input_transfer),
+            "edit-cst-input-space",
+            ColorGradingTransfer::CHOICES,
+            "Color transfer curve entering the transform",
+        ),
+        (
+            "input_gamut",
+            "Input gamut",
+            enum_text(value.input_gamut),
+            "edit-cst-input-space",
+            ColorGradingGamut::CHOICES,
+            "Color primaries entering the transform",
+        ),
+        (
+            "output_transfer",
+            "Output transfer",
+            enum_text(value.output_transfer),
+            "edit-cst-output-space",
+            ColorGradingTransfer::CHOICES,
+            "Color transfer curve passed to the next modifier",
+        ),
+        (
+            "output_gamut",
+            "Output gamut",
+            enum_text(value.output_gamut),
+            "edit-cst-output-space",
+            ColorGradingGamut::CHOICES,
+            "Color primaries passed to the next modifier",
+        ),
+    ] {
+        b.add(sel(b.path(field), label, selection, commit, choices).tooltip(tip));
+    }
+    b.finish(None)
+}
+
+pub(super) fn lut_presentation(
+    project: &shrimply_project_document::project::Project,
+    value: &LutModifier,
     source: &shrimply_asset::Asset,
     index: usize,
     modifier_id: uuid::Uuid,
     runtime: InspectorRuntime,
 ) -> InspectorSection {
-    let base = format!("/modifiers/{index}/effect/effect/config");
-    let mut section = InspectorSection::default();
-
+    let mut b = SectionBuilder::new(format!("/modifiers/{index}/effect/effect/config"), runtime);
+    let sel = |path, label, val: String, commit, choices: &[(&str, &str)]| {
+        choice(path, label, val, choices, commit).target(modifier_id)
+    };
     if value.use_embedded_braw_lut
         || source
             .path()
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("braw"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("braw"))
     {
-        section.add(
-            color_selector(
-                format!("{base}/use_embedded_braw_lut"),
+        b.add(
+            sel(
+                b.path("use_embedded_braw_lut"),
                 "LUT source",
                 value.use_embedded_braw_lut.to_string(),
-                "edit-color-grading-lut",
-                modifier_id,
+                "edit-lut",
                 &[("false", "LUT file"), ("true", "Embedded")],
             )
             .tooltip("Use the look stored in the clip. An SDK sidecar takes precedence."),
         );
     }
-
     if !value.use_embedded_braw_lut {
-        section.add(
+        b.add(
             InspectorControl::new(
                 ControlKind::Text,
-                format!("{base}/lut_path"),
+                b.path("lut_path"),
                 "LUT file (.cube, .spi1d, .spi3d)",
             )
             .value(value.lut_path.clone())
-            .immediate_commit("edit-color-grading-lut")
+            .immediate_commit("edit-lut")
             .target(modifier_id),
         );
-        if !value.lut_path.is_empty() {
-            if let Err(error) =
-                shrimply_visual_core::raster_modifiers::load_lut_cached(&value.lut_path)
-            {
-                section.add(
-                    InspectorControl::new(
-                        ControlKind::ReadOnly,
-                        format!("{base}/lut_status"),
-                        "LUT status",
-                    )
+        if !value.lut_path.is_empty()
+            && let Err(error) =
+                shrimply_visual_core::raster_modifiers::project_lut(project, &value.lut_path)
+        {
+            b.add(
+                InspectorControl::new(ControlKind::ReadOnly, b.path("lut_status"), "LUT status")
                     .value(error),
-                );
-            }
-            section.add(color_selector(
-                format!("{base}/lut_before_grade"),
-                "LUT position",
-                value.lut_before_grade.to_string(),
-                "edit-color-grading-lut",
-                modifier_id,
-                &[
-                    ("true", "Input (before grading)"),
-                    ("false", "Look (after grading)"),
-                ],
-            ));
-        }
-        let input_lut = value.lut_before_grade && !value.lut_path.is_empty();
-        for (field, label, selection, commit, choices) in [
-            (
-                "input_transfer",
-                if input_lut {
-                    "LUT output transfer"
-                } else {
-                    "Input transfer"
-                },
-                enum_text(value.input_transfer),
-                "edit-color-grading-input-space",
-                ColorGradingTransfer::CHOICES,
-            ),
-            (
-                "input_gamut",
-                if input_lut {
-                    "LUT output gamut"
-                } else {
-                    "Input gamut"
-                },
-                enum_text(value.input_gamut),
-                "edit-color-grading-input-space",
-                ColorGradingGamut::CHOICES,
-            ),
-            (
-                "output_transfer",
-                "Grade output transfer",
-                enum_text(value.output_transfer),
-                "edit-color-grading-output-space",
-                ColorGradingTransfer::CHOICES,
-            ),
-            (
-                "output_gamut",
-                "Grade output gamut",
-                enum_text(value.output_gamut),
-                "edit-color-grading-output-space",
-                ColorGradingGamut::CHOICES,
-            ),
-        ] {
-            let tooltip = if commit == "edit-color-grading-input-space" {
-                "Color encoding entering the grade"
-            } else {
-                "Color encoding passed to the next effect"
-            };
-            section.add(
-                color_selector(
-                    format!("{base}/{field}"),
-                    label,
-                    selection,
-                    commit,
-                    modifier_id,
-                    choices,
-                )
-                .tooltip(tooltip),
             );
         }
     }
-    if !value.use_embedded_braw_lut
+    let show_intensity = !value.use_embedded_braw_lut
         || matches!(
             shrimply_visual_core::raster_modifiers::embedded_braw_lut_for_grade(source),
             Ok(Some(_))
-        )
-    {
-        section.add(super::modifier_scalar_control(
-            format!("{base}/lut_intensity"),
-            "LUT intensity",
-            &value.lut_intensity,
-            runtime,
-            NumberSpec {
-                minimum: 0.0,
-                maximum: 1.0,
-                drag_step: 0.01,
-                digits: 2,
-                unit: "",
-            },
-            false,
-        ));
+        );
+    if show_intensity {
+        b.f32("intensity", "Intensity", &value.intensity, UNIT);
     }
-
-    for (field, label, channels, minimum, maximum) in [
-        ("lift", "Lift", &value.lift, -1.0, 1.0),
-        ("gamma", "Gamma", &value.gamma, 0.1, 4.0),
-        ("gain", "Gain", &value.gain, 0.0, 4.0),
-        ("offset", "Offset", &value.offset, -1.0, 1.0),
-    ] {
-        for (channel, (name, timeline)) in ["red", "green", "blue"]
-            .into_iter()
-            .zip(channels)
-            .enumerate()
-        {
-            section.add(super::modifier_scalar_control(
-                format!("{base}/{field}/{channel}"),
-                format!("{label} {name}"),
-                timeline,
-                runtime,
-                NumberSpec {
-                    minimum,
-                    maximum,
-                    drag_step: 0.01,
-                    digits: 2,
-                    unit: "",
-                },
-                false,
-            ));
-        }
-    }
-    for (field, label, timeline, minimum, maximum, drag_step, digits, unit) in [
-        (
-            "kelvin",
-            "White balance",
-            &value.kelvin,
-            2000.0,
-            15000.0,
-            25.0,
-            0,
-            "K",
-        ),
-        ("tint", "Tint", &value.tint, -100.0, 100.0, 1.0, 1, ""),
-        (
-            "exposure",
-            "Exposure",
-            &value.exposure,
-            -10.0,
-            10.0,
-            0.05,
-            2,
-            "stops",
-        ),
-        (
-            "highlight_recovery",
-            "Highlight recovery",
-            &value.highlight_recovery,
-            0.0,
-            1.0,
-            0.01,
-            2,
-            "",
-        ),
-        (
-            "contrast",
-            "Contrast",
-            &value.contrast,
-            0.0,
-            2.0,
-            0.01,
-            2,
-            "",
-        ),
-        (
-            "midpoint",
-            "Midpoint",
-            &value.midpoint,
-            0.05,
-            0.95,
-            0.01,
-            2,
-            "",
-        ),
-        (
-            "highlights",
-            "Highlights",
-            &value.highlights,
-            -1.0,
-            1.0,
-            0.01,
-            2,
-            "",
-        ),
-        ("shadows", "Shadows", &value.shadows, -1.0, 1.0, 0.01, 2, ""),
-        (
-            "saturation",
-            "Saturation",
-            &value.saturation,
-            0.0,
-            2.0,
-            0.01,
-            2,
-            "",
-        ),
-        (
-            "hue_shift",
-            "Hue shift",
-            &value.hue_shift,
-            -180.0,
-            180.0,
-            1.0,
-            2,
-            "°",
-        ),
-        (
-            "vibrance",
-            "Vibrance",
-            &value.vibrance,
-            -1.0,
-            1.0,
-            0.01,
-            2,
-            "",
-        ),
-        ("mix", "Grade mix", &value.mix, 0.0, 1.0, 0.01, 2, ""),
-        (
-            "hue_center",
-            "Qualifier hue",
-            &value.hue_center,
-            0.0,
-            360.0,
-            1.0,
-            2,
-            "°",
-        ),
-        (
-            "hue_range",
-            "Qualifier hue width",
-            &value.hue_range,
-            0.0,
-            360.0,
-            1.0,
-            2,
-            "°",
-        ),
-        (
-            "luma_min",
-            "Qualifier minimum luma",
-            &value.luma_min,
-            0.0,
-            1.0,
-            0.01,
-            2,
-            "",
-        ),
-        (
-            "luma_max",
-            "Qualifier maximum luma",
-            &value.luma_max,
-            0.0,
-            1.0,
-            0.01,
-            2,
-            "",
-        ),
-    ] {
-        section.add(super::modifier_scalar_control(
-            format!("{base}/{field}"),
-            label,
-            timeline,
-            runtime,
-            NumberSpec {
-                minimum,
-                maximum,
-                drag_step,
-                digits,
-                unit,
-            },
-            false,
-        ));
-    }
-
-    section
+    b.finish(None)
 }
 
 pub(super) fn set_field(
@@ -337,94 +180,127 @@ pub(super) fn set_field(
     path: &str,
     text: &str,
 ) -> Option<Result<bool, String>> {
-    let (index, field) = path.strip_prefix("/modifiers/")?.split_once('/')?;
-    if !matches!(
-        field,
-        "effect/effect/config/input_transfer"
-            | "effect/effect/config/output_transfer"
-            | "effect/effect/config/input_gamut"
-            | "effect/effect/config/output_gamut"
-            | "effect/effect/config/lut_path"
-            | "effect/effect/config/use_embedded_braw_lut"
-            | "effect/effect/config/lut_before_grade"
-    ) {
+    let (index, rest) = super::split_modifier_path(path, "effect/effect/config/")?;
+    if !matches!(rest, "lut_path" | "use_embedded_braw_lut") {
         return None;
     }
-    let Some(modifier) = index
-        .parse::<usize>()
-        .ok()
-        .and_then(|index| item.modifiers.get_mut(index))
-    else {
-        return Some(Err(
-            "color grading modifier is no longer available".to_string()
-        ));
+    let Some(modifier) = item.modifiers.get_mut(index) else {
+        return Some(Err("LUT modifier is no longer available".into()));
     };
     let ModifierEffect::Raster(effect) = &mut modifier.effect else {
         return None;
     };
-    let RasterModifierEffect::ColorGrading(value) = &mut **effect else {
+    let RasterModifierEffect::Lut(value) = &mut **effect else {
         return None;
     };
-    Some(match field {
-        "effect/effect/config/input_transfer" => set(&mut value.input_transfer, enum_value(text)),
-        "effect/effect/config/output_transfer" => set(&mut value.output_transfer, enum_value(text)),
-        "effect/effect/config/input_gamut" => set(&mut value.input_gamut, enum_value(text)),
-        "effect/effect/config/output_gamut" => set(&mut value.output_gamut, enum_value(text)),
-        "effect/effect/config/lut_path" => set(&mut value.lut_path, Ok(text.trim().to_string())),
-        "effect/effect/config/lut_before_grade" => set(
-            &mut value.lut_before_grade,
-            text.parse().map_err(|_| "Invalid LUT position".into()),
-        ),
-        "effect/effect/config/use_embedded_braw_lut" => {
+    Some(match rest {
+        "lut_path" => {
+            let next = text.trim();
+            if value.lut_path == next {
+                Ok(false)
+            } else {
+                value.lut_path = next.into();
+                Ok(true)
+            }
+        }
+        "use_embedded_braw_lut" => {
             let next = match text {
-                "true" => item.file.snapshot().and_then(|source| {
-                    shrimply_visual_core::raster_modifiers::embedded_braw_lut(source).map(|_| true)
+                "true" => item.file.snapshot().and_then(|s| {
+                    shrimply_visual_core::raster_modifiers::embedded_braw_lut(s).map(|_| true)
                 }),
                 "false" => Ok(false),
                 _ => Err("Invalid LUT source".into()),
             };
-            set(&mut value.use_embedded_braw_lut, next)
+            next.map(|next| {
+                let changed = value.use_embedded_braw_lut != next;
+                value.use_embedded_braw_lut = next;
+                changed
+            })
         }
         _ => unreachable!(),
     })
 }
 
-fn color_selector(
-    path: String,
-    label: &'static str,
-    value: String,
-    commit: &'static str,
-    modifier_id: uuid::Uuid,
-    choices: &[(&str, &str)],
-) -> InspectorControl {
-    InspectorControl::new(ControlKind::Selector, path, label)
-        .value(value)
-        .choices(
-            choices.iter().map(|v| v.0.to_string()).collect(),
-            choices.iter().map(|v| v.1.to_string()).collect(),
-        )
-        .immediate_commit(commit)
-        .target(modifier_id)
-}
+impl InspectorController {
+    /// Apply updated values from the interactive Color Grading widget (31 floats matching
+    /// `ControlKind::ColorGrading` component order), preserving keyframes at the playhead.
+    pub fn set_color_grading(
+        &self,
+        target: &InspectorTarget,
+        modifier_id: uuid::Uuid,
+        vals: &[f32; 31],
+        commit: InspectorCommit<'_>,
+    ) -> Result<[f32; 31], String> {
+        use shrimply_property_model::timeline_value::{
+            CurveEditPolicy, CurveKeyframeInsert, edit_curve_value,
+        };
+        let address = crate::timeline::video_item_address(target)?;
+        let playhead = shrimply_editor_state::player_state::current_time(&self.player_state);
+        let policy = CurveEditPolicy {
+            unchanged_keyframe_is_noop: true,
+            insert: CurveKeyframeInsert::Default,
+        };
+        let mut project = self.project.borrow_mut();
+        let t = project
+            .keyframe_time(address, playhead)
+            .unwrap_or(Time::ZERO);
+        let item = project
+            .video_item_mut(address)
+            .ok_or("Clip is no longer available")?;
+        let modifier = item
+            .modifiers
+            .iter_mut()
+            .find(|m| m.id == modifier_id)
+            .ok_or("Color grading modifier is no longer available")?;
+        let ModifierEffect::Raster(effect) = &mut modifier.effect else {
+            return Err("Selected modifier is not Color grading".into());
+        };
+        let RasterModifierEffect::ColorGrading(cg) = &mut **effect else {
+            return Err("Selected modifier is not Color grading".into());
+        };
+        let edit = |tv: &mut shrimply_property_model::timeline_value::TimelineValue<f32>,
+                    val: f32,
+                    min: f32,
+                    max: f32| {
+            let clamped = val.clamp(min, max);
+            edit_curve_value(tv, t, clamped, |a, b| (a - b).abs() < 1e-4, policy);
+        };
+        for ch in 0..3 {
+            edit(&mut cg.lift[ch], vals[ch], -1.0, 1.0);
+            edit(&mut cg.gamma[ch], vals[3 + ch], 0.1, 4.0);
+            edit(&mut cg.gain[ch], vals[6 + ch], 0.0, 4.0);
+            edit(&mut cg.offset[ch], vals[9 + ch], -1.0, 1.0);
+        }
+        edit(&mut cg.lift_saturation, vals[12], 0.0, 2.0);
+        edit(&mut cg.gamma_saturation, vals[13], 0.0, 2.0);
+        edit(&mut cg.gain_saturation, vals[14], 0.0, 2.0);
+        edit(&mut cg.kelvin, vals[15], 2000.0, 15000.0);
+        edit(&mut cg.tint, vals[16], -100.0, 100.0);
+        edit(&mut cg.exposure, vals[17], -10.0, 10.0);
+        edit(&mut cg.highlight_recovery, vals[18], 0.0, 1.0);
+        edit(&mut cg.contrast, vals[19], 0.0, 2.0);
+        edit(&mut cg.midpoint, vals[20], 0.05, 0.95);
+        edit(&mut cg.highlights, vals[21], -1.0, 1.0);
+        edit(&mut cg.shadows, vals[22], -1.0, 1.0);
+        edit(&mut cg.saturation, vals[23], 0.0, 2.0);
+        edit(&mut cg.vibrance, vals[24], -1.0, 1.0);
+        edit(&mut cg.hue_shift, vals[25], -180.0, 180.0);
+        edit(&mut cg.mix, vals[26], 0.0, 1.0);
+        edit(&mut cg.hue_center, vals[27], 0.0, 360.0);
+        edit(&mut cg.hue_range, vals[28], 0.0, 360.0);
+        edit(&mut cg.luma_min, vals[29], 0.0, 1.0);
+        edit(&mut cg.luma_max, vals[30], 0.0, 1.0);
 
-fn set<T: PartialEq>(field: &mut T, next: Result<T, String>) -> Result<bool, String> {
-    let next = next?;
-    if *field == next {
-        return Ok(false);
+        let snapshot = evaluate_grading(cg, t);
+        let deferred = matches!(commit, InspectorCommit::Deferred);
+        crate::model::commit_project(&project, commit);
+        drop(project);
+        self.refresh(ProjectChange {
+            video: true,
+            live_preview: true,
+            inspector: !deferred,
+            ..Default::default()
+        });
+        Ok(snapshot)
     }
-    *field = next;
-    Ok(true)
-}
-
-fn enum_text(value: impl serde::Serialize) -> String {
-    serde_json::to_value(value)
-        .expect("color grading enum must serialize")
-        .as_str()
-        .expect("color grading enum must be text")
-        .to_string()
-}
-
-fn enum_value<T: DeserializeOwned>(text: &str) -> Result<T, String> {
-    serde_json::from_value(serde_json::Value::String(text.to_string()))
-        .map_err(|error| format!("invalid color grading space: {error}"))
 }

@@ -1,28 +1,47 @@
-pub(crate) mod clipboard;
-mod controls;
 mod preferences;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod wallpaper;
 
-pub use controls::Header;
-pub use nori_desktop::{Command, DesktopWindow, Outcome};
-pub use preferences::{Preferences, WindowButtons};
+pub use nori_ui::{Caption as Command, WindowButtons};
+pub use nori_winit::{Outcome, WindowHost};
+pub use preferences::Preferences;
 
-use nori_desktop::{ResizeBorder, WindowBuilder};
+use nori_winit::{ResizeBorder, WindowBuilder};
+use shrimply_editing_api::protocol::BuildVersion;
 use winit::{error::OsError, event_loop::ActiveEventLoop};
 
-pub const HEADER: f32 = 48.0;
-
-pub fn create(event_loop: &ActiveEventLoop, editor: bool) -> Result<DesktopWindow, OsError> {
+pub fn create(event_loop: &ActiveEventLoop, editor: bool) -> Result<WindowHost, OsError> {
     let (initial, minimum) = if editor {
-        ([1200, 800], [680, 510])
+        ([1800, 1100], [360, 440])
     } else {
         ([760, 560], [440, 350])
     };
-    WindowBuilder::new("Krimply")
-        .application_id("io.github.basdoas.Krimply", "krimply")
+    let title = if BuildVersion::release_channel() == Some("dev") {
+        "Shrimply Dev"
+    } else {
+        "Shrimply"
+    };
+    let builder = builder(title);
+    #[cfg(target_arch = "wasm32")]
+    let builder = builder.canvas(crate::canvas());
+    builder
         .size(initial)
         .minimum_size(minimum)
-        // GtkWindow's resize band and corner extension in logical pixels.
-        .borderless(ResizeBorder::new(12.0).corner_extent(24.0))
-        .transparent(cfg!(target_os = "linux"))
         .build(event_loop)
+}
+
+pub fn builder(title: &str) -> WindowBuilder {
+    WindowBuilder::new(title)
+        .application_id(
+            if cfg!(debug_assertions) {
+                "dev.shrimply.Shrimply.Devel"
+            } else if BuildVersion::release_channel() == Some("dev") {
+                "dev.shrimply.Shrimply.Dev"
+            } else {
+                "dev.shrimply.Shrimply"
+            },
+            "shrimply",
+        )
+        .client_decorations(ResizeBorder::new(12.0).corner_extent(24.0))
+        .transparent(cfg!(any(target_os = "linux", target_os = "macos", windows)))
 }

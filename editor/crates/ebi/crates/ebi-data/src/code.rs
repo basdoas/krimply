@@ -2,9 +2,34 @@
 mod cache;
 #[cfg(any(feature = "native-text", target_arch = "wasm32"))]
 pub mod view;
+#[cfg(all(not(feature = "native-text"), not(target_arch = "wasm32")))]
+pub(crate) mod view {
+    pub fn range_bounds(
+        _: &ebi_core::Element,
+        _: &ebi_core::code::view::Range,
+    ) -> Result<[f64; 2], String> {
+        Err(
+            "Code range scrolling requires native text layout, which is unavailable in this build"
+                .into(),
+        )
+    }
+    pub fn resolve_pending(
+        element: &mut ebi_core::Element,
+        _: ebi_core::Fraction,
+    ) -> Result<(), String> {
+        if matches!(element.geometry.as_ref(), ebi_core::Geometry::Code { .. })
+            && crate::requires_resolution(element)
+        {
+            return Err(
+                "Code layout requires native text support, which is unavailable in this build"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
 use cache::{Identity, Parsed};
-use ebi_core::code::{Content, Document, Language};
-use ebi_core::code::{Highlight, Scope, SyntaxIssue};
+use ebi_core::code::{Content, Document, Highlight, Language, Scope, SyntaxIssue};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},
@@ -12,28 +37,15 @@ use std::{
 use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 
 const MAX_SYNTAX_NODES: usize = 200_000;
+const MAX_SYNTAX_DEPTH: usize = 256;
 
 /// Code selections are portable; turning them into visual rows requires a text renderer.
 pub fn range_bounds(
     element: &ebi_core::Element,
     selected: &ebi_core::code::view::Range,
 ) -> Result<[f64; 2], String> {
-    #[cfg(any(feature = "native-text", target_arch = "wasm32"))]
-    {
-        view::range_bounds(element, selected)
-    }
-    #[cfg(all(not(feature = "native-text"), not(target_arch = "wasm32")))]
-    {
-        let _ = (element, selected);
-        Err(
-            "Code range scrolling requires native text layout, which is unavailable in this build"
-                .into(),
-        )
-    }
+    view::range_bounds(element, selected)
 }
-const MAX_SYNTAX_DEPTH: usize = 256;
-const MAX_SYNTAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SYNTAX_CACHE_ENTRIES: usize = 32;
 pub type ParseProvider = fn(Document) -> Result<Document, String>;
 fn providers() -> &'static Mutex<BTreeMap<Language, ParseProvider>> {
     static PROVIDERS: OnceLock<Mutex<BTreeMap<Language, ParseProvider>>> = OnceLock::new();
@@ -85,105 +97,112 @@ type GrammarRef = std::rc::Rc<Grammar>;
 pub fn grammar(language: Language) -> Result<Option<GrammarRef>, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        static GRAMMARS: OnceLock<Mutex<BTreeMap<Language, GrammarRef>>> = OnceLock::new();
-        let mut registry = GRAMMARS
-            .get_or_init(Default::default)
-            .lock()
-            .expect("code grammar registry poisoned");
-        grammar_in(language, &mut registry)
+        static GRAMMARS: ebi_core::cache::SharedCache<Language, Grammar> =
+            ebi_core::cache::SharedCache::new(usize::MAX, 32);
+        if let Some(grammar) = GRAMMARS.get(&language) {
+            return Ok(Some(grammar));
+        }
+        let Some(grammar) = build_grammar(language)? else {
+            return Ok(None);
+        };
+        Ok(Some(GRAMMARS.insert(language, Arc::new(grammar), 0)))
     }
     #[cfg(target_arch = "wasm32")]
     {
         thread_local! {
             static GRAMMARS: std::cell::RefCell<BTreeMap<Language, GrammarRef>> = Default::default();
         }
-        GRAMMARS.with_borrow_mut(|registry| grammar_in(language, registry))
+        GRAMMARS.with_borrow_mut(|registry| {
+            if let Some(grammar) = registry.get(&language) {
+                return Ok(Some(grammar.clone()));
+            }
+            let Some(grammar) = build_grammar(language)? else {
+                return Ok(None);
+            };
+            let grammar = GrammarRef::new(grammar);
+            registry.insert(language, grammar.clone());
+            Ok(Some(grammar))
+        })
     }
 }
 
-fn grammar_in(
-    language: Language,
-    registry: &mut BTreeMap<Language, GrammarRef>,
-) -> Result<Option<GrammarRef>, String> {
-    if let Some(grammar) = registry.get(&language) {
-        return Ok(Some(grammar.clone()));
+fn build_grammar(language: Language) -> Result<Option<Grammar>, String> {
+    macro_rules! lang {
+        ($crate_name:ident, $query:ident, $folds:expr) => {
+            ($crate_name::LANGUAGE.into(), vec![$crate_name::$query], $folds)
+        };
+        ($lang:expr, [$($q:expr),+], $folds:expr) => {
+            ($lang.into(), vec![$($q),+], $folds)
+        };
     }
-    let (grammar, highlights, folds): (tree_sitter::Language, String, &str) = match language {
-        Language::Python => (
-            tree_sitter_python::LANGUAGE.into(),
-            tree_sitter_python::HIGHLIGHTS_QUERY.into(),
-            "[(function_definition) (class_definition) (if_statement) (for_statement) (while_statement) (try_statement) (with_statement) (match_statement)] @fold",
+    let (grammar, queries, folds): (tree_sitter::Language, Vec<&str>, &str) = match language {
+        Language::Python => lang!(
+            tree_sitter_python,
+            HIGHLIGHTS_QUERY,
+            "[(function_definition) (class_definition) (if_statement) (for_statement) (while_statement) (try_statement) (with_statement) (match_statement)] @fold"
         ),
-        Language::Rust => (
-            tree_sitter_rust::LANGUAGE.into(),
-            tree_sitter_rust::HIGHLIGHTS_QUERY.into(),
-            "[(function_item) (impl_item) (trait_item) (mod_item) (struct_item) (enum_item) (if_expression) (for_expression) (while_expression) (loop_expression) (match_expression)] @fold",
+        Language::Rust => lang!(
+            tree_sitter_rust,
+            HIGHLIGHTS_QUERY,
+            "[(function_item) (impl_item) (trait_item) (mod_item) (struct_item) (enum_item) (if_expression) (for_expression) (while_expression) (loop_expression) (match_expression)] @fold"
         ),
-        Language::JavaScript => (
-            tree_sitter_javascript::LANGUAGE.into(),
-            tree_sitter_javascript::HIGHLIGHT_QUERY.into(),
-            "[(function_declaration) (function_expression) (arrow_function) (method_definition) (class_declaration) (if_statement) (for_statement) (for_in_statement) (while_statement) (switch_statement) (try_statement) (object) (array)] @fold",
+        Language::JavaScript => lang!(
+            tree_sitter_javascript,
+            HIGHLIGHT_QUERY,
+            "[(function_declaration) (function_expression) (arrow_function) (method_definition) (class_declaration) (if_statement) (for_statement) (for_in_statement) (while_statement) (switch_statement) (try_statement) (object) (array)] @fold"
         ),
-        Language::TypeScript | Language::Tsx => (
+        Language::TypeScript | Language::Tsx => lang!(
             if language == Language::Tsx {
-                tree_sitter_typescript::LANGUAGE_TSX.into()
+                tree_sitter_typescript::LANGUAGE_TSX
             } else {
-                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT
             },
-            format!(
-                "{}\n{}",
+            [
                 tree_sitter_javascript::HIGHLIGHT_QUERY,
-                tree_sitter_typescript::HIGHLIGHTS_QUERY
-            ),
-            "[(function_declaration) (function_expression) (arrow_function) (method_definition) (class_declaration) (interface_declaration) (if_statement) (for_statement) (for_in_statement) (while_statement) (switch_statement) (try_statement) (object) (array)] @fold",
+                tree_sitter_typescript::HIGHLIGHTS_QUERY,
+                "(function_signature name: (identifier) @function) (method_signature name: (property_identifier) @function.method)"
+            ],
+            "[(function_declaration) (function_expression) (arrow_function) (method_definition) (class_declaration) (interface_declaration) (if_statement) (for_statement) (for_in_statement) (while_statement) (switch_statement) (try_statement) (object) (array)] @fold"
         ),
-        Language::C => (
-            tree_sitter_c::LANGUAGE.into(),
-            tree_sitter_c::HIGHLIGHT_QUERY.into(),
-            "[(function_definition) (struct_specifier) (enum_specifier) (if_statement) (for_statement) (while_statement) (switch_statement)] @fold",
+        Language::C => lang!(
+            tree_sitter_c,
+            HIGHLIGHT_QUERY,
+            "[(function_definition) (struct_specifier) (enum_specifier) (if_statement) (for_statement) (while_statement) (switch_statement)] @fold"
         ),
-        Language::Cpp => (
-            tree_sitter_cpp::LANGUAGE.into(),
-            format!(
-                "{}\n{}",
+        Language::Cpp => lang!(
+            tree_sitter_cpp::LANGUAGE,
+            [
                 tree_sitter_c::HIGHLIGHT_QUERY,
                 tree_sitter_cpp::HIGHLIGHT_QUERY
-            ),
-            "[(function_definition) (class_specifier) (struct_specifier) (enum_specifier) (namespace_definition) (if_statement) (for_statement) (while_statement) (switch_statement)] @fold",
+            ],
+            "[(function_definition) (class_specifier) (struct_specifier) (enum_specifier) (namespace_definition) (if_statement) (for_statement) (while_statement) (switch_statement)] @fold"
         ),
-        Language::Json => (
-            tree_sitter_json::LANGUAGE.into(),
-            tree_sitter_json::HIGHLIGHTS_QUERY.into(),
-            "[(object) (array)] @fold",
+        Language::Json => lang!(
+            tree_sitter_json,
+            HIGHLIGHTS_QUERY,
+            "[(object) (array)] @fold"
         ),
-        Language::Bash => (
-            tree_sitter_bash::LANGUAGE.into(),
-            tree_sitter_bash::HIGHLIGHT_QUERY.into(),
-            "[(function_definition) (if_statement) (for_statement) (while_statement) (case_statement) (subshell)] @fold",
+        Language::Bash => lang!(
+            tree_sitter_bash,
+            HIGHLIGHT_QUERY,
+            "[(function_definition) (if_statement) (for_statement) (while_statement) (case_statement) (subshell)] @fold"
         ),
-        Language::Toml => (
-            tree_sitter_toml_ng::LANGUAGE.into(),
-            tree_sitter_toml_ng::HIGHLIGHTS_QUERY.into(),
-            "[(table) (table_array_element) (array) (inline_table)] @fold",
+        Language::Toml => lang!(
+            tree_sitter_toml_ng,
+            HIGHLIGHTS_QUERY,
+            "[(table) (table_array_element) (array) (inline_table)] @fold"
         ),
-        Language::Yaml => (
-            tree_sitter_yaml::LANGUAGE.into(),
-            tree_sitter_yaml::HIGHLIGHTS_QUERY.into(),
-            "[(block_mapping_pair) (block_sequence_item) (flow_mapping) (flow_sequence)] @fold",
+        Language::Yaml => lang!(
+            tree_sitter_yaml,
+            HIGHLIGHTS_QUERY,
+            "[(block_mapping_pair) (block_sequence_item) (flow_mapping) (flow_sequence)] @fold"
         ),
-        Language::Sql => (
-            tree_sitter_sequel::LANGUAGE.into(),
-            tree_sitter_sequel::HIGHLIGHTS_QUERY.into(),
-            "(statement) @fold",
-        ),
+        Language::Sql => lang!(tree_sitter_sequel, HIGHLIGHTS_QUERY, "(statement) @fold"),
         Language::Auto | Language::Plain | Language::Ebi => return Ok(None),
     };
-    let config = GrammarRef::new(
-        Grammar::new(grammar, &highlights, folds)
-            .map_err(|error| format!("{} grammar: {error}", language.name()))?,
-    );
-    registry.insert(language, config.clone());
-    Ok(Some(config))
+    Grammar::new(grammar, &queries.join("\n"), folds)
+        .map(Some)
+        .map_err(|error| format!("{} grammar: {error}", language.name()))
 }
 
 type Capture = (usize, usize, usize, Arc<str>);
@@ -199,17 +218,9 @@ pub fn parse(document: Document) -> Result<Document, String> {
         .get(&document.language)
         .copied();
     if let Some(provider) = provider {
-        return cache::memo(
-            document,
-            Identity::Provider(provider as usize),
-            |document| {
-                let document = provider(document)?;
-                Ok(Arc::new(Parsed {
-                    bytes: cache::bytes(&document),
-                    document: Arc::new(document),
-                }))
-            },
-        );
+        return cache::memo(document, Identity::Provider(provider as usize), |doc| {
+            provider(doc).map(Parsed::new)
+        });
     }
     if let Some(grammar) = grammar(document.language)? {
         return parse_with(document, &grammar, true);
@@ -324,18 +335,17 @@ fn parse_tree(
     let mut folds = captures(&grammar.folds, tree.root_node(), document.text.as_bytes())?;
     folds.sort_by_key(|(_, start, end, _)| (*start, std::cmp::Reverse(*end)));
     folds.dedup_by_key(|(_, start, end, _)| (*start, *end));
-    let mut scopes = Vec::<Scope>::new();
+    let mut scopes = Vec::new();
     let mut parents = Vec::<(usize, usize, Arc<str>)>::new();
     let mut siblings = BTreeMap::<(Arc<str>, String), usize>::new();
     for (_, start, end, _) in folds {
-        let Some(node) = tree.root_node().descendant_for_byte_range(start, end) else {
+        let Some(node) = tree
+            .root_node()
+            .descendant_for_byte_range(start, end)
+            .filter(|n| !n.has_error())
+        else {
             continue;
         };
-        let start_line = node.start_position().row + 1;
-        let end_line = node.end_position().row + usize::from(node.end_position().column > 0);
-        if node.has_error() {
-            continue;
-        }
         while parents
             .last()
             .is_some_and(|(_, parent_end, _)| *parent_end <= start || *parent_end < end)
@@ -344,33 +354,24 @@ fn parse_tree(
         }
         let parent = parents
             .last()
-            .map(|(_, _, id)| id.clone())
-            .unwrap_or_else(|| Arc::from(""));
+            .map_or_else(|| Arc::from(""), |(_, _, id)| id.clone());
         let name = declaration_name(node)
-            .and_then(|node| node.utf8_text(document.text.as_bytes()).ok())
+            .and_then(|n| n.utf8_text(document.text.as_bytes()).ok())
             .unwrap_or("");
         let label = if name.is_empty() {
-            node.kind().to_string()
+            node.kind().to_owned()
         } else {
             format!("{}:{name}", node.kind())
         };
         let ordinal = siblings.entry((parent.clone(), label.clone())).or_default();
         *ordinal += 1;
-        let id: Arc<str> = format!(
-            "{}{label}#{}",
-            if parent.is_empty() {
-                String::new()
-            } else {
-                format!("{parent}/")
-            },
-            ordinal
-        )
-        .into();
+        let prefix = if parent.is_empty() { "" } else { "/" };
+        let id: Arc<str> = format!("{parent}{prefix}{label}#{ordinal}").into();
         scopes.push(Scope {
             id: id.clone(),
             label: label.into(),
-            start_line,
-            end_line,
+            start_line: node.start_position().row + 1,
+            end_line: node.end_position().row + usize::from(node.end_position().column > 0),
             start_byte: node.start_byte(),
             end_byte: node.end_byte(),
             depth: parents.len() + 1,
@@ -383,10 +384,7 @@ fn parse_tree(
         tree,
         visited.saturating_mul(std::mem::size_of::<usize>() * 8),
     );
-    Ok(Arc::new(Parsed {
-        bytes: cache::bytes(&document),
-        document: Arc::new(document),
-    }))
+    Ok(Parsed::new(document))
 }
 
 // Grammars expose declaration names through different native fields. Follow

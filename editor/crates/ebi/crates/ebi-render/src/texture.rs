@@ -12,8 +12,7 @@ pub fn install_texture_drawing() {
     ebi_core::math::texture::draw::install(ebi_core::math::texture::draw::Backend {
         rasterize,
         font_epoch: || {
-            ebi_data::font::system_font_epoch()
-                .map(|epoch| format!("{}:{}", epoch.revision, epoch.serial))
+            ebi_data::font::system_font_epoch().map(|e| format!("{}:{}", e.revision, e.serial))
         },
     });
 }
@@ -25,6 +24,7 @@ pub fn install_texture_shader() {
     let backend = browser::bake_shader;
     ebi_core::math::texture::shader::install(backend);
 }
+
 #[cfg(not(target_arch = "wasm32"))]
 fn rasterize(
     content: &Arc<Element>,
@@ -39,13 +39,12 @@ fn rasterize(
 use browser::rasterize;
 
 fn record(content: &Element, size: [u32; 2], work: usize) -> Result<Arc<Recording>, String> {
-    let viewport = Viewport {
+    let mut animation = Animation::for_viewport(&Viewport {
         width: size[0],
         height: size[1],
         dpi: 96,
         ..Default::default()
-    };
-    let mut animation = Animation::for_viewport(&viewport);
+    });
     animation.background = Color::parse("transparent")?;
     animation.duration = Fraction::from(1);
     animation.add(content.clone(), Fraction::from(0))?;

@@ -4,14 +4,9 @@
   clang,
   cmake,
   ffmpeg,
-  freetype,
   gcc,
   gnumake,
-  gobject-introspection,
-  gtk4,
-  gtksourceview5,
   lib,
-  libadwaita,
   libglvnd,
   lld,
   llvmPackages,
@@ -21,7 +16,6 @@
   openssl,
   pkg-config,
   pipewire,
-  poppler_gi,
   python3,
   ripgrep,
   rustToolchain,
@@ -29,7 +23,6 @@
   shrimply-oidn,
   spirv-tools,
   uv,
-  vte-gtk4,
   vulkan-headers,
   vulkan-loader,
   zlib,
@@ -42,13 +35,8 @@ mkShell {
     clang
     cmake
     ffmpeg
-    freetype
     gcc
     gnumake
-    gobject-introspection
-    gtk4
-    gtksourceview5
-    libadwaita
     libglvnd
     lld
     ninja
@@ -56,13 +44,11 @@ mkShell {
     openssl
     pkg-config
     pipewire
-    poppler_gi
     python3
     ripgrep
     shrimply-slang
     spirv-tools
     uv
-    vte-gtk4
     vulkan-headers
     vulkan-loader
   ];

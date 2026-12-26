@@ -1,29 +1,34 @@
-//! Toolkit-independent preview lifecycle, controls, guides, navigation, and GPU overlays.
+//! Nori preview lifecycle, controls, guides, navigation, and GPU overlays.
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
-    sync::{Arc, Mutex},
 };
 
-use ika::draw::Corners;
-use panko::{Affine2, Vec2};
-use shrimply_components_nori::input::{TouchAction, TouchChange, TouchInput};
+pub use crate::provider::PreviewTextLayout;
+use ika::gpu::{scene::ImageSampling, wgpu};
+use nori_ui::{Component, Frame, ResolvedTheme, canvas::ika_rect};
+use panko::Vec2;
+use shrimply_components_nori::input::{TouchAction, TouchChange, TouchInput, TransformGesture};
 pub use shrimply_paint_edit_nori::toolbar as paint_toolbar;
-pub use shrimply_preview_provider_nori::math::{pen_tilt, preview_scroll_delta};
+pub use shrimply_paint_edit_nori::{PaintPreviewMode, PaintTools};
+use shrimply_preview_provider_nori::canvas::{Appearance as BackgroundAppearance, draw_background};
 pub use shrimply_preview_provider_nori::{
     Color, Cursor, CursorUpdate, Key, KeyState, KeyboardEvent, Modifiers, PointerButton,
-    PointerEvent, PointerInput, PointerSample, PointerTool, PreviewCanvas, PreviewExtensionKey,
-    PreviewRefresh, PreviewResponse, PreviewTarget, PreviewViewport, Rect,
+    PointerEvent, PointerInput, PointerSample, PointerTool, PreviewCanvas, PreviewRefresh,
+    PreviewResponse, PreviewTarget, PreviewViewport, Rect,
 };
-use shrimply_project_document::project::{ItemAddress, PreviewGuides, Project, Time};
+use shrimply_project_document::project::{
+    ItemAddress, PaintItem, Project, Time, VideoItemContent, generated_item_time,
+};
 use shrimply_project_evaluation::{FrameAudioAnalysis, TransformExpressionCache};
 use shrimply_timeline_edit::selection_state::{self, SelectionState, SharedSelectionState};
+use uuid::Uuid;
 
 use crate::{
     captions::{self, CaptionAppearance},
-    controller::{self, Controller, PointerSequence, Preparation, PreparedProvider},
-    guides::{self, GuideCursor, GuideInput},
+    guides::{self, Guides},
     navigation::Navigation,
+    provider::{self, PreparedProvider},
 };
 
 mod text;
@@ -37,60 +42,14 @@ pub fn background_color(window_color: Color, fullscreen: bool) -> Color {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub struct BackgroundAppearance {
-    pub content_rect: Rect,
-    pub clip_rect: Rect,
-    pub background: Color,
-    pub shadow_size: u32,
-    pub pixel_scale: f32,
-}
-
-pub fn draw_background(target: &PreviewCanvas, appearance: BackgroundAppearance) {
-    shrimply_preview_provider_nori::canvas::draw_background(
-        target,
-        shrimply_preview_provider_nori::canvas::Appearance {
-            content_rect: Rect::from_min_max(
-                appearance.content_rect.min.max(appearance.clip_rect.min),
-                appearance.content_rect.max.min(appearance.clip_rect.max),
-            ),
-            background: appearance.background,
-            shadow_size: appearance.shadow_size,
-            pixel_scale: appearance.pixel_scale,
-        },
-    );
-}
-
-#[derive(Clone, Copy, PartialEq)]
 pub struct Configuration {
     pub size: Vec2,
     pub padding: u32,
     pub guides_visible: bool,
     pub fullscreen: bool,
-    pub snap_enabled: bool,
-    pub snap_radius: f32,
+    pub snap_radius: Option<f32>,
     pub navigation_enabled: bool,
     pub text_selection_color: Color<u8>,
-}
-
-impl Configuration {
-    fn fit(self, project: &Project) -> PreviewViewport {
-        guides::viewport(
-            self.size.round().as_ivec2(),
-            project.canvas_size,
-            self.padding,
-            self.guides_visible,
-            self.fullscreen,
-        )
-    }
-
-    fn bounds(self) -> Rect {
-        guides::bounds(
-            self.size,
-            self.padding,
-            self.guides_visible,
-            self.fullscreen,
-        )
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -116,101 +75,80 @@ pub fn video_sampling(
     upsample: shrimply_preferences_core::PreviewUpsampleMethod,
     downsample: shrimply_preferences_core::PreviewDownsampleMethod,
 ) -> ika::gpu::canvas::ImageSampling {
-    use ika::gpu::canvas::ImageSampling;
-    use shrimply_preferences_core::{PreviewDownsampleMethod, PreviewUpsampleMethod};
-    let smaller = content_size.x * pixel_scale < source_size[0] as f32
-        || content_size.y * pixel_scale < source_size[1] as f32;
-    if smaller {
-        match downsample {
-            PreviewDownsampleMethod::Nearest => ImageSampling::Nearest,
-            PreviewDownsampleMethod::Bilinear => ImageSampling::Linear,
-            PreviewDownsampleMethod::Trilinear => ImageSampling::Trilinear,
-        }
-    } else {
-        match upsample {
-            PreviewUpsampleMethod::Nearest => ImageSampling::Nearest,
-            PreviewUpsampleMethod::Bilinear => ImageSampling::Linear,
-        }
+    use ika::gpu::canvas::ImageSampling::*;
+    use shrimply_preferences_core::{PreviewDownsampleMethod as Down, PreviewUpsampleMethod as Up};
+    let smaller = (content_size * pixel_scale)
+        .cmplt(Vec2::new(source_size[0] as f32, source_size[1] as f32))
+        .any();
+    match (smaller, downsample, upsample) {
+        (true, Down::Nearest, _) | (false, _, Up::Nearest) => Nearest,
+        (true, Down::Bilinear, _) | (false, _, Up::Bilinear) => Linear,
+        (true, Down::Trilinear, _) => Trilinear,
     }
 }
 
-pub fn overlay_canvas(size: [u32; 2], scale: f32) -> PreviewCanvas {
-    let canvas = PreviewCanvas::new(size);
-    canvas.transform(Affine2::from_scale(Vec2::splat(scale)));
-    canvas
-}
-
-struct Recording {
-    canvas: Mutex<PreviewCanvas>,
-}
-
-#[derive(Clone)]
-pub struct Overlay {
-    recording: Arc<Recording>,
-    pub viewport: PreviewViewport,
-    pub clip: Rect,
-    pub size: [u32; 2],
-}
-
-impl Overlay {
-    pub fn with_canvas<R>(&self, draw: impl FnOnce(&PreviewCanvas) -> R) -> R {
-        draw(
-            &self
-                .recording
-                .canvas
-                .lock()
-                .expect("preview overlay recording poisoned"),
-        )
-    }
-}
-
-impl PartialEq for Overlay {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.recording, &other.recording)
-    }
-}
+pub use shrimply_components_nori::input::Event;
 
 #[derive(Default)]
-pub struct TouchResponse {
+pub struct InteractionResponse {
     pub response: PreviewResponse,
     pub history: Option<bool>,
 }
 
-#[derive(PartialEq)]
-struct Stamp {
-    revision: u64,
-    animation: Option<(Clock, u64)>,
-    selected: Option<(ItemAddress, PreviewTarget)>,
-    configuration: Configuration,
-    viewport: PreviewViewport,
-    clip: Rect,
-    guides: PreviewGuides,
-    theme_colors: [Color; 4],
-    pixel_scale: f32,
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum PointerSequence {
+    #[default]
+    Idle,
+    Active(PointerButton),
+    Guide,
+    Text,
+    Suppressed,
 }
 
 #[derive(Default)]
 pub struct Surface {
-    core: Controller,
+    provider: Option<PreparedProvider>,
+    retiring_provider: Option<PreparedProvider>,
+    paint: Option<PaintTools>,
     text: crate::ocr::State,
     selection_state: Weak<RefCell<SelectionState>>,
     expressions: RefCell<TransformExpressionCache>,
     audio: FrameAudioAnalysis,
-    audio_revision: u64,
     presented: Option<(u64, Time)>,
     focused: Option<(ItemAddress, PreviewTarget)>,
-    guides: GuideInput,
+    guides: Guides,
     touch: TouchInput,
     navigation: Navigation,
-    stamp: Option<Stamp>,
     last_selection: Option<(ItemAddress, PreviewTarget)>,
     last_configuration: Option<Configuration>,
-    overlay: Option<Overlay>,
-    committed: bool,
+    sequence: PointerSequence,
+    context_invalidated: bool,
+    frame_pending: bool,
+    live_base_pending: bool,
+    live_base_in_flight: Option<u64>,
+    base_exclusion: Option<Uuid>,
+    presented_base_exclusion: Option<Uuid>,
+    history_revision: Option<u64>,
     cursor: Cursor,
 }
 
+pub fn selected_paint(
+    project: &Project,
+    address: Option<ItemAddress>,
+    position: Time,
+) -> Option<(&PaintItem, Time)> {
+    let address = address?;
+    let item = project.video_item(&address)?;
+    let VideoItemContent::Paint(paint) = &item.content else {
+        return None;
+    };
+    let time = project.timeline_time_to_sequence(&address.track(), position)?;
+    Some((paint, generated_item_time(item, time).unwrap_or(Time::ZERO)))
+}
+
 impl Surface {
+    /// Inspection and revision previews only display media. The main editor
+    /// also mounts the paint controls on its local reactive runtime.
     pub fn new(selection_state: &SharedSelectionState) -> Self {
         Self {
             selection_state: Rc::downgrade(selection_state),
@@ -218,104 +156,91 @@ impl Surface {
         }
     }
 
-    pub fn paint_toolbar(
-        &self,
-        paint: &shrimply_project_document::project::PaintItem,
-        time: Time,
-    ) -> paint_toolbar::Presentation {
-        use shrimply_project_document::project::{PAINT_PREVIEW_STATE, PaintPreviewState};
-        paint_toolbar::Presentation::new(
-            self.core
-                .extension::<PaintPreviewState>(PAINT_PREVIEW_STATE)
-                .expect("paint preview state"),
-            paint,
-            time,
-        )
+    pub fn with_paint(mut self, runtime: &nori_ui::signals::Runtime) -> Self {
+        self.paint = Some(PaintTools::new(runtime));
+        self
+    }
+
+    pub fn paint_tools(&self) -> &PaintTools {
+        self.paint.as_ref().expect("paint controls mounted")
+    }
+
+    pub fn paint_active(&self, project: &Project) -> bool {
+        self.is_idle()
+            && self.selection_state.upgrade().is_some_and(|state| {
+                let selected = selection_state::focused_video_address(&state, project);
+                self.selected_target(project, selected.as_ref())
+                    .is_some_and(|(_, target)| {
+                        target.facet() == shrimply_project_document::project::PAINT_PREVIEW_FACET
+                    })
+            })
     }
 
     pub fn paint_toolbar_action(
         &mut self,
-        paint: &shrimply_project_document::project::PaintItem,
+        paint: &PaintItem,
         action: paint_toolbar::Action,
         value: Option<f32>,
     ) -> Result<(), String> {
-        use shrimply_project_document::project::{PAINT_PREVIEW_STATE, PaintPreviewState};
-        let mut result = Ok(());
-        assert!(
-            self.core
-                .update_extension(PAINT_PREVIEW_STATE, |state: &mut PaintPreviewState| {
-                    result = paint_toolbar::apply(state, paint, action, value)
-                }),
-            "paint preview state"
-        );
-        self.stamp = None;
-        result
-    }
-
-    pub fn extension<T: 'static>(&self, key: PreviewExtensionKey) -> Option<&T> {
-        self.core.extension(key)
-    }
-
-    pub fn update_extension<T: 'static>(
-        &mut self,
-        key: PreviewExtensionKey,
-        update: impl FnOnce(&mut T),
-    ) -> bool {
         self.synchronize_history();
-        self.stamp = None;
-        self.core.update_extension(key, update)
+        self.paint
+            .as_ref()
+            .ok_or("Paint controls are unavailable")?
+            .edit(|state| paint_toolbar::apply(state, paint, action, value))
     }
 
-    fn synchronize_history(&mut self) {
-        if self.core.synchronize_history() {
-            // The model already belongs to another edit. Dropping these drafts must
-            // never run provider/guide Cancel against that replacement model.
-            self.guides = GuideInput::default();
+    pub fn synchronize_history(&mut self) -> bool {
+        let rev = shrimply_project_document::project::history_revision();
+        let changed = self.history_revision.replace(rev).is_some_and(|b| b != rev);
+        if changed {
+            self.provider = None;
+            self.retiring_provider = None;
+            if let Some(paint) = &self.paint {
+                paint.edit(|state| {
+                    state.clear_selection();
+                    state.adjusting = false;
+                });
+            }
+            self.sequence = PointerSequence::Idle;
+            self.invalidate();
+            self.live_base_pending = false;
+            self.live_base_in_flight = None;
+            self.guides.reset_pointer();
             self.touch.cancel();
             self.navigation.cancel();
-            self.stamp = None;
-            self.overlay = None;
-            self.committed = false;
             self.cursor = Cursor::Default;
         }
+        changed
     }
 
-    pub fn layout(&self, project: &Project, configuration: Configuration) -> Layout {
-        let fit = configuration.fit(project);
-        let bounds = configuration.bounds();
+    pub fn text_item_layout(
+        &self,
+        project: &Project,
+        address: &ItemAddress,
+        clock: Clock,
+        viewport: PreviewViewport,
+        override_text: Option<&str>,
+    ) -> Option<PreviewTextLayout> {
+        provider::text_item_layout(
+            project,
+            address,
+            self.displayed_position(clock),
+            viewport,
+            &self.audio,
+            &self.expressions,
+            override_text,
+        )
+    }
+
+    pub fn layout(&self, project: &Project, cfg: Configuration) -> Layout {
+        let (fit, bounds) = guides::layout(cfg, project.canvas_size, self.guides.progress);
         Layout {
             fit,
             bounds,
             viewport: self.navigation.viewport(fit, bounds),
-            clip_rect: self.navigation.clip_rect(bounds, configuration.size),
-            surface_rect: Rect::from_min_size(Vec2::ZERO, configuration.size),
+            clip_rect: self.navigation.clip_rect(bounds, cfg.size),
+            surface_rect: Rect::from_min_size(Vec2::ZERO, cfg.size),
         }
-    }
-
-    pub fn overlay(&self) -> Option<&Overlay> {
-        self.overlay.as_ref()
-    }
-
-    pub fn provider(&self) -> Option<&PreparedProvider> {
-        self.core.provider.as_ref()
-    }
-
-    pub fn context_invalidated(&self) -> bool {
-        self.core.context_invalidated
-    }
-
-    pub fn audio_analysis(&self) -> &FrameAudioAnalysis {
-        &self.audio
-    }
-
-    pub fn expressions(&self) -> &RefCell<TransformExpressionCache> {
-        &self.expressions
-    }
-
-    pub fn extensions(
-        &self,
-    ) -> &std::collections::HashMap<PreviewExtensionKey, Box<dyn std::any::Any>> {
-        &self.core.extensions
     }
 
     pub fn focus(&mut self, focus: Option<(ItemAddress, PreviewTarget)>) {
@@ -326,45 +251,23 @@ impl Surface {
     }
 
     pub fn invalidate(&mut self) {
-        self.core.context_invalidated = true;
-        self.core.frame_pending = true;
-        self.stamp = None;
-    }
-
-    pub fn take_frame_pending(&mut self) -> bool {
-        std::mem::take(&mut self.core.frame_pending)
+        self.context_invalidated = true;
+        self.frame_pending = true;
     }
 
     pub fn frame_pending(&self) -> bool {
-        self.core.frame_pending
-    }
-
-    pub fn navigation_active(&self) -> bool {
-        self.navigation.active()
-    }
-
-    pub fn guides_active(&self) -> bool {
-        self.guides.active()
-    }
-
-    pub fn guide_cursor(&self) -> GuideCursor {
-        self.guides.cursor()
+        self.frame_pending
     }
 
     pub fn is_idle(&self) -> bool {
-        self.core.sequence == PointerSequence::Idle
-            && !self.guides.active()
-            && !self.navigation.active()
+        self.sequence == PointerSequence::Idle && !self.guides.active() && !self.navigation.active()
     }
 
     pub fn cursor(&self) -> Cursor {
         if self.navigation.active() {
-            return Cursor::Grabbing;
-        }
-        match self.guides.cursor() {
-            GuideCursor::ResizeHorizontal => Cursor::ResizeHorizontal,
-            GuideCursor::ResizeVertical => Cursor::ResizeVertical,
-            GuideCursor::Default => self.cursor,
+            Cursor::Grabbing
+        } else {
+            self.guides.cursor().unwrap_or(self.cursor)
         }
     }
 
@@ -372,617 +275,657 @@ impl Surface {
         &mut self,
         revision: u64,
         position: Time,
-        exclusion: Option<uuid::Uuid>,
+        exclusion: Option<Uuid>,
         audio: &FrameAudioAnalysis,
     ) -> bool {
         self.synchronize_history();
-        let overlay_changed = self.core.provider.is_some() || self.core.retiring_provider.is_some();
-        if self.core.accept_base_frame(revision, exclusion) {
-            self.core.frame_pending |= overlay_changed;
-            self.presented = Some((revision, position));
-            if !self.audio.same_frame(audio) {
-                self.audio = audio.clone();
-                self.audio_revision = self
-                    .audio_revision
-                    .checked_add(1)
-                    .expect("preview audio revision overflow");
-            }
-            true
-        } else {
-            false
+        if exclusion != self.base_exclusion {
+            return false;
         }
-    }
-
-    /// The accepted frame for this project revision, even after a transport pause.
-    pub fn presented_position(&self, revision: u64) -> Option<Time> {
-        self.presented
-            .filter(|(presented, _)| *presented == revision)
-            .map(|(_, position)| position)
+        let overlay_changed = self.provider.is_some() || self.retiring_provider.is_some();
+        self.presented_base_exclusion = exclusion;
+        self.retiring_provider = None;
+        if self.live_base_in_flight.is_some_and(|r| revision >= r) {
+            self.live_base_in_flight = None;
+        }
+        if let Some(p) = self.provider.as_mut() {
+            p.provider.on_base_frame_presented(revision);
+            self.context_invalidated |=
+                self.sequence == PointerSequence::Idle && revision >= p.data.project_revision;
+        }
+        self.frame_pending |= overlay_changed;
+        self.presented = Some((revision, position));
+        if !self.audio.same_frame(audio) {
+            self.audio = audio.clone();
+        }
+        true
     }
 
     pub fn displayed_position(&self, clock: Clock) -> Time {
         if clock.moving {
-            self.presented_position(clock.revision)
-                .unwrap_or(clock.position)
+            self.presented
+                .filter(|(rev, _)| *rev == clock.revision)
+                .map_or(clock.position, |(_, pos)| pos)
         } else {
             clock.position
         }
     }
 
-    pub fn ensure_readonly(
+    fn resolve_selection<'a>(
         &mut self,
         project: &Project,
-        selected: Option<&ItemAddress>,
-        clock: Clock,
-        configuration: Configuration,
-    ) -> Result<bool, String> {
-        self.synchronize_history();
-        self.sync_text_selection();
-        if !configuration.size.is_finite() || configuration.size.min_element() <= 0.0 {
+        selected: Option<&'a ItemAddress>,
+        cfg: Configuration,
+    ) -> Result<Option<(&'a ItemAddress, PreviewTarget)>, String> {
+        if !cfg.size.is_finite() || cfg.size.min_element() <= 0.0 {
             return Err("Preview surface is empty".into());
         }
         if self
             .focused
             .as_ref()
-            .is_some_and(|(address, _)| Some(address) != selected)
+            .is_some_and(|(a, _)| Some(a) != selected)
         {
             self.focused = None;
         }
-        if !configuration.navigation_enabled {
-            self.navigation.reset();
-        }
-        let selection = controller::selection(
-            project,
-            selected,
-            self.focused
-                .as_ref()
-                .map(|(address, target)| (address, *target)),
-        );
-        self.last_selection = selection.map(|(address, target)| (address.clone(), target));
-        self.last_configuration = Some(configuration);
-        let viewport = self.layout(project, configuration).viewport;
-        let position = self.displayed_position(clock);
-        self.core.ensure(
-            project,
-            selection,
-            position,
-            Preparation {
-                project_revision: clock.revision,
-                viewport,
-                audio_analysis: &self.audio,
-                expression_cache: &self.expressions,
-                snap_enabled: configuration.snap_enabled,
-                snap_radius_px: configuration.snap_radius,
-                guides: configuration
-                    .guides_visible
-                    .then_some(project.preview_guides.as_ref()),
-            },
-        )
+        Ok(self.selected_target(project, selected))
     }
 
-    pub fn ensure(
+    fn selected_target<'a>(
+        &self,
+        project: &Project,
+        selected: Option<&'a ItemAddress>,
+    ) -> Option<(&'a ItemAddress, PreviewTarget)> {
+        let address = selected?;
+        let item = project.video_item(address)?;
+        let target = self
+            .focused
+            .as_ref()
+            .filter(|(owner, t)| owner == address && item.owns_preview_target(*t))
+            .map_or_else(|| item.default_preview_target(), |(_, t)| *t);
+        Some((address, target))
+    }
+
+    fn ensure_prepared(
+        &mut self,
+        project: &Project,
+        selection: Option<(&ItemAddress, PreviewTarget)>,
+        clock: Clock,
+        cfg: Configuration,
+    ) -> Result<Layout, String> {
+        self.sync_text_selection();
+        if !cfg.navigation_enabled {
+            self.navigation.reset();
+        }
+        if self.last_selection.as_ref().map(|(a, t)| (a, *t)) != selection {
+            self.last_selection = selection.map(|(a, t)| (a.clone(), t));
+        }
+        self.last_configuration = Some(cfg);
+        let layout = self.layout(project, cfg);
+        if self.sequence != PointerSequence::Idle {
+            return Ok(layout);
+        }
+        let position = self.displayed_position(clock);
+        let stale = self.context_invalidated
+            || self.provider.as_ref().is_some_and(|p| {
+                !p.data.audio_analysis.same_frame(&self.audio)
+                    || selection != Some((&p.data.item, p.data.target))
+                    || p.data.project_revision != clock.revision
+                    || p.data.timeline_position != position
+                    || p.data.viewport != layout.viewport
+                    || project.video_item(&p.data.item).is_some_and(|item| {
+                        item.is_live()
+                            && p.data.source_bounds.get(&item.id)
+                                != Some(&provider::item_source_bounds(project, item))
+                    })
+            });
+        if stale {
+            if let Some(p) = self.provider.take()
+                && p.provider.base_frame_exclusion().is_some()
+                && p.provider.base_frame_exclusion() == self.presented_base_exclusion
+            {
+                self.retiring_provider = Some(p);
+            }
+            self.context_invalidated = false;
+        }
+        if self.provider.is_none()
+            && let Some((address, target)) = selection
+            && let Some(p) = provider::prepare_target(
+                project,
+                address,
+                target,
+                position,
+                clock.revision,
+                layout.viewport,
+                self.audio.for_preparation(),
+                &self.expressions,
+                self.paint.as_ref(),
+            )?
+        {
+            self.frame_pending = true;
+            self.provider = Some(p);
+        }
+        Ok(layout)
+    }
+
+    fn ensure(
         &mut self,
         project: &mut Project,
         selected: Option<&ItemAddress>,
         clock: Clock,
-        configuration: Configuration,
-    ) -> Result<PreviewResponse, String> {
+        cfg: Configuration,
+    ) -> Result<(Layout, PreviewResponse), String> {
         self.synchronize_history();
-        if !configuration.size.is_finite() || configuration.size.min_element() <= 0.0 {
-            return Err("Preview surface is empty".into());
-        }
-        if self
-            .focused
-            .as_ref()
-            .is_some_and(|(address, _)| Some(address) != selected)
-        {
-            self.focused = None;
-        }
-        let selection = controller::selection(
-            project,
-            selected,
-            self.focused
-                .as_ref()
-                .map(|(address, target)| (address, *target)),
-        )
-        .map(|(address, target)| (address.clone(), target));
-        let changed = self
-            .last_configuration
-            .is_some_and(|last| self.last_selection != selection || last != configuration);
-        let response = if changed && self.core.sequence != PointerSequence::Idle {
-            self.cancel_pointer(project, true)
+        let selection = self.resolve_selection(project, selected, cfg)?;
+        let changed = self.last_configuration.is_some_and(|last| {
+            last != cfg || self.last_selection.as_ref().map(|(a, t)| (a, *t)) != selection
+        });
+        let response = if changed && self.sequence != PointerSequence::Idle {
+            self.cancel_pointer(project)
         } else {
             PreviewResponse::IGNORED
         };
-        self.ensure_readonly(project, selected, clock, configuration)?;
-        Ok(response)
+        Ok((
+            self.ensure_prepared(project, selection, clock, cfg)?,
+            response,
+        ))
     }
 
-    pub fn pointer_leave(&mut self, project: &mut Project) -> PreviewResponse {
-        self.guides.pointer_leave();
-        self.cursor = Cursor::Default;
-        let mut response = if self.core.sequence == PointerSequence::Idle {
-            self.core
-                .pointer(project, &self.expressions, PointerEvent::Leave)
-        } else {
-            PreviewResponse::IGNORED
+    fn finish_response(&mut self, total: &mut PreviewResponse, part: PreviewResponse) {
+        self.frame_pending |= part.redraw;
+        match part.cursor {
+            CursorUpdate::Keep => {}
+            CursorUpdate::Set(c) => self.cursor = c,
+            CursorUpdate::Clear => self.cursor = Cursor::Default,
+        }
+        total.merge(part);
+    }
+
+    fn commit(&mut self, project: &Project, revision: u64, name: &'static str) {
+        shrimply_project_document::project::commit_edit(project, name);
+        self.project_committed(revision);
+    }
+
+    fn provider_pointer(
+        &mut self,
+        project: &mut Project,
+        snap: Option<(f32, bool)>,
+        event: PointerEvent<'_>,
+    ) -> PreviewResponse {
+        match (event, self.sequence) {
+            (PointerEvent::Begin(_), s) if s != PointerSequence::Idle => {
+                return PreviewResponse::IGNORED;
+            }
+            (PointerEvent::End(end), PointerSequence::Active(button)) if end.button != button => {
+                return PreviewResponse::IGNORED;
+            }
+            (
+                PointerEvent::Samples { .. } | PointerEvent::End(_) | PointerEvent::Cancel,
+                PointerSequence::Active(_),
+            ) => {}
+            (PointerEvent::End(_) | PointerEvent::Cancel, PointerSequence::Suppressed) => {
+                self.sequence = PointerSequence::Idle;
+                if std::mem::take(&mut self.context_invalidated) {
+                    self.provider = None;
+                }
+                return PreviewResponse::IGNORED;
+            }
+            (PointerEvent::Samples { .. } | PointerEvent::End(_) | PointerEvent::Cancel, _) => {
+                return PreviewResponse::IGNORED;
+            }
+            _ => {}
+        }
+        let Some(prepared) = self.provider.as_mut() else {
+            return PreviewResponse::IGNORED;
         };
-        response.cursor = CursorUpdate::Clear;
+        if let PointerEvent::Begin(input) = event {
+            self.sequence = PointerSequence::Active(input.button);
+            self.live_base_pending = false;
+            self.live_base_in_flight = None;
+        }
+        let terminal = matches!(event, PointerEvent::End(_) | PointerEvent::Cancel);
+        let mut response = prepared.pointer(project, &self.expressions, snap, event);
+        // Rebuild resolved handles from the restored model after a canceled edit.
+        self.context_invalidated |=
+            matches!(event, PointerEvent::Cancel) && response.edit.changed();
+        if response.edit.changed() && !response.edit.commits() && !terminal {
+            self.live_base_pending |= response.edit.refresh.contains(PreviewRefresh::PREVIEW);
+            response.edit.refresh = PreviewRefresh::NONE;
+        } else if response.edit.commits() || terminal {
+            self.live_base_pending = false;
+        }
+        self.frame_pending |= response.redraw;
+        if terminal || (matches!(event, PointerEvent::Begin(_)) && !response.handled) {
+            self.sequence = PointerSequence::Idle;
+        }
         response
     }
 
-    fn apply_cursor(&mut self, update: CursorUpdate) {
-        match update {
-            CursorUpdate::Keep => {}
-            CursorUpdate::Set(cursor) => self.cursor = cursor,
-            CursorUpdate::Clear => self.cursor = Cursor::Default,
-        }
-    }
-
-    pub fn pointer(
+    fn pointer(
         &mut self,
         project: &mut Project,
-        selected: Option<&ItemAddress>,
+        layout: Layout,
         clock: Clock,
-        configuration: Configuration,
+        cfg: Configuration,
         event: PointerEvent<'_>,
-    ) -> Result<PreviewResponse, String> {
-        let mut response = self.ensure(project, selected, clock, configuration)?;
-        let layout = self.layout(project, configuration);
-        if let Some(navigation) = self.navigation.pointer(
-            layout.fit,
+    ) -> PreviewResponse {
+        let mut response = PreviewResponse::IGNORED;
+        if let Some(nav) = self.navigation.pointer(
+            layout.fit.content_rect,
             layout.bounds,
             event,
-            configuration.navigation_enabled,
-            self.core.sequence != PointerSequence::Idle || self.guides.active(),
+            cfg.navigation_enabled,
+            self.sequence != PointerSequence::Idle || self.guides.active(),
         ) {
-            self.core.context_invalidated |= navigation.redraw;
-            self.core.frame_pending |= navigation.redraw;
-            self.apply_cursor(navigation.cursor);
-            response.merge(navigation);
-            return Ok(response);
+            self.context_invalidated |= nav.redraw;
+            self.finish_response(&mut response, nav);
+            return response;
         }
         if matches!(event, PointerEvent::Leave) {
-            response.merge(self.pointer_leave(project));
-            return Ok(response);
-        }
-        if let PointerEvent::Begin(input) = event
-            && self.begin_text_handle(clock, layout, input)
-        {
-            response.merge(PreviewResponse::handled());
-            return Ok(response);
-        }
-        let was_guide_cursor = self.guides.cursor() != GuideCursor::Default;
-        let guide = match event {
-            PointerEvent::Begin(input)
-                if input.button == PointerButton::Primary
-                    && self.core.sequence == PointerSequence::Idle =>
-            {
-                self.guides.pointer_press(
-                    &mut project.preview_guides,
-                    layout.viewport,
-                    configuration.guides_visible,
-                    input.sample.position,
-                )
-            }
-            PointerEvent::Hover(input) => {
-                self.guides.pointer_move(
-                    &mut project.preview_guides,
-                    layout.viewport,
-                    configuration.guides_visible,
-                    input.sample.position,
-                );
-                if self.guides.active() {
-                    true
-                } else if let Some(cursor) = guide_cursor(self.guides.cursor()) {
-                    response.merge(PreviewResponse {
-                        handled: true,
-                        cursor: CursorUpdate::Set(cursor),
-                        ..PreviewResponse::IGNORED
-                    });
-                    return Ok(response);
-                } else {
-                    false
-                }
-            }
-            PointerEvent::Samples { input, .. } => {
-                let active = self.guides.active();
-                if active {
-                    self.guides.pointer_move(
-                        &mut project.preview_guides,
-                        layout.viewport,
-                        configuration.guides_visible,
-                        input.sample.position,
-                    );
-                }
-                active
-            }
-            PointerEvent::End(input) => {
-                let changed = self.guides.pointer_release(
-                    &mut project.preview_guides,
-                    layout.viewport,
-                    input.sample.position,
-                );
-                if changed == Some(true) {
-                    guides::commit_edit(project);
-                    self.committed = true;
-                    self.core.project_committed(clock.revision);
-                    self.core.context_invalidated = true;
-                }
-                changed.is_some()
-            }
-            PointerEvent::Cancel => self.guides.pointer_cancel(&mut project.preview_guides),
-            _ => false,
-        };
-        if guide {
-            self.core.sequence = if self.guides.active() {
-                PointerSequence::Guide
+            self.guides.leave();
+            let mut leave = if self.sequence == PointerSequence::Idle {
+                self.provider_pointer(project, None, PointerEvent::Leave)
             } else {
-                PointerSequence::Idle
+                PreviewResponse::IGNORED
             };
-            self.core.frame_pending = true;
-            let cursor =
-                guide_cursor(self.guides.cursor()).map_or(CursorUpdate::Clear, CursorUpdate::Set);
-            self.apply_cursor(cursor);
-            response.merge(PreviewResponse {
-                handled: true,
-                redraw: true,
-                cursor,
-                edit: Default::default(),
-            });
-            return Ok(response);
+            leave.cursor = CursorUpdate::Clear;
+            self.finish_response(&mut response, leave);
+            return response;
+        }
+        let was_guide_cursor = self.guides.cursor().is_some();
+        if let Some((guide, committed)) = self.guides.pointer(
+            &mut project.preview_guides,
+            layout.viewport,
+            cfg.guides_visible,
+            self.sequence == PointerSequence::Idle,
+            event,
+        ) {
+            if committed {
+                self.commit(project, clock.revision, "preview-guide");
+                self.context_invalidated = true;
+            }
+            if guide.redraw {
+                self.sequence = if self.guides.active() {
+                    PointerSequence::Guide
+                } else {
+                    PointerSequence::Idle
+                };
+            }
+            self.frame_pending |= guide.redraw;
+            response.merge(guide);
+            return response;
         }
         if let PointerEvent::Begin(input) = event
             && input.button == PointerButton::Secondary
-            && self.core.sequence == PointerSequence::Idle
+            && self.sequence == PointerSequence::Idle
             && self.text_at(clock, layout, input.sample.position)
         {
-            // Leave the secondary press available to the host's context menu.
-            return Ok(response);
+            return response;
         }
         if let Some(text) = self.text_pointer(clock, layout, event) {
-            self.apply_cursor(text.cursor);
-            response.merge(text);
-            return Ok(response);
+            self.finish_response(&mut response, text);
+            return response;
         }
         if let PointerEvent::Begin(input) = event
             && !layout.clip_rect.contains(input.sample.position)
         {
-            return Ok(response);
+            return response;
         }
-        let mut provider = self.core.pointer(project, &self.expressions, event);
-        let clear_cursor = was_guide_cursor || self.cursor == Cursor::Text;
-        if clear_cursor && provider.cursor == CursorUpdate::Keep {
+        let snap = cfg.snap_radius.map(|radius| (radius, cfg.guides_visible));
+        let mut provider = self.provider_pointer(project, snap, event);
+        if (was_guide_cursor || self.cursor == Cursor::Text)
+            && provider.cursor == CursorUpdate::Keep
+        {
             provider.cursor = CursorUpdate::Clear;
         }
         if provider.edit.commits() {
-            controller::commit_response(project, provider, "preview-provider");
-            self.core.project_committed(clock.revision);
-            self.committed = true;
+            self.commit(project, clock.revision, "preview-provider");
         }
-        self.apply_cursor(provider.cursor);
-        response.merge(provider);
-        Ok(response)
+        self.finish_response(&mut response, provider);
+        response
     }
 
-    pub fn keyboard(
+    pub fn dispatch(
         &mut self,
         project: &mut Project,
         selected: Option<&ItemAddress>,
         clock: Clock,
-        configuration: Configuration,
-        event: KeyboardEvent,
-    ) -> Result<PreviewResponse, String> {
-        let mut response = self.ensure(project, selected, clock, configuration)?;
-        if event.key == Key::Escape && self.selecting_text() && self.clear_text_selection() {
-            response.merge(PreviewResponse::handled().redraw());
-            return Ok(response);
-        }
-        if event.key == Key::Escape && self.guides.active() {
-            let canceled = self.cancel_pointer(project, true);
-            response.merge(canceled);
-            return Ok(response);
-        }
-        if let Some(navigation) = self.navigation.keyboard(event) {
-            self.core.frame_pending |= navigation.redraw;
-            self.apply_cursor(navigation.cursor);
-            response.merge(navigation);
-            return Ok(response);
-        }
-        let keyboard = self.core.keyboard(project, &self.expressions, event);
-        if keyboard.edit.commits() {
-            controller::commit_response(project, keyboard, "preview-keyboard");
-            self.core.project_committed(clock.revision);
-            self.committed = true;
-        }
-        self.apply_cursor(keyboard.cursor);
-        response.merge(keyboard);
-        if event.key == Key::Escape && !keyboard.handled && self.clear_text_selection() {
-            response.merge(PreviewResponse::handled().redraw());
-        }
-        Ok(response)
-    }
-
-    pub fn touch(
-        &mut self,
-        project: &mut Project,
-        selected: Option<&ItemAddress>,
-        clock: Clock,
-        configuration: Configuration,
-        changes: &[TouchChange],
-    ) -> Result<TouchResponse, String> {
-        self.synchronize_history();
-        let mut output = TouchResponse::default();
-        for action in self.touch.update(changes) {
-            let pointer = |position| PointerInput {
-                sample: PointerSample {
-                    position,
-                    ..Default::default()
-                },
-                tool: PointerTool::Touch,
-                ..Default::default()
-            };
-            match action {
-                TouchAction::Press(point) => output.response.merge(self.pointer(
-                    project,
-                    selected,
-                    clock,
-                    configuration,
-                    PointerEvent::Begin(pointer(point)),
-                )?),
-                TouchAction::Move(point) => output.response.merge(self.pointer(
-                    project,
-                    selected,
-                    clock,
-                    configuration,
-                    PointerEvent::Samples {
-                        input: pointer(point),
-                        samples: &[],
-                    },
-                )?),
-                TouchAction::Release(point) => output.response.merge(self.pointer(
-                    project,
-                    selected,
-                    clock,
-                    configuration,
-                    PointerEvent::End(pointer(point)),
-                )?),
-                TouchAction::Cancel(_) => output.response.merge(self.cancel_pointer(project, true)),
-                TouchAction::History { redo } => {
-                    output.response.merge(self.cancel_pointer(project, true));
-                    output.history = Some(redo);
-                }
-                TouchAction::Transform {
-                    previous_center,
-                    center,
-                    scale,
-                } => {
-                    if configuration.navigation_enabled
-                        && self.navigation.transform(
-                            configuration.fit(project),
-                            configuration.bounds(),
-                            previous_center,
-                            center,
-                            scale,
-                        )
-                    {
-                        self.invalidate();
-                        output.response.redraw = true;
-                    }
-                }
-            }
+        cfg: Configuration,
+        event: Event<'_>,
+    ) -> Result<InteractionResponse, String> {
+        let (layout, response) = self.ensure(project, selected, clock, cfg)?;
+        let mut output = InteractionResponse {
+            response,
+            history: None,
+        };
+        match event {
+            Event::Pointer(event) => output
+                .response
+                .merge(self.pointer(project, layout, clock, cfg, event)),
+            Event::Keyboard(event) => output.response.merge(self.keyboard(project, event)),
+            Event::Touch(changes) => self.touch(project, layout, clock, cfg, changes, &mut output),
+            Event::Transform(gesture) => output.response.merge(self.navigate(layout, cfg, gesture)),
         }
         Ok(output)
     }
 
-    pub fn poll_context(&mut self) -> Option<Vec2> {
-        self.synchronize_history();
-        self.touch.poll_long_press()
+    pub fn delete_selection(
+        &mut self,
+        project: &mut Project,
+        clock: Clock,
+    ) -> Result<PreviewResponse, String> {
+        let Some(cfg) = self.last_configuration.filter(|_| self.is_idle()) else {
+            return Ok(PreviewResponse::IGNORED);
+        };
+        let selected = self
+            .selection_state
+            .upgrade()
+            .and_then(|state| selection_state::focused_video_address(&state, project));
+        let (_, mut response) = self.ensure(project, selected.as_ref(), clock, cfg)?;
+        let Some(p) = &mut self.provider else {
+            return Ok(response);
+        };
+        let result = p.invoke(project, &self.expressions, true, |p, ctx, edits| {
+            p.delete_selection(ctx, edits)
+        });
+        if result.edit.commits() {
+            self.commit(project, clock.revision, "preview-keyboard");
+        }
+        self.finish_response(&mut response, result);
+        Ok(response)
     }
 
-    fn cancel_pointer(&mut self, project: &mut Project, teardown: bool) -> PreviewResponse {
-        let text = self.selecting_text();
-        let mut response = if teardown {
-            self.core.teardown(project, &self.expressions)
+    fn keyboard(&mut self, project: &mut Project, event: KeyboardEvent) -> PreviewResponse {
+        let mut response = PreviewResponse::IGNORED;
+        let escape = event.key == Key::Escape && event.state == KeyState::Pressed;
+        if escape && self.selecting_text() && self.clear_text_selection() {
+            response.merge(PreviewResponse::handled().redraw());
+            return response;
+        }
+        if escape && self.guides.active() {
+            response.merge(self.cancel_pointer(project));
+            response.handled = true;
+            return response;
+        }
+        if let Some(nav) = self.navigation.keyboard(event) {
+            self.finish_response(&mut response, nav);
+            return response;
+        }
+        if event.key == Key::Control
+            && let Some(p) = &mut self.provider
+        {
+            let adjusted = p.provider.adjust(event.state == KeyState::Pressed);
+            self.finish_response(&mut response, adjusted);
+        }
+        if escape {
+            if matches!(self.sequence, PointerSequence::Active(_)) {
+                response.merge(self.cancel_pointer(project));
+                response.handled = true;
+            } else if self.clear_text_selection() {
+                response.merge(PreviewResponse::handled().redraw());
+            }
+        }
+        response
+    }
+
+    fn navigate(
+        &mut self,
+        layout: Layout,
+        cfg: Configuration,
+        gesture: TransformGesture,
+    ) -> PreviewResponse {
+        if cfg.navigation_enabled
+            && self
+                .navigation
+                .transform(layout.fit.content_rect, layout.bounds, gesture)
+        {
+            self.invalidate();
+            PreviewResponse::handled().redraw()
         } else {
-            self.core.cancel(project, &self.expressions)
+            PreviewResponse::IGNORED
+        }
+    }
+
+    pub fn double_tap(&mut self, point: Vec2) -> bool {
+        self.touch.double_tap(point)
+    }
+
+    pub fn touch_active(&self) -> bool {
+        self.touch.active()
+    }
+
+    fn touch(
+        &mut self,
+        project: &mut Project,
+        layout: Layout,
+        clock: Clock,
+        cfg: Configuration,
+        changes: &[TouchChange],
+        output: &mut InteractionResponse,
+    ) {
+        for action in self.touch.update(changes) {
+            let event = match action {
+                TouchAction::Press(p) => Some(PointerEvent::Begin(PointerInput::touch(p))),
+                TouchAction::Move(p) => Some(
+                    PointerInput::touch(p).event(shrimply_components_nori::input::TouchPhase::Move),
+                ),
+                TouchAction::Release(p) => Some(PointerEvent::End(PointerInput::touch(p))),
+                TouchAction::Cancel(_) => {
+                    output.response.merge(self.cancel_pointer(project));
+                    None
+                }
+                TouchAction::History { redo } => {
+                    output.response.merge(self.cancel_pointer(project));
+                    output.history = Some(redo);
+                    None
+                }
+                TouchAction::Transform(gesture) => {
+                    output.response.merge(self.navigate(layout, cfg, gesture));
+                    None
+                }
+            };
+            if let Some(event) = event {
+                output
+                    .response
+                    .merge(self.pointer(project, layout, clock, cfg, event));
+            }
+        }
+    }
+
+    fn cancel_pointer(&mut self, project: &mut Project) -> PreviewResponse {
+        if self.synchronize_history() {
+            return PreviewResponse::IGNORED.redraw();
+        }
+        let text = self.selecting_text();
+        self.sequence = PointerSequence::Idle;
+        self.context_invalidated = false;
+        self.live_base_pending = false;
+        let mut response = if let Some(mut p) = self.provider.take() {
+            let mut r = p.invoke(project, &self.expressions, false, |p, ctx, e| {
+                p.on_pointer(PointerEvent::Cancel, ctx, e)
+            });
+            r.edit.refresh |= std::mem::replace(&mut p.data.deferred_refresh, PreviewRefresh::NONE);
+            r.edit = r.edit.canceled();
+            self.retiring_provider = p.provider.base_frame_exclusion().is_some().then_some(p);
+            r
+        } else {
+            PreviewResponse::IGNORED
         };
         if text {
             self.text.clear_selection();
             response.redraw = true;
         }
-        response.redraw |= self.guides.pointer_cancel(&mut project.preview_guides);
+        response.redraw |= self.guides.cancel(&mut project.preview_guides);
         self.navigation.cancel();
         if self.cursor == Cursor::Text && response.cursor == CursorUpdate::Keep {
             response.cursor = CursorUpdate::Clear;
         }
         self.cursor = Cursor::Default;
-        self.core.frame_pending |= response.redraw;
+        self.frame_pending |= response.redraw;
         response
     }
 
     pub fn cancel(&mut self, project: &mut Project) -> PreviewResponse {
-        self.cancel_with(project, true)
-    }
-
-    pub fn cancel_with(&mut self, project: &mut Project, teardown: bool) -> PreviewResponse {
-        self.synchronize_history();
         self.touch.cancel();
-        self.cancel_pointer(project, teardown)
+        self.cancel_pointer(project)
     }
 
-    pub fn exclusion_update(&mut self) -> Option<Option<uuid::Uuid>> {
-        self.core.exclusion_update()
-    }
-
-    pub fn take_committed(&mut self) -> bool {
-        std::mem::take(&mut self.committed)
-    }
-
-    pub fn active(&self) -> bool {
-        self.selecting_text()
-            || self.core.sequence == PointerSequence::Active
-            || self.guides.active()
-            || self.navigation.active()
+    pub fn exclusion_update(&mut self) -> Option<Option<Uuid>> {
+        let exclusion = self
+            .provider
+            .as_ref()
+            .and_then(|p| p.provider.base_frame_exclusion());
+        (exclusion != self.base_exclusion).then(|| {
+            self.base_exclusion = exclusion;
+            exclusion
+        })
     }
 
     pub fn editing(&self) -> bool {
-        self.core.sequence == PointerSequence::Active
-            || self.core.live_base_pending
-            || self.core.live_base_in_flight.is_some()
+        matches!(self.sequence, PointerSequence::Active(_))
+            || self.live_base_pending
+            || self.live_base_in_flight.is_some()
     }
 
     pub fn take_live_base_request(&mut self) -> bool {
-        self.core.take_live_base_request()
+        let ready = self.live_base_pending && self.live_base_in_flight.is_none();
+        self.live_base_pending &= !ready;
+        ready
     }
 
     pub fn live_base_requested(&mut self, revision: u64) {
-        self.core.live_base_requested(revision);
+        self.live_base_in_flight = Some(revision);
+        if let Some(p) = self.provider.as_mut() {
+            p.data.project_revision = revision;
+        }
     }
 
     pub fn project_committed(&mut self, revision: u64) {
-        self.core.project_committed(revision);
+        self.history_revision = Some(shrimply_project_document::project::history_revision());
+        if let Some(p) = self.provider.as_mut() {
+            p.data.project_revision = revision;
+            p.provider.on_project_committed(revision);
+            self.context_invalidated = !p.provider.keeps_frame_until_base();
+        }
     }
 
-    /// Live overlay used by GTK, Nori, and AppKit.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_overlay(
-        &mut self,
-        canvas: &PreviewCanvas,
-        project: &Project,
+    /// Resolve the provider and viewport once, before requesting a video frame.
+    pub fn prepare_frame<'a>(
+        &'a mut self,
+        project: &'a Project,
         selected: Option<&ItemAddress>,
         clock: Clock,
-        configuration: Configuration,
-        captions: CaptionAppearance,
-        caption_split_hover: Option<(&ItemAddress, Vec2)>,
-        after_controls: impl FnOnce(&PreviewCanvas),
-    ) -> Result<(), String> {
-        self.ensure_readonly(project, selected, clock, configuration)?;
-        let layout = self.layout(project, configuration);
-        let accent = shrimply_preview_provider_nori::selection_color();
-        captions::draw_captions(
-            canvas,
+        cfg: Configuration,
+        animating: &mut bool,
+    ) -> Result<PreparedFrame<'a>, String> {
+        self.guides.advance(cfg.guides_visible, animating);
+        let prepared = self
+            .resolve_selection(project, selected, cfg)
+            .and_then(|selection| self.ensure_prepared(project, selection, clock, cfg));
+        self.frame_pending = false;
+        let layout = prepared?;
+        Ok(PreparedFrame {
+            surface: self,
             project,
-            self.displayed_position(clock),
-            captions,
-            caption_split_hover.map(|(address, point)| (address, point, accent)),
-        );
-        self.draw_interaction(
-            canvas,
-            project,
-            configuration,
-            layout,
             clock,
-            after_controls,
-        );
-        Ok(())
-    }
-
-    /// Record an immutable overlay for Android's separate render thread.
-    pub fn prepare_overlay(
-        &mut self,
-        project: &mut Project,
-        selected: Option<&ItemAddress>,
-        clock: Clock,
-        configuration: Configuration,
-        pixel_scale: f32,
-    ) -> Result<PreviewResponse, String> {
-        let response = self.ensure(project, selected, clock, configuration)?;
-        let layout = self.layout(project, configuration);
-        let selection = self.last_selection.clone();
-        let stamp = Stamp {
-            revision: clock.revision,
-            animation: selection.as_ref().map(|_| {
-                (
-                    Clock {
-                        position: self.displayed_position(clock),
-                        ..clock
-                    },
-                    self.audio_revision,
-                )
-            }),
-            selected: selection,
-            configuration,
-            viewport: layout.viewport,
-            clip: layout.clip_rect,
-            guides: project.preview_guides.as_ref().clone(),
-            pixel_scale,
-            theme_colors: {
-                let theme = shrimply_cross_ui_theme::current();
-                [
-                    theme.sidebar_bg,
-                    theme.sidebar_fg,
-                    theme.accent_bg,
-                    theme.accent_fg,
-                ]
-            },
-        };
-        if self.stamp.as_ref() == Some(&stamp) && !self.core.frame_pending && self.overlay.is_some()
-        {
-            return Ok(response);
-        }
-        let size = (configuration.size * pixel_scale)
-            .round()
-            .max(Vec2::ONE)
-            .to_array()
-            .map(|value| value as u32);
-        let canvas = overlay_canvas(size, pixel_scale);
-        self.draw_interaction(&canvas, project, configuration, layout, clock, |_| {});
-        self.overlay = Some(Overlay {
-            recording: Arc::new(Recording {
-                canvas: Mutex::new(canvas),
-            }),
-            viewport: layout.viewport,
-            clip: layout.clip_rect,
-            size,
-        });
-        self.stamp = Some(stamp);
-        self.core.frame_pending = false;
-        Ok(response)
-    }
-
-    fn draw_interaction(
-        &mut self,
-        canvas: &PreviewCanvas,
-        project: &Project,
-        configuration: Configuration,
-        layout: Layout,
-        clock: Clock,
-        after_controls: impl FnOnce(&PreviewCanvas),
-    ) {
-        if configuration.guides_visible {
-            guides::draw(
-                canvas,
-                &project.preview_guides,
-                layout.viewport,
-                layout.surface_rect,
-            );
-        }
-        canvas.save();
-        canvas.clip_rect(
-            shrimply_preview_provider_nori::drawing::path_rect(layout.clip_rect),
-            Corners::Round(0.0),
-        );
-        if let Some(retiring) = self.core.retiring_provider.as_mut() {
-            retiring.context.viewport = layout.viewport;
-        }
-        self.core.draw(canvas, &self.expressions);
-        let selection = self.recognized_text(clock);
-        if let Some(selection) = selection {
-            selection.draw(canvas, layout.viewport, configuration.text_selection_color);
-        }
-        after_controls(canvas);
-        canvas.restore();
-        if let Some(selection) = selection {
-            selection.draw_handles(canvas, layout, configuration.text_selection_color);
-        }
+            cfg,
+            layout,
+        })
     }
 }
 
-fn guide_cursor(cursor: GuideCursor) -> Option<Cursor> {
-    match cursor {
-        GuideCursor::Default => None,
-        GuideCursor::ResizeHorizontal => Some(Cursor::ResizeHorizontal),
-        GuideCursor::ResizeVertical => Some(Cursor::ResizeVertical),
+pub struct PreparedFrame<'a> {
+    surface: &'a mut Surface,
+    project: &'a Project,
+    clock: Clock,
+    cfg: Configuration,
+    pub layout: Layout,
+}
+
+impl PreparedFrame<'_> {
+    pub fn text_layout(&self, item: &ItemAddress, text: &str) -> Option<PreviewTextLayout> {
+        self.surface.text_item_layout(
+            self.project,
+            item,
+            self.clock,
+            self.layout.viewport,
+            Some(text),
+        )
+    }
+}
+
+/// Video and interactive decorations share the same local coordinate space.
+pub struct Preview<'a> {
+    pub frame: PreparedFrame<'a>,
+    pub video: Option<(&'a wgpu::TextureView, ImageSampling)>,
+    pub captions: CaptionAppearance,
+    pub shadow_size: u32,
+    pub pixel_scale: f32,
+}
+
+impl<A> Component<A, ResolvedTheme> for Preview<'_> {
+    fn draw(self, ui: &mut Frame<'_, A, ResolvedTheme>, bounds: Rect) {
+        let PreparedFrame {
+            surface,
+            project,
+            clock,
+            cfg,
+            layout,
+        } = self.frame;
+        let root = ui.painter;
+        let painter = root.with_clip_rect(bounds);
+        let canvas = painter.canvas();
+        canvas.translate(bounds.min);
+        let content_rect = layout.viewport.content_rect;
+        draw_background(
+            canvas,
+            BackgroundAppearance {
+                content_rect,
+                clip_rect: layout.clip_rect,
+                background: background_color(ui.theme.colors.window_bg, cfg.fullscreen),
+                shadow_size: self.shadow_size,
+                pixel_scale: self.pixel_scale,
+            },
+        );
+        if let Some((view, sampling)) = self.video {
+            painter
+                .with_clip_rect(layout.clip_rect)
+                .canvas()
+                .image_view_premultiplied(ika_rect(content_rect), view, 1., sampling);
+        }
+        captions::draw_captions(
+            canvas,
+            project,
+            surface.displayed_position(clock),
+            self.captions,
+        );
+        if surface.guides.progress > 0.0 {
+            guides::draw(
+                canvas,
+                &ui.theme.colors,
+                &project.preview_guides,
+                layout,
+                &mut surface.guides,
+                &mut ui.controls.animating,
+            );
+        }
+        let controls = painter.with_clip_rect(layout.clip_rect);
+        if let Some(retiring) = surface.retiring_provider.as_mut() {
+            retiring.data.viewport = layout.viewport;
+        }
+        if let Some(provider) = surface
+            .provider
+            .iter_mut()
+            .chain(surface.retiring_provider.iter_mut())
+            .find(|p| p.provider.base_frame_exclusion() == surface.presented_base_exclusion)
+        {
+            shrimply_preview_provider_nori::controls::with_colors(&ui.theme.colors, || {
+                provider.draw(controls.canvas(), &surface.expressions);
+            });
+        }
+        if let Some(selection) = surface.recognized_text_mut(clock) {
+            selection.set_window_origin(bounds.min);
+            selection.sync_geometry(layout.clip_rect, layout.viewport);
+            selection.draw(controls.canvas(), layout.viewport, cfg.text_selection_color);
+        }
     }
 }

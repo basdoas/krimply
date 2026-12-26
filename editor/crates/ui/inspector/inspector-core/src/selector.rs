@@ -1,9 +1,6 @@
-use shrimply_project_document::project::Time;
-use shrimply_property_model::timeline_value::{TimelineBase, TimelineStep, TimelineValue};
+use shrimply_property_model::timeline_value::{TimelineStep, TimelineValue};
 
-use crate::{
-    ControlKind, GraphPoint, InspectorControl, InspectorRuntime, LayeredState, ScalarGraph,
-};
+use crate::{ControlKind, InspectorControl, InspectorRuntime, LayeredState};
 
 pub fn selector(
     path: impl Into<String>,
@@ -20,11 +17,11 @@ pub fn optional_selector(
     selected: Option<&str>,
     choices: impl IntoIterator<Item = (String, String)>,
 ) -> InspectorControl {
-    build_optional_selector(
+    build_optional(
         ControlKind::OptionalSelector,
         path,
         label,
-        selected.unwrap_or_default().to_string(),
+        selected.unwrap_or_default().into(),
         choices,
     )
 }
@@ -35,31 +32,13 @@ pub fn optional_number_selector(
     selected: Option<u32>,
     choices: impl IntoIterator<Item = (String, String)>,
 ) -> InspectorControl {
-    build_optional_selector(
+    build_optional(
         ControlKind::OptionalNumberSelector,
         path,
         label,
-        selected.map(|value| value.to_string()).unwrap_or_default(),
+        selected.map_or_else(String::new, |v| v.to_string()),
         choices,
     )
-}
-
-pub fn button_selector(
-    path: impl Into<String>,
-    label: impl Into<String>,
-    selected: impl Into<String>,
-    choices: impl IntoIterator<Item = (String, String, String)>,
-) -> InspectorControl {
-    let choices = choices.into_iter().collect::<Vec<_>>();
-    let icons = choices.iter().map(|(_, _, icon)| icon.clone()).collect();
-    build_selector(
-        ControlKind::Selector,
-        path,
-        label,
-        selected.into(),
-        choices.into_iter().map(|(value, label, _)| (value, label)),
-    )
-    .choice_icons(icons)
 }
 
 pub fn step_selector(
@@ -68,29 +47,7 @@ pub fn step_selector(
     selected: impl Into<String>,
     choices: impl IntoIterator<Item = (String, String, Option<String>)>,
 ) -> InspectorControl {
-    build_step_selector(ControlKind::Selector, path, label, selected, choices)
-}
-
-fn build_step_selector(
-    kind: ControlKind,
-    path: impl Into<String>,
-    label: impl Into<String>,
-    selected: impl Into<String>,
-    choices: impl IntoIterator<Item = (String, String, Option<String>)>,
-) -> InspectorControl {
-    let choices = choices.into_iter().collect::<Vec<_>>();
-    let icons = complete_icons(choices.iter().map(|(_, _, icon)| icon.clone()));
-    let control = build_selector(
-        kind,
-        path,
-        label,
-        selected.into(),
-        choices.into_iter().map(|(value, label, _)| (value, label)),
-    );
-    match icons {
-        Some(icons) => control.choice_icons(icons),
-        None => control,
-    }
+    build_step(ControlKind::Selector, path, label, selected.into(), choices)
 }
 
 pub fn layered_step_selector<T: TimelineStep>(
@@ -100,85 +57,64 @@ pub fn layered_step_selector<T: TimelineStep>(
     runtime: InspectorRuntime,
 ) -> InspectorControl {
     let path = path.into();
-    let current = value.value_at(runtime.local_time.unwrap_or(Time::ZERO));
-    let selected = step_variant(&current).key;
-    build_step_selector(
+    let current = value.value_at(crate::present::eval_time(runtime));
+    let selected = T::variants()
+        .iter()
+        .find(|v| v.value == current)
+        .expect("timeline step value must be one of its declared variants")
+        .key;
+    build_step(
         ControlKind::LayeredSelector,
         path.clone(),
         label,
-        selected,
-        T::variants().iter().map(|variant| {
-            (
-                variant.key.to_string(),
-                variant.label.to_string(),
-                variant.icon.map(str::to_string),
-            )
-        }),
+        selected.into(),
+        T::variants()
+            .iter()
+            .map(|v| (v.key.into(), v.label.into(), v.icon.map(str::to_string))),
     )
     .layered(path, LayeredState::from(value))
-    .timeline(value.id, step_graph(value, runtime))
+    .timeline(value.id, crate::keyframe_graph::step_graph(value, runtime))
 }
 
-pub fn complete_icons<T>(icons: impl IntoIterator<Item = Option<T>>) -> Option<Vec<T>> {
-    icons.into_iter().collect()
+fn build_step(
+    kind: ControlKind,
+    path: impl Into<String>,
+    label: impl Into<String>,
+    selected: String,
+    choices: impl IntoIterator<Item = (String, String, Option<String>)>,
+) -> InspectorControl {
+    let choices: Vec<_> = choices.into_iter().collect();
+    let icons: Option<Vec<_>> = choices.iter().map(|(_, _, icon)| icon.clone()).collect();
+    let c = build_selector(
+        kind,
+        path,
+        label,
+        selected,
+        choices.into_iter().map(|(v, l, _)| (v, l)),
+    );
+    if let Some(icons) = icons {
+        c.choice_icons(icons)
+    } else {
+        c
+    }
 }
 
-fn build_optional_selector(
+fn build_optional(
     kind: ControlKind,
     path: impl Into<String>,
     label: impl Into<String>,
     selected: String,
     choices: impl IntoIterator<Item = (String, String)>,
 ) -> InspectorControl {
-    let choices = std::iter::once((String::new(), "None".to_string()))
+    let choices: Vec<_> = std::iter::once((String::new(), "None".into()))
         .chain(choices)
-        .collect::<Vec<_>>();
-    let selected = if choices.iter().any(|(value, _)| value == &selected) {
+        .collect();
+    let selected = if choices.iter().any(|(v, _)| v == &selected) {
         selected
     } else {
         String::new()
     };
     build_selector(kind, path, label, selected, choices)
-}
-
-pub(crate) fn step_graph<T: TimelineStep>(
-    value: &TimelineValue<T>,
-    runtime: InspectorRuntime,
-) -> Option<ScalarGraph> {
-    let TimelineBase::Keyframes(_) = &value.base else {
-        return None;
-    };
-    let crate::keyframe_graph::KeyframeGraph::Step { points } =
-        crate::keyframe_model::step_graph_with(value, |value| step_variant_index(value) as f64)
-    else {
-        unreachable!("step timeline must produce a step graph")
-    };
-    Some(ScalarGraph {
-        points: points
-            .into_iter()
-            .map(|point| GraphPoint {
-                time: point.time,
-                value: point.value,
-            })
-            .collect(),
-        segments: Vec::new(),
-        range: runtime.keyframe_range.unwrap_or((Time::ZERO, Time::ZERO)),
-        frame_step: runtime.frame_step,
-        playhead: runtime.keyframe_playhead.unwrap_or(Time::ZERO),
-    })
-}
-
-fn step_variant<T: TimelineStep>(
-    value: &T,
-) -> &'static shrimply_property_model::timeline_value::TimelineStepVariant<T> {
-    &T::variants()[step_variant_index(value)]
-}
-
-fn step_variant_index<T: TimelineStep>(value: &T) -> usize {
-    T::variants()
-        .iter()
-        .position(|variant| variant.value == *value)
-        .expect("timeline step value must be one of its declared variants")
 }
 
 fn build_selector(
@@ -190,8 +126,8 @@ fn build_selector(
 ) -> InspectorControl {
     let (values, labels): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
     assert!(
-        values.iter().any(|value| value == &selected),
-        "selector value must be one of its choices",
+        values.iter().any(|v| v == &selected),
+        "selector value must be one of its choices"
     );
     InspectorControl::new(kind, path, label)
         .value(selected)

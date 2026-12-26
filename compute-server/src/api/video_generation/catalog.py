@@ -1,158 +1,37 @@
-from api.video_generation.protocol import (
-    InputDefinition,
-    MediaInput,
-    ModelInfo,
-    ModelOutput,
-    NumberInput,
-    Rational,
-    SelectInput,
-    SelectOption,
-    TextInput,
-    VisibleWhen,
-)
+from api.protocol import MediaInput, SelectInput, TextInput, num, ratio, sel, vis
+from api.video_generation.protocol import InputDefinition, ModelInfo, ModelOutput
 
-
-def ratio(numerator: int, denominator: int = 1) -> Rational:
-    return Rational(numerator=numerator, denominator=denominator)
-
-
-WORKFLOW = SelectInput(
-    key="workflow",
-    label="Workflow",
-    options=[
-        SelectOption(value="t2va", label="Text to audio-video"),
-        SelectOption(value="fl2va", label="First/last frame to audio-video"),
-        SelectOption(value="ref2va", label="References to audio-video"),
-    ],
-    default="t2va",
+WORKFLOW = sel(
+    "workflow", "Workflow",
+    [("t2va", "Text to audio-video"), ("fl2va", "First/last frame to audio-video"), ("ref2va", "References to audio-video")],
+    "t2va",
 )
-PROMPT = TextInput(
-    key="prompt",
-    label="Prompt",
-    required=True,
-    multiline=True,
-    max_length=16_384,
+PROMPT = TextInput(key="prompt", label="Prompt", required=True, multiline=True, max_length=16_384)
+RESOLUTION = sel(
+    "resolution", "Resolution",
+    [("768x768", "Square · 768×768"), ("960x544", "Landscape · 960×544"), ("576x768", "Portrait · 576×768"), ("custom", "Custom")],
+    "768x768",
 )
-RESOLUTION = SelectInput(
-    key="resolution",
-    label="Resolution",
-    options=[
-        SelectOption(value="768x768", label="Square · 768×768"),
-        SelectOption(value="960x544", label="Landscape · 960×544"),
-        SelectOption(value="576x768", label="Portrait · 576×768"),
-        SelectOption(value="custom", label="Custom"),
-    ],
-    default="768x768",
-)
-CUSTOM_WIDTH = NumberInput(
-    key="width",
-    label="Width",
-    default=ratio(768),
-    minimum=ratio(32),
-    maximum=ratio(2048),
-    step=ratio(32),
-    visible_when=VisibleWhen(input="resolution", values=["custom"]),
-)
-CUSTOM_HEIGHT = NumberInput(
-    key="height",
-    label="Height",
-    default=ratio(768),
-    minimum=ratio(32),
-    maximum=ratio(2048),
-    step=ratio(32),
-    visible_when=VisibleWhen(input="resolution", values=["custom"]),
-)
-DURATION = NumberInput(
-    key="duration",
-    label="Requested duration in seconds",
-    default=ratio(5),
-    minimum=ratio(5),
-    maximum=ratio(15),
-    step=ratio(1),
-)
-STEPS = NumberInput(
-    key="steps",
-    label="Scheduler steps",
-    default=ratio(30),
-    minimum=ratio(2),
-    maximum=ratio(100),
-    step=ratio(1),
-)
-SEED = NumberInput(
-    key="seed",
-    label="Seed",
-    default=ratio(42),
-    minimum=ratio(0),
-    maximum=ratio(4_294_967_295),
-    step=ratio(1),
-)
-ATTENTION = SelectInput(
-    key="attention",
-    label="Attention",
-    options=[
-        SelectOption(value="auto", label="Automatic"),
-        SelectOption(value="default", label="Default"),
-        SelectOption(value="flash3", label="Flash Attention 3"),
-    ],
-    default="auto",
-)
-QUANTIZATION = SelectInput(
-    key="quantization",
-    label="Quantization",
-    options=[
-        SelectOption(value="bf16", label="None (BF16)"),
-        SelectOption(value="int8", label="INT8 weight-only"),
-    ],
-    default="bf16",
-)
-MEMORY = SelectInput(
-    key="memory",
-    label="Memory mode",
-    options=[
-        SelectOption(value="normal", label="Normal"),
-        SelectOption(value="low_vram", label="Low VRAM"),
-    ],
-    default="normal",
-    visible_when=VisibleWhen(input="quantization", values=["bf16"]),
-)
-FIRST_FRAME = MediaInput(
-    key="first_frame",
-    label="First frame",
-    accepted=["image"],
-    minimum_items=0,
-    maximum_items=1,
-    visible_when=VisibleWhen(input="workflow", values=["fl2va"]),
-)
-LAST_FRAME = MediaInput(
-    key="last_frame",
-    label="Last frame",
-    accepted=["image"],
-    minimum_items=0,
-    maximum_items=1,
-    visible_when=VisibleWhen(input="workflow", values=["fl2va"]),
-)
+H3_COMMON: list[InputDefinition] = [
+    PROMPT, RESOLUTION,
+    num("width", "Width", 768, 32, 2048, 32, visible_when=vis("resolution", "custom")),
+    num("height", "Height", 768, 32, 2048, 32, visible_when=vis("resolution", "custom")),
+    num("duration", "Requested duration in seconds", 5, 5, 15),
+    num("steps", "Scheduler steps", 30, 2, 100),
+    num("seed", "Seed", 42, 0, 4_294_967_295),
+    sel("attention", "Attention", [("auto", "Automatic"), ("default", "Default"), ("flash3", "Flash Attention 3")], "auto"),
+    sel("quantization", "Quantization", [("bf16", "None (BF16)"), ("int8", "INT8 weight-only")], "bf16"),
+    sel("memory", "Memory mode", [("normal", "Normal"), ("low_vram", "Low VRAM")], "normal", visible_when=vis("quantization", "bf16")),
+    MediaInput(key="first_frame", label="First frame", accepted=["image"], minimum_items=0, maximum_items=1, visible_when=vis("workflow", "fl2va")),
+    MediaInput(key="last_frame", label="Last frame", accepted=["image"], minimum_items=0, maximum_items=1, visible_when=vis("workflow", "fl2va")),
+]
 REFERENCES = MediaInput(
-    key="references",
-    label="Ordered references",
-    accepted=["image", "video", "audio"],
-    minimum_items=1,
-    maximum_items=12,
-    ordered=True,
-    visible_when=VisibleWhen(input="workflow", values=["ref2va"]),
+    key="references", label="Ordered references", accepted=["image", "video", "audio"],
+    minimum_items=1, maximum_items=12, ordered=True, visible_when=vis("workflow", "ref2va"),
 )
-LORA_SCALE = NumberInput(
-    key="lora_scale",
-    label="Sketch LoRA strength",
-    default=ratio(1),
-    minimum=ratio(0),
-    maximum=ratio(4),
-    step=ratio(1, 100),
-    presentation="slider",
-)
-
+LORA_SCALE = num("lora_scale", "Sketch LoRA strength", 1, 0, 4, ratio(1, 100), presentation="slider")
 WAN_NEGATIVE_PROMPT = TextInput(
-    key="negative_prompt",
-    label="Negative prompt",
+    key="negative_prompt", label="Negative prompt", multiline=True, max_length=16_384,
     default=(
         "Bright tones, overexposed, static, blurred details, subtitles, style, "
         "works, paintings, images, overall gray, worst quality, low quality, "
@@ -161,126 +40,30 @@ WAN_NEGATIVE_PROMPT = TextInput(
         "fingers, still picture, messy background, three legs, many people in the "
         "background, walking backwards"
     ),
-    multiline=True,
-    max_length=16_384,
 )
-WAN_STEPS = NumberInput(
-    key="steps",
-    label="Scheduler steps",
-    default=ratio(50),
-    minimum=ratio(2),
-    maximum=ratio(100),
-    step=ratio(1),
-)
-WAN_GUIDANCE = NumberInput(
-    key="guidance_scale",
-    label="Guidance scale",
-    default=ratio(5),
-    minimum=ratio(1),
-    maximum=ratio(10),
-    step=ratio(1, 10),
-    presentation="slider",
-)
-WAN21_RESOLUTION = SelectInput(
-    key="resolution",
-    label="Resolution",
-    options=[
-        SelectOption(value="832x480", label="Landscape · 832×480"),
-        SelectOption(value="480x832", label="Portrait · 480×832"),
-    ],
-    default="832x480",
-)
-WAN22_WORKFLOW = SelectInput(
-    key="workflow",
-    label="Workflow",
-    options=[
-        SelectOption(value="t2v", label="Text to video"),
-        SelectOption(value="i2v", label="Image to video"),
-    ],
-    default="t2v",
-)
-WAN22_RESOLUTION = SelectInput(
-    key="resolution",
-    label="Resolution",
-    options=[
-        SelectOption(value="1280x704", label="Landscape · 1280×704"),
-        SelectOption(value="704x1280", label="Portrait · 704×1280"),
-    ],
-    default="1280x704",
-)
-WAN_FIRST_FRAME = MediaInput(
-    key="first_frame",
-    label="First frame",
-    accepted=["image"],
-    minimum_items=1,
-    maximum_items=1,
-    visible_when=VisibleWhen(input="workflow", values=["i2v"]),
-)
-
-
-def common_inputs(workflow: SelectInput = WORKFLOW) -> list[InputDefinition]:
-    return [
-        workflow,
-        PROMPT,
-        RESOLUTION,
-        CUSTOM_WIDTH,
-        CUSTOM_HEIGHT,
-        DURATION,
-        STEPS,
-        SEED,
-        ATTENTION,
-        QUANTIZATION,
-        MEMORY,
-        FIRST_FRAME,
-        LAST_FRAME,
-    ]
-
-
-SKETCH_WORKFLOW = SelectInput(
-    key="workflow",
-    label="Workflow",
-    options=WORKFLOW.options[:2],
-    default="t2va",
-)
+WAN_TAIL: list[InputDefinition] = [
+    num("steps", "Scheduler steps", 50, 2, 100),
+    num("guidance_scale", "Guidance scale", 5, 1, 10, ratio(1, 10), presentation="slider"),
+    num("seed", "Seed", 42, 0, 4_294_967_295),
+]
+SKETCH_WORKFLOW = SelectInput(key="workflow", label="Workflow", options=WORKFLOW.options[:2], default="t2va")
 
 MODELS = [
+    ModelInfo(id="MiniMaxAI/MiniMax-H3", label="MiniMax H3 Base", inputs=[WORKFLOW, *H3_COMMON, REFERENCES], output=ModelOutput(video=True, audio=True)),
+    ModelInfo(id="Inner-Reflections/MiniMax-H3-Looping-Sketch-Anime", label="MiniMax H3 Looping Sketch Anime", inputs=[SKETCH_WORKFLOW, *H3_COMMON, LORA_SCALE], output=ModelOutput(video=True, audio=True)),
     ModelInfo(
-        id="MiniMaxAI/MiniMax-H3",
-        label="MiniMax H3 Base",
-        inputs=[*common_inputs(), REFERENCES],
-        output=ModelOutput(video=True, audio=True),
-    ),
-    ModelInfo(
-        id="Inner-Reflections/MiniMax-H3-Looping-Sketch-Anime",
-        label="MiniMax H3 Looping Sketch Anime",
-        inputs=[*common_inputs(SKETCH_WORKFLOW), LORA_SCALE],
-        output=ModelOutput(video=True, audio=True),
-    ),
-    ModelInfo(
-        id="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
-        label="Wan 2.1 T2V 1.3B",
-        inputs=[
-            PROMPT,
-            WAN_NEGATIVE_PROMPT,
-            WAN21_RESOLUTION,
-            WAN_STEPS,
-            WAN_GUIDANCE,
-            SEED,
-        ],
+        id="Wan-AI/Wan2.1-T2V-1.3B-Diffusers", label="Wan 2.1 T2V 1.3B",
+        inputs=[PROMPT, WAN_NEGATIVE_PROMPT, sel("resolution", "Resolution", [("832x480", "Landscape · 832×480"), ("480x832", "Portrait · 480×832")], "832x480"), *WAN_TAIL],
         output=ModelOutput(video=True, audio=False),
     ),
     ModelInfo(
-        id="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
-        label="Wan 2.2 TI2V 5B",
+        id="Wan-AI/Wan2.2-TI2V-5B-Diffusers", label="Wan 2.2 TI2V 5B",
         inputs=[
-            WAN22_WORKFLOW,
-            PROMPT,
-            WAN_NEGATIVE_PROMPT,
-            WAN22_RESOLUTION,
-            WAN_STEPS,
-            WAN_GUIDANCE,
-            SEED,
-            WAN_FIRST_FRAME,
+            sel("workflow", "Workflow", [("t2v", "Text to video"), ("i2v", "Image to video")], "t2v"),
+            PROMPT, WAN_NEGATIVE_PROMPT,
+            sel("resolution", "Resolution", [("1280x704", "Landscape · 1280×704"), ("704x1280", "Portrait · 704×1280")], "1280x704"),
+            *WAN_TAIL,
+            MediaInput(key="first_frame", label="First frame", accepted=["image"], minimum_items=1, maximum_items=1, visible_when=vis("workflow", "i2v")),
         ],
         output=ModelOutput(video=True, audio=False),
     ),

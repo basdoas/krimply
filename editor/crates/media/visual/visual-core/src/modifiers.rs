@@ -1,601 +1,460 @@
-//! Parameter evaluation shared by the CUDA and Metal modifier adapters.
-use shrimply_project_evaluation::{
-    TransformExpressionCache, VisualEvaluation, resolve_color, resolve_scalar, resolve_vec2,
+//! Parameter evaluation shared by the native and browser GPU adapters.
+use crate::color_effects as ce;
+use crate::generated::VectorOperation;
+
+use crate::vector_modifiers::Eval;
+use shrimply_project_document::project::{CanvasSize, VideoItem};
+use shrimply_project_evaluation::{TransformExpressionCache, VisualEvaluation};
+use shrimply_render_core::{
+    ChromaKeyParams, ColorizeDuotoneParams, DropShadowParams, EdgeDetectionParams, HalftoneParams,
+    KaleidoscopeParams, RadialBlurParams, ScanlinesCrtParams, ThresholdParams, WaveRippleParams,
+    ZoomBlurParams,
+    effects::{CornerPin, PixelEffect},
 };
-use shrimply_render_core::{ColorCorrectionParams, effects::PixelEffect};
+use shrimply_visual_modifiers::rasterize::RasterizeModifier;
+use shrimply_visual_modifiers::{ModifierEffect, SharedEffect, VisualKind};
 use shrimply_visual_modifiers::{
-    alpha_outline::AlphaOutlineModifier,
-    bulge_pinch::BulgePinchModifier,
-    channel_mixer::ChannelMixerModifier,
-    chroma_key::ChromaKeyModifier,
-    chromatic_aberration::ChromaticAberrationModifier,
-    color_correction::ColorCorrectionModifier,
-    colorize_duotone::ColorizeDuotoneModifier,
-    directional_blur::DirectionalBlurModifier,
-    displacement_map::DisplacementMapModifier,
-    drop_shadow::DropShadowModifier,
-    edge_detection::EdgeDetectionModifier,
-    emboss::EmbossModifier,
-    erode_dilate::{ErodeDilateModifier, ErodeDilateOperation},
-    film_grain::FilmGrainModifier,
-    fisheye::FisheyeModifier,
-    gaussian_blur::{GaussianBlurChannels, GaussianBlurModifier},
-    glow_bloom::GlowBloomModifier,
-    halftone::HalftoneModifier,
-    invert::InvertModifier,
-    kaleidoscope::KaleidoscopeModifier,
-    kuwahara::{KuwaharaModifier, KuwaharaVersion},
-    lens_distortion::LensDistortionModifier,
-    luma_key::LumaKeyModifier,
-    mirror::MirrorModifier,
-    pixelate_mosaic::PixelateMosaicModifier,
-    posterize::PosterizeModifier,
-    radial_blur::RadialBlurModifier,
-    scanlines_crt::ScanlinesCrtModifier,
-    sharpen::SharpenModifier,
-    threshold::ThresholdModifier,
-    twirl::TwirlModifier,
-    vignette::VignetteModifier,
-    wave_ripple::WaveRippleModifier,
-    zoom_blur::ZoomBlurModifier,
+    RasterModifierEffect as E, corner_pin::CornerPinModifier, erode_dilate::ErodeDilateOperation,
+    gaussian_blur::GaussianBlurChannels, kuwahara::KuwaharaVersion,
 };
 
 pub fn pixel_effect(
-    effect: &shrimply_visual_modifiers::RasterModifierEffect,
+    effect: &E,
     evaluation: &VisualEvaluation,
     expressions: &mut TransformExpressionCache,
 ) -> Option<PixelEffect> {
-    use shrimply_visual_modifiers::RasterModifierEffect;
+    let mut e = Eval::new(evaluation, expressions);
     Some(match effect {
-        RasterModifierEffect::DropShadow(modifier) => {
-            drop_shadow(modifier, evaluation, expressions)
+        E::DropShadow(m) => PixelEffect::DropShadow(DropShadowParams {
+            offset: e.resolve(&m.offset),
+            radius: e.u(&m.blur_radius, 0.0, 32.0),
+            color: e.resolve(&m.color).to_rgba_u32(),
+        }),
+        E::GlowBloom(m) => PixelEffect::GlowBloom {
+            halation_tint: None,
+            threshold: e.s01(&m.threshold),
+            radius: e.u(&m.radius, 0.0, 32.0),
+            intensity: e.sc(&m.intensity, 0.0, 5.0),
+        },
+        E::Glitch(m) => PixelEffect::Glitch {
+            strength: e.s01(&m.strength),
+            color_split: e.s01(&m.color_split),
+            blocks: e.s01(&m.blocks),
+            seed: e
+                .u(&m.seed, 0.0, u32::MAX as f32)
+                .wrapping_add(e.phase(&m.speed).floor() as u32),
+        },
+        E::TurbulentDisplacement(m) => PixelEffect::TurbulentDisplacement {
+            amount: e.sc(&m.amount, -1024.0, 1024.0),
+            scale: e.sc(&m.scale, 1.0, 4096.0),
+            detail: e.u(&m.detail, 1.0, 8.0),
+            evolution: e.resolve(&m.evolution) + e.phase(&m.speed),
+            seed: e.u(&m.seed, 0.0, u32::MAX as f32),
+        },
+        E::ChromaKey(m) => PixelEffect::ChromaKey(ChromaKeyParams {
+            key: e.resolve(&m.key_color).into(),
+            similarity: e.s01(&m.similarity),
+            softness: e.s01(&m.softness),
+            spill: e.s01(&m.spill_suppression),
+        }),
+        E::BulgePinch(m) => PixelEffect::BulgePinch {
+            center: e.v01(&m.center),
+            radius_fraction: e.s01(&m.radius),
+            strength: e.sc(&m.strength, -1.0, 1.0),
+        },
+        E::Twirl(m) => PixelEffect::Twirl {
+            center: e.v01(&m.center),
+            radius_fraction: e.s01(&m.radius),
+            angle: e.rad(&m.angle_degrees),
+        },
+        E::WaveRipple(m) => PixelEffect::WaveRipple(WaveRippleParams {
+            amplitude: e.sc(&m.amplitude, -512.0, 512.0),
+            wavelength: e.sc(&m.wavelength, 1.0, 4096.0),
+            angle: e.rad(&m.angle_degrees),
+            phase: e.resolve(&m.phase),
+        }),
+        E::DisplacementMap(m) => PixelEffect::DisplacementMap {
+            amount: e.sc(&m.amount, -512.0, 512.0),
+            scale: e.sc(&m.scale, 1.0, 4096.0),
+            phase: e.resolve(&m.phase),
+        },
+        E::Fisheye(m) => PixelEffect::Fisheye {
+            center: e.v01(&m.center),
+            intensity: e.sc(&m.intensity, -1.0, 1.0),
+        },
+        E::LensDistortion(m) => PixelEffect::LensDistortion {
+            center: e.v01(&m.center),
+            distortion: e.sc(&m.distortion, -2.0, 2.0),
+        },
+        E::Kaleidoscope(m) => PixelEffect::Kaleidoscope(KaleidoscopeParams {
+            center: e.v01(&m.center),
+            segments: e.u(&m.segments, 2.0, 64.0),
+            rotation: e.rad(&m.rotation_degrees),
+        }),
+        E::ChannelMixer(m) => {
+            PixelEffect::ChannelMixer(ce::channel_mixer(m, e.evaluation, e.expressions))
         }
-        RasterModifierEffect::GlowBloom(modifier) => glow_bloom(modifier, evaluation, expressions),
-        RasterModifierEffect::ChromaKey(modifier) => chroma_key(modifier, evaluation, expressions),
-        RasterModifierEffect::BulgePinch(modifier) => {
-            bulge_pinch(modifier, evaluation, expressions)
+        E::ColorizeDuotone(m) => {
+            let (shadow, highlight) = ce::colorize_duotone(m, e.evaluation, e.expressions);
+            PixelEffect::ColorizeDuotone(ColorizeDuotoneParams { shadow, highlight })
         }
-        RasterModifierEffect::Twirl(modifier) => twirl(modifier, evaluation, expressions),
-        RasterModifierEffect::WaveRipple(modifier) => {
-            wave_ripple(modifier, evaluation, expressions)
+        E::Threshold(m) => {
+            let (low, high, threshold) = ce::threshold(m, e.evaluation, e.expressions);
+            PixelEffect::Threshold(ThresholdParams {
+                low,
+                high,
+                threshold,
+            })
         }
-        RasterModifierEffect::DisplacementMap(modifier) => {
-            displacement_map(modifier, evaluation, expressions)
+        E::EdgeDetection(m) => PixelEffect::EdgeDetection(EdgeDetectionParams {
+            edge: e.resolve(&m.edge_color).into(),
+            background: e.resolve(&m.background_color).into(),
+            amount: e.s01(&m.amount),
+        }),
+        E::AlphaOutline(m) => PixelEffect::AlphaOutline {
+            radius: e.u(&m.width, 0.0, 32.0),
+            color: e.resolve(&m.color).to_rgba_u32(),
+        },
+        E::ErodeDilate(m) => {
+            let radius = e.u(&m.radius, 0.0, 100.0);
+            match e.resolve(&m.operation) {
+                ErodeDilateOperation::Erode => PixelEffect::Erode(radius),
+                ErodeDilateOperation::Dilate => PixelEffect::Dilate(radius),
+            }
         }
-        RasterModifierEffect::Fisheye(modifier) => fisheye(modifier, evaluation, expressions),
-        RasterModifierEffect::LensDistortion(modifier) => {
-            lens_distortion(modifier, evaluation, expressions)
+        E::FilmGrain(m) => PixelEffect::FilmGrain {
+            amount: e.sc(&m.amount, 0.0, 2.0),
+            size: e.sc(&m.size, 1.0, 256.0),
+            colored: e.s01(&m.colored),
+            seed: e.resolve(&m.seed),
+        },
+        E::Halftone(m) => PixelEffect::Halftone(HalftoneParams {
+            size: e.sc(&m.size, 1.0, 1024.0),
+            angle: e.resolve(&m.angle_degrees),
+            contrast: e.sc(&m.contrast, 0.0, 10.0),
+            mode: e.resolve(&m.mode) as u32,
+            channel_offset: e.sc(&m.rgb_distance, 0.0, 1024.0),
+            channel_angle_offset: e.resolve(&m.channel_angle_offset),
+        }),
+        E::Kuwahara(m) => PixelEffect::Kuwahara {
+            radius: e.u(&m.radius, 0.0, 32.0),
+            generalized: e.resolve(&m.version) == KuwaharaVersion::Generalized,
+        },
+        E::ScanlinesCrt(m) => PixelEffect::ScanlinesCrt(ScanlinesCrtParams {
+            spacing: e.sc(&m.spacing, 1.0, 100.0),
+            intensity: e.s01(&m.intensity),
+            curvature: e.sc(&m.curvature, 0.0, 2.0),
+            mask: e.s01(&m.mask_strength),
+        }),
+        E::Invert(m) => PixelEffect::Invert(ce::invert(m, e.evaluation, e.expressions)),
+        E::ColorCorrection(m) => {
+            PixelEffect::ColorCorrection(ce::color_correction(m, e.evaluation, e.expressions))
         }
-        RasterModifierEffect::Kaleidoscope(modifier) => {
-            kaleidoscope(modifier, evaluation, expressions)
+        E::GaussianBlur(m) => {
+            let radius = crate::blur::radius(m, e.evaluation, e.expressions);
+            let (blur_rgb, blur_alpha) = match m.channels {
+                GaussianBlurChannels::Rgba => (true, true),
+                GaussianBlurChannels::Rgb => (true, false),
+                GaussianBlurChannels::Alpha => (false, true),
+            };
+            PixelEffect::GaussianBlur {
+                radius_x: radius.x as u32,
+                radius_y: radius.y as u32,
+                blur_rgb,
+                blur_alpha,
+            }
         }
-        RasterModifierEffect::ChannelMixer(modifier) => {
-            channel_mixer(modifier, evaluation, expressions)
-        }
-        RasterModifierEffect::ColorizeDuotone(modifier) => {
-            colorize_duotone(modifier, evaluation, expressions)
-        }
-        RasterModifierEffect::Threshold(modifier) => threshold(modifier, evaluation, expressions),
-        RasterModifierEffect::EdgeDetection(modifier) => {
-            edge_detection(modifier, evaluation, expressions)
-        }
-        RasterModifierEffect::AlphaOutline(modifier) => {
-            alpha_outline(modifier, evaluation, expressions)
-        }
-        RasterModifierEffect::ErodeDilate(modifier) => {
-            erode_dilate(modifier, evaluation, expressions)
-        }
-        RasterModifierEffect::FilmGrain(modifier) => film_grain(modifier, evaluation, expressions),
-        RasterModifierEffect::Halftone(modifier) => halftone(modifier, evaluation, expressions),
-        RasterModifierEffect::Kuwahara(modifier) => kuwahara(modifier, evaluation, expressions),
-        RasterModifierEffect::ScanlinesCrt(modifier) => {
-            scanlines_crt(modifier, evaluation, expressions)
-        }
-        RasterModifierEffect::Invert(modifier) => invert(modifier, evaluation, expressions),
-        RasterModifierEffect::ColorCorrection(modifier) => {
-            color_correction(modifier, evaluation, expressions)
-        }
-        RasterModifierEffect::GaussianBlur(modifier) => {
-            gaussian_blur(modifier, evaluation, expressions)
-        }
-        RasterModifierEffect::Posterize(modifier) => posterize(modifier, evaluation, expressions),
-        RasterModifierEffect::Mirror(modifier) => mirror(modifier),
-        RasterModifierEffect::Vignette(modifier) => vignette(modifier, evaluation, expressions),
-        RasterModifierEffect::PixelateMosaic(modifier) => {
-            pixelate_mosaic(modifier, evaluation, expressions)
-        }
-        RasterModifierEffect::Sharpen(modifier) => sharpen(modifier, evaluation, expressions),
-        RasterModifierEffect::ChromaticAberration(modifier) => {
-            chromatic_aberration(modifier, evaluation, expressions)
-        }
-        RasterModifierEffect::Emboss(modifier) => emboss(modifier, evaluation, expressions),
-        RasterModifierEffect::LumaKey(modifier) => luma_key(modifier, evaluation, expressions),
-        RasterModifierEffect::DirectionalBlur(modifier) => {
-            directional_blur(modifier, evaluation, expressions)
-        }
-        RasterModifierEffect::ZoomBlur(modifier) => zoom_blur(modifier, evaluation, expressions),
-        RasterModifierEffect::RadialBlur(modifier) => {
-            radial_blur(modifier, evaluation, expressions)
-        }
+        E::Posterize(m) => PixelEffect::Posterize(ce::posterize(m, e.evaluation, e.expressions)),
+        E::Mirror(m) => PixelEffect::Mirror {
+            horizontal: u32::from(m.horizontal),
+            vertical: u32::from(m.vertical),
+        },
+        E::Vignette(m) => PixelEffect::Vignette {
+            amount: e.s01(&m.amount),
+            midpoint: e.s01(&m.midpoint),
+            softness: e.s01(&m.softness),
+        },
+        E::PixelateMosaic(m) => PixelEffect::PixelateMosaic {
+            block_width: e.u(&m.block_width, 1.0, 512.0),
+            block_height: e.u(&m.block_height, 1.0, 512.0),
+        },
+        E::Sharpen(m) => PixelEffect::Sharpen {
+            amount: e.sc(&m.amount, 0.0, 2.0),
+            radius: e.u(&m.radius, 0.0, 20.0),
+        },
+        E::ChromaticAberration(m) => PixelEffect::ChromaticAberration(
+            [
+                &m.red_offset_x,
+                &m.red_offset_y,
+                &m.blue_offset_x,
+                &m.blue_offset_y,
+            ]
+            .map(|v| e.sc(v, -4096.0, 4096.0)),
+        ),
+        E::Emboss(m) => PixelEffect::Emboss {
+            direction: e.resolve(&m.direction_degrees),
+            depth: e.sc(&m.depth, 0.0, 10.0),
+            amount: e.s01(&m.amount),
+        },
+        E::LumaKey(m) => PixelEffect::LumaKey {
+            threshold: e.s01(&m.threshold),
+            softness: e.s01(&m.softness),
+            invert: m.invert,
+        },
+        E::DirectionalBlur(m) => PixelEffect::DirectionalBlur {
+            radius: e.u(&m.radius, 0.0, 100.0),
+            angle: e.rad(&m.angle_degrees),
+        },
+        E::LensFlare(m) => PixelEffect::LensFlare {
+            center: e.v01(&m.center),
+            scale: e.sc(&m.scale, 0.0, 4.0),
+            intensity: e.sc(&m.intensity, 0.0, 5.0),
+            ghosts: e.s01(&m.ghosts),
+            tint: e.resolve(&m.tint).to_rgba_u32(),
+        },
+        E::AnamorphicStreaks(m) => PixelEffect::Diffraction {
+            threshold: e.s01(&m.threshold),
+            radius: e.sc(&m.radius, 0.0, 256.0),
+            angle: e.rad(&m.angle_degrees),
+            axes: 1,
+            intensity: e.sc(&m.intensity, 0.0, 5.0),
+            tint: e.resolve(&m.tint).to_rgba_u32(),
+        },
+        E::Starburst(m) => PixelEffect::Diffraction {
+            threshold: e.s01(&m.threshold),
+            radius: e.sc(&m.radius, 0.0, 96.0),
+            angle: e.rad(&m.angle_degrees),
+            axes: e.u(&m.axes, 2.0, 8.0),
+            intensity: e.sc(&m.intensity, 0.0, 5.0),
+            tint: e.resolve(&m.tint).to_rgba_u32(),
+        },
+        E::Halation(m) => PixelEffect::GlowBloom {
+            threshold: e.s01(&m.threshold),
+            radius: e.u(&m.radius, 0.0, 64.0),
+            intensity: e.sc(&m.intensity, 0.0, 5.0),
+            halation_tint: Some(e.resolve(&m.tint).to_rgba_u32()),
+        },
+        E::LightRays(m) => PixelEffect::LightRays {
+            center: e.v01(&m.center),
+            threshold: e.s01(&m.threshold),
+            distance: e.s01(&m.distance),
+            intensity: e.sc(&m.intensity, 0.0, 5.0),
+            samples: e.u(&m.samples, 2.0, 256.0),
+            tint: e.resolve(&m.tint).to_rgba_u32(),
+        },
+        E::LightLeaks(m) => PixelEffect::LightLeaks {
+            center: e.v01(&m.center),
+            scale: e.sc(&m.scale, 0.0, 4.0),
+            angle: e.rad(&m.angle_degrees),
+            phase: e.phase(&m.speed) + e.rad(&m.phase),
+            intensity: e.sc(&m.intensity, 0.0, 5.0),
+            tint: e.resolve(&m.tint).to_rgba_u32(),
+        },
+        E::LightSweep(m) => PixelEffect::LightSweep {
+            center: e.v01(&m.center),
+            width: e.sc(&m.width, 0.0, 2048.0),
+            angle: e.rad(&m.angle_degrees),
+            intensity: e.sc(&m.intensity, 0.0, 5.0),
+            tint: e.resolve(&m.tint).to_rgba_u32(),
+        },
+        E::BokehBlur(m) => PixelEffect::ApertureBlur {
+            radius: e.sc(&m.radius, 0.0, 100.0),
+            blades: e.u(&m.blades, 3.0, 16.0),
+            roundness: e.s01(&m.roundness),
+            angle: e.rad(&m.rotation),
+            gain: e.sc(&m.gain, 0.0, 10.0),
+            samples: e.u(&m.samples, 8.0, 256.0),
+            focus: None,
+        },
+        E::TiltShift(m) => PixelEffect::ApertureBlur {
+            radius: e.sc(&m.radius, 0.0, 100.0),
+            blades: 6,
+            roundness: 1.0,
+            angle: e.rad(&m.angle_degrees),
+            gain: e.sc(&m.gain, 0.0, 10.0),
+            samples: e.u(&m.samples, 8.0, 256.0),
+            focus: Some(shrimply_render_core::effects::FocusBand {
+                center: e.v01(&m.center),
+                width: e.s01(&m.band_width),
+                feather: e.s01(&m.feather),
+            }),
+        },
+        E::ZoomBlur(m) => PixelEffect::ZoomBlur(ZoomBlurParams {
+            center: e.v01(&m.center),
+            strength: e.sc(&m.strength, -1.0, 1.0),
+            color_split: e.s01(&m.color_split),
+            samples: e.u(&m.samples, 1.0, 128.0),
+        }),
+        E::RadialBlur(m) => PixelEffect::RadialBlur(RadialBlurParams {
+            center: e.v01(&m.center),
+            angle: e.sc(&m.angle_degrees, -360.0, 360.0).to_radians(),
+            samples: e.u(&m.samples, 1.0, 128.0),
+        }),
         _ => return None,
     })
 }
 
 pub fn corner_pin(
-    effect: &shrimply_visual_modifiers::corner_pin::CornerPinModifier,
+    effect: &CornerPinModifier,
     evaluation: &VisualEvaluation,
     expressions: &mut TransformExpressionCache,
 ) -> Result<PixelEffect, String> {
+    let mut e = Eval::new(evaluation, expressions);
     let corners = [
         &effect.top_left,
         &effect.top_right,
         &effect.bottom_right,
         &effect.bottom_left,
     ]
-    .map(|value| {
-        resolve_vec2(value, evaluation, expressions).clamp(panko::Vec2::ZERO, panko::Vec2::ONE)
-    });
-    let perspective = resolve_scalar(&effect.perspective, evaluation, expressions).clamp(0.0, 1.0);
+    .map(|v| e.v01(v));
+    pin_quad(corners, e.s01(&effect.perspective))
+}
+
+pub(crate) fn pin_quad(corners: [panko::Vec2; 4], perspective: f32) -> Result<PixelEffect, String> {
     let inverse_homography = if corners == panko_geometry::UNIT_QUAD {
         panko::Mat3::IDENTITY
     } else {
         panko_geometry::corner_pin_inverse(corners)
             .ok_or("corner pin destination must be a non-degenerate convex quadrilateral")?
     };
-    Ok(PixelEffect::CornerPin(
-        shrimply_render_core::effects::CornerPin {
-            inverse_homography,
-            corners,
-            perspective,
-        },
-    ))
+    Ok(PixelEffect::CornerPin(CornerPin {
+        inverse_homography,
+        corners,
+        perspective,
+    }))
 }
 
-pub fn invert(
-    modifier: &InvertModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::Invert(resolve_scalar(&modifier.amount, evaluation, expressions).clamp(0.0, 1.0))
+/// One ordered stack for native and browser rendering. Only the first explicit
+/// rasterization of a native vector changes the source's drawing resolution.
+#[derive(Default)]
+pub struct Plan<'a> {
+    paths: Vec<usize>,
+    pub pixels: Vec<usize>,
+    pub rasterize: Option<&'a RasterizeModifier>,
 }
 
-pub fn color_correction(
-    modifier: &ColorCorrectionModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let mut resolve = |value| resolve_scalar(value, evaluation, expressions);
-    PixelEffect::ColorCorrection(ColorCorrectionParams {
-        exposure: resolve(&modifier.exposure).clamp(-10.0, 10.0),
-        gamma: resolve(&modifier.gamma).clamp(0.01, 10.0),
-        temperature: resolve(&modifier.temperature).clamp(-1.0, 1.0),
-        tint: resolve(&modifier.tint).clamp(-1.0, 1.0),
-        brightness: resolve(&modifier.brightness).clamp(-1.0, 1.0),
-        contrast: resolve(&modifier.contrast).clamp(-1.0, 1.0),
-        hue_turns: resolve(&modifier.hue_degrees) / 360.0,
-        saturation: resolve(&modifier.saturation).clamp(0.0, 2.0),
-        value: resolve(&modifier.value).clamp(0.0, 2.0),
-    })
+pub fn plan(item: &VideoItem) -> Result<Plan<'_>, String> {
+    use shrimply_project_document::project::VideoItemContent;
+    let mut plan = Plan::default();
+    item.visit_modifier_stages(&item.modifiers, |index, before, after| {
+        let effect = &item.modifiers[index].effect;
+        match effect {
+            ModifierEffect::Vectorize(_) | ModifierEffect::Scene3d(_) => {}
+            // Native paths can be drawn directly into the requested grid.
+            // Browser layers and Ebi are already drawn to an existing target.
+            ModifierEffect::Rasterize(r)
+                if before == VisualKind::Vector
+                    && !cfg!(target_arch = "wasm32")
+                    && !matches!(item.content, VideoItemContent::Ebi(_)) =>
+            {
+                plan.rasterize = Some(r)
+            }
+            _ if after == VisualKind::Vector => plan.paths.push(index),
+            _ => plan.pixels.push(index),
+        }
+    })?;
+    Ok(plan)
 }
 
-pub fn gaussian_blur(
-    modifier: &GaussianBlurModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let radius = resolve_vec2(&modifier.radius, evaluation, expressions)
-        .clamp(panko::Vec2::ZERO, panko::Vec2::splat(100.0));
-    let (blur_rgb, blur_alpha) = match modifier.channels {
-        GaussianBlurChannels::Rgba => (true, true),
-        GaussianBlurChannels::Rgb => (true, false),
-        GaussianBlurChannels::Alpha => (false, true),
-    };
-    PixelEffect::GaussianBlur {
-        radius_x: radius.x as u32,
-        radius_y: radius.y as u32,
-        blur_rgb,
-        blur_alpha,
+impl Plan<'_> {
+    pub fn vector_operations(
+        &self,
+        item: &VideoItem,
+        evaluation: &VisualEvaluation,
+        expressions: &mut TransformExpressionCache,
+    ) -> Result<Vec<VectorOperation>, String> {
+        let mut operations = Vec::with_capacity(self.paths.len() + 1);
+        for &index in &self.paths {
+            let modifier = &item.modifiers[index];
+            if modifier.alpha_mask.as_ref().is_some_and(|m| m.enabled) {
+                return Err("A path modifier cannot use a pixel mask".into());
+            }
+            if let Some(effect) = modifier.effect.shared() {
+                use ika::gpu::canvas::Operation;
+                operations.push(
+                    match Eval::new(evaluation, expressions).shared(effect) {
+                        Resolved::Transform(t) => Operation::Transform(t.matrix),
+                        Resolved::Opacity(a) => Operation::Opacity(a),
+                    }
+                    .into(),
+                );
+            } else if let ModifierEffect::Vector(effect) = &modifier.effect {
+                operations.extend(crate::vector_modifiers::operation(
+                    effect,
+                    evaluation,
+                    expressions,
+                ));
+            }
+        }
+        Ok(operations)
     }
 }
 
-pub fn posterize(
-    modifier: &PosterizeModifier,
+pub fn sample_grid(
+    effect: &RasterizeModifier,
+    native: CanvasSize,
     evaluation: &VisualEvaluation,
     expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::Posterize(
-        resolve_scalar(&modifier.levels, evaluation, expressions).clamp(2.0, 256.0),
-    )
+) -> CanvasSize {
+    let s = shrimply_project_evaluation::resolve(effect.size(), evaluation, expressions);
+    let [width, height] = math::sample_grid(s, [native.width, native.height]);
+    CanvasSize { width, height }
 }
 
-pub fn mirror(modifier: &MirrorModifier) -> PixelEffect {
-    PixelEffect::Mirror {
-        horizontal: u32::from(modifier.horizontal),
-        vertical: u32::from(modifier.vertical),
+pub(crate) enum Resolved {
+    Transform(panko_geometry::ComposedTransform2D),
+    Opacity(f32),
+}
+
+impl Eval<'_, '_> {
+    pub(crate) fn shared(&mut self, effect: SharedEffect<'_>) -> Resolved {
+        match effect {
+            SharedEffect::Transform(m) => Resolved::Transform(
+                shrimply_project_evaluation::resolve_transform(
+                    &m.transform,
+                    self.evaluation,
+                    self.expressions,
+                )
+                .composed(),
+            ),
+            SharedEffect::Opacity(m) => Resolved::Opacity(self.s01(&m.opacity)),
+        }
     }
 }
 
-pub fn vignette(
-    modifier: &VignetteModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::Vignette {
-        amount: resolve_scalar(&modifier.amount, evaluation, expressions).clamp(0.0, 1.0),
-        midpoint: resolve_scalar(&modifier.midpoint, evaluation, expressions).clamp(0.0, 1.0),
-        softness: resolve_scalar(&modifier.softness, evaluation, expressions).clamp(0.0, 1.0),
+pub mod math {
+    use shrimply_project_document::project::MAX_CANVAS_DIMENSION;
+    pub fn pixel_aspect(size: [u32; 2], samples: panko::Vec2, scale: panko::Vec2) -> Option<f32> {
+        let grid = sample_grid(samples, size);
+        let pitch = scale.abs() * sample_transform(size, grid).transform_vector2(panko::Vec2::ONE);
+        let ratio = pitch.x / pitch.y;
+        (ratio.is_finite() && ratio > 0.).then_some(ratio)
     }
-}
 
-pub fn pixelate_mosaic(
-    modifier: &PixelateMosaicModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::PixelateMosaic {
-        block_width: resolve_scalar(&modifier.block_width, evaluation, expressions)
-            .clamp(1.0, 512.0) as u32,
-        block_height: resolve_scalar(&modifier.block_height, evaluation, expressions)
-            .clamp(1.0, 512.0) as u32,
+    pub fn aspect_scale(
+        mut scale: panko::Vec2,
+        current: f32,
+        ratio: f32,
+    ) -> Result<panko::Vec2, String> {
+        scale.x *= ratio / current;
+        if !scale.is_finite() || scale.x == 0. || ratio <= 0. {
+            return Err("Pixel aspect ratio must be finite and positive".into());
+        }
+        Ok(scale)
     }
-}
 
-pub fn sharpen(
-    modifier: &SharpenModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::Sharpen {
-        amount: resolve_scalar(&modifier.amount, evaluation, expressions).clamp(0.0, 2.0),
-        radius: resolve_scalar(&modifier.radius, evaluation, expressions).clamp(0.0, 20.0) as u32,
+    pub fn sample_transform(input: [u32; 2], output: [u32; 2]) -> panko::Mat3 {
+        let size = |s: [u32; 2]| panko::Vec2::from_array(s.map(|v| v as f32));
+        panko::Mat3::from_scale(size(input) / size(output))
     }
-}
 
-pub fn chromatic_aberration(
-    modifier: &ChromaticAberrationModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let mut resolve = |value| resolve_scalar(value, evaluation, expressions).clamp(-4096.0, 4096.0);
-    PixelEffect::ChromaticAberration([
-        resolve(&modifier.red_offset_x),
-        resolve(&modifier.red_offset_y),
-        resolve(&modifier.blue_offset_x),
-        resolve(&modifier.blue_offset_y),
-    ])
-}
-
-pub fn emboss(
-    modifier: &EmbossModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::Emboss {
-        direction: resolve_scalar(&modifier.direction_degrees, evaluation, expressions),
-        depth: resolve_scalar(&modifier.depth, evaluation, expressions).clamp(0.0, 10.0),
-        amount: resolve_scalar(&modifier.amount, evaluation, expressions).clamp(0.0, 1.0),
-    }
-}
-
-pub fn luma_key(
-    modifier: &LumaKeyModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::LumaKey {
-        threshold: resolve_scalar(&modifier.threshold, evaluation, expressions).clamp(0.0, 1.0),
-        softness: resolve_scalar(&modifier.softness, evaluation, expressions).clamp(0.0, 1.0),
-        invert: modifier.invert,
-    }
-}
-
-pub fn directional_blur(
-    modifier: &DirectionalBlurModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::DirectionalBlur {
-        radius: resolve_scalar(&modifier.radius, evaluation, expressions).clamp(0.0, 100.0) as u32,
-        angle: resolve_scalar(&modifier.angle_degrees, evaluation, expressions).to_radians(),
-    }
-}
-
-pub fn zoom_blur(
-    modifier: &ZoomBlurModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::ZoomBlur(shrimply_render_core::ZoomBlurParams {
-        center: resolve_vec2(&modifier.center, evaluation, expressions)
-            .clamp(panko::Vec2::ZERO, panko::Vec2::ONE),
-        strength: resolve_scalar(&modifier.strength, evaluation, expressions).clamp(-1.0, 1.0),
-        samples: resolve_scalar(&modifier.samples, evaluation, expressions).clamp(1.0, 128.0)
-            as u32,
-    })
-}
-
-pub fn radial_blur(
-    modifier: &RadialBlurModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::RadialBlur(shrimply_render_core::RadialBlurParams {
-        center: resolve_vec2(&modifier.center, evaluation, expressions)
-            .clamp(panko::Vec2::ZERO, panko::Vec2::ONE),
-        angle: resolve_scalar(&modifier.angle_degrees, evaluation, expressions)
-            .clamp(-360.0, 360.0)
-            .to_radians(),
-        samples: resolve_scalar(&modifier.samples, evaluation, expressions).clamp(1.0, 128.0)
-            as u32,
-    })
-}
-
-pub fn film_grain(
-    modifier: &FilmGrainModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let mut resolve = |value| resolve_scalar(value, evaluation, expressions);
-    PixelEffect::FilmGrain {
-        amount: resolve(&modifier.amount).clamp(0.0, 2.0),
-        size: resolve(&modifier.size).clamp(1.0, 256.0),
-        colored: resolve(&modifier.colored).clamp(0.0, 1.0),
-        seed: resolve(&modifier.seed),
-    }
-}
-
-pub fn scanlines_crt(
-    modifier: &ScanlinesCrtModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let mut resolve = |value| resolve_scalar(value, evaluation, expressions);
-    PixelEffect::ScanlinesCrt(shrimply_render_core::ScanlinesCrtParams {
-        spacing: resolve(&modifier.spacing).clamp(1.0, 100.0),
-        intensity: resolve(&modifier.intensity).clamp(0.0, 1.0),
-        curvature: resolve(&modifier.curvature).clamp(0.0, 2.0),
-        mask: resolve(&modifier.mask_strength).clamp(0.0, 1.0),
-    })
-}
-
-pub fn halftone(
-    modifier: &HalftoneModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let mut resolve = |value| resolve_scalar(value, evaluation, expressions);
-    PixelEffect::Halftone(shrimply_render_core::HalftoneParams {
-        size: resolve(&modifier.size).clamp(1.0, 1024.0),
-        angle: resolve(&modifier.angle_degrees),
-        contrast: resolve(&modifier.contrast).clamp(0.0, 10.0),
-        mode: modifier.mode.value_at(evaluation.local_time()) as u32,
-        channel_offset: resolve(&modifier.rgb_distance).clamp(0.0, 1024.0),
-        channel_angle_offset: resolve(&modifier.channel_angle_offset),
-    })
-}
-
-pub fn alpha_outline(
-    modifier: &AlphaOutlineModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::AlphaOutline {
-        radius: resolve_scalar(&modifier.width, evaluation, expressions).clamp(0.0, 32.0) as u32,
-        color: resolve_color(&modifier.color, evaluation, expressions).to_rgba_u32(),
-    }
-}
-
-pub fn erode_dilate(
-    modifier: &ErodeDilateModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let radius = resolve_scalar(&modifier.radius, evaluation, expressions).clamp(0.0, 100.0) as u32;
-    match modifier.operation.value_at(evaluation.local_time()) {
-        ErodeDilateOperation::Erode => PixelEffect::Erode(radius),
-        ErodeDilateOperation::Dilate => PixelEffect::Dilate(radius),
-    }
-}
-
-pub fn kuwahara(
-    modifier: &KuwaharaModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::Kuwahara {
-        radius: resolve_scalar(&modifier.radius, evaluation, expressions).clamp(0.0, 32.0) as u32,
-        generalized: modifier.version.value_at(evaluation.local_time())
-            == KuwaharaVersion::Generalized,
-    }
-}
-
-pub fn channel_mixer(
-    modifier: &ChannelMixerModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let mut resolve = |value| resolve_scalar(value, evaluation, expressions).clamp(-2.0, 2.0);
-    PixelEffect::ChannelMixer(panko::Mat3::from_cols_array(&[
-        resolve(&modifier.rr),
-        resolve(&modifier.gr),
-        resolve(&modifier.br),
-        resolve(&modifier.rg),
-        resolve(&modifier.gg),
-        resolve(&modifier.bg),
-        resolve(&modifier.rb),
-        resolve(&modifier.gb),
-        resolve(&modifier.bb),
-    ]))
-}
-
-pub fn colorize_duotone(
-    modifier: &ColorizeDuotoneModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::ColorizeDuotone(shrimply_render_core::ColorizeDuotoneParams {
-        shadow: resolve_color(&modifier.shadow_color, evaluation, expressions).into(),
-        highlight: resolve_color(&modifier.highlight_color, evaluation, expressions).into(),
-    })
-}
-
-pub fn threshold(
-    modifier: &ThresholdModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let low = resolve_color(&modifier.low_color, evaluation, expressions);
-    let high = resolve_color(&modifier.high_color, evaluation, expressions);
-    PixelEffect::Threshold(shrimply_render_core::ThresholdParams {
-        low: low.into(),
-        high: high.into(),
-        threshold: resolve_scalar(&modifier.threshold, evaluation, expressions).clamp(0.0, 1.0),
-    })
-}
-
-pub fn edge_detection(
-    modifier: &EdgeDetectionModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let edge = resolve_color(&modifier.edge_color, evaluation, expressions);
-    let background = resolve_color(&modifier.background_color, evaluation, expressions);
-    PixelEffect::EdgeDetection(shrimply_render_core::EdgeDetectionParams {
-        edge: edge.into(),
-        background: background.into(),
-        amount: resolve_scalar(&modifier.amount, evaluation, expressions).clamp(0.0, 1.0),
-    })
-}
-
-pub fn bulge_pinch(
-    modifier: &BulgePinchModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::BulgePinch {
-        center: resolve_vec2(&modifier.center, evaluation, expressions)
-            .clamp(panko::Vec2::ZERO, panko::Vec2::ONE),
-        radius_fraction: resolve_scalar(&modifier.radius, evaluation, expressions).clamp(0.0, 1.0),
-        strength: resolve_scalar(&modifier.strength, evaluation, expressions).clamp(-1.0, 1.0),
-    }
-}
-
-pub fn twirl(
-    modifier: &TwirlModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::Twirl {
-        center: resolve_vec2(&modifier.center, evaluation, expressions)
-            .clamp(panko::Vec2::ZERO, panko::Vec2::ONE),
-        radius_fraction: resolve_scalar(&modifier.radius, evaluation, expressions).clamp(0.0, 1.0),
-        angle: resolve_scalar(&modifier.angle_degrees, evaluation, expressions).to_radians(),
-    }
-}
-
-pub fn wave_ripple(
-    modifier: &WaveRippleModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::WaveRipple(shrimply_render_core::WaveRippleParams {
-        amplitude: resolve_scalar(&modifier.amplitude, evaluation, expressions)
-            .clamp(-512.0, 512.0),
-        wavelength: resolve_scalar(&modifier.wavelength, evaluation, expressions)
-            .clamp(1.0, 4096.0),
-        angle: resolve_scalar(&modifier.angle_degrees, evaluation, expressions).to_radians(),
-        phase: resolve_scalar(&modifier.phase, evaluation, expressions),
-    })
-}
-
-pub fn displacement_map(
-    modifier: &DisplacementMapModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::DisplacementMap {
-        amount: resolve_scalar(&modifier.amount, evaluation, expressions).clamp(-512.0, 512.0),
-        scale: resolve_scalar(&modifier.scale, evaluation, expressions).clamp(1.0, 4096.0),
-        phase: resolve_scalar(&modifier.phase, evaluation, expressions),
-    }
-}
-
-pub fn fisheye(
-    modifier: &FisheyeModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let center = resolve_vec2(&modifier.center, evaluation, expressions)
-        .clamp(panko::Vec2::ZERO, panko::Vec2::ONE);
-    PixelEffect::Fisheye {
-        intensity: resolve_scalar(&modifier.intensity, evaluation, expressions).clamp(-1.0, 1.0),
-        center,
-    }
-}
-
-pub fn lens_distortion(
-    modifier: &LensDistortionModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let center = resolve_vec2(&modifier.center, evaluation, expressions)
-        .clamp(panko::Vec2::ZERO, panko::Vec2::ONE);
-    PixelEffect::LensDistortion {
-        distortion: resolve_scalar(&modifier.distortion, evaluation, expressions).clamp(-2.0, 2.0),
-        center,
-    }
-}
-
-pub fn kaleidoscope(
-    modifier: &KaleidoscopeModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::Kaleidoscope(shrimply_render_core::KaleidoscopeParams {
-        center: resolve_vec2(&modifier.center, evaluation, expressions)
-            .clamp(panko::Vec2::ZERO, panko::Vec2::ONE),
-        segments: resolve_scalar(&modifier.segments, evaluation, expressions).clamp(2.0, 64.0)
-            as u32,
-        rotation: resolve_scalar(&modifier.rotation_degrees, evaluation, expressions).to_radians(),
-    })
-}
-
-pub fn chroma_key(
-    modifier: &ChromaKeyModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::ChromaKey(shrimply_render_core::ChromaKeyParams {
-        key: resolve_color(&modifier.key_color, evaluation, expressions).into(),
-        similarity: resolve_scalar(&modifier.similarity, evaluation, expressions).clamp(0.0, 1.0),
-        softness: resolve_scalar(&modifier.softness, evaluation, expressions).clamp(0.0, 1.0),
-        spill: resolve_scalar(&modifier.spill_suppression, evaluation, expressions).clamp(0.0, 1.0),
-    })
-}
-
-pub fn drop_shadow(
-    modifier: &DropShadowModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    let offset = resolve_vec2(&modifier.offset, evaluation, expressions);
-    let color = resolve_color(&modifier.color, evaluation, expressions);
-    PixelEffect::DropShadow(shrimply_render_core::DropShadowParams {
-        offset,
-        radius: resolve_scalar(&modifier.blur_radius, evaluation, expressions).clamp(0.0, 32.0)
-            as u32,
-        color: color.to_rgba_u32(),
-    })
-}
-
-pub fn glow_bloom(
-    modifier: &GlowBloomModifier,
-    evaluation: &VisualEvaluation,
-    expressions: &mut TransformExpressionCache,
-) -> PixelEffect {
-    PixelEffect::GlowBloom {
-        threshold: resolve_scalar(&modifier.threshold, evaluation, expressions).clamp(0.0, 1.0),
-        radius: resolve_scalar(&modifier.radius, evaluation, expressions).clamp(0.0, 32.0) as u32,
-        intensity: resolve_scalar(&modifier.intensity, evaluation, expressions).clamp(0.0, 5.0),
+    pub fn sample_grid(s: panko::Vec2, native: [u32; 2]) -> [u32; 2] {
+        std::array::from_fn(|axis| {
+            if s[axis] > 0. {
+                s[axis].round().clamp(1., MAX_CANVAS_DIMENSION as f32) as u32
+            } else {
+                native[axis]
+            }
+        })
     }
 }

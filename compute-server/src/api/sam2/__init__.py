@@ -1,140 +1,35 @@
 import logging
-import multiprocessing
-from collections.abc import Callable
-from dataclasses import dataclass
-from multiprocessing.connection import Connection
-from multiprocessing.process import BaseProcess
 
-from api import gpu, resource
-from api.sam2 import resources as sam2_resources
+from fastapi import Request
+from fastapi.responses import Response
+
+from api import gpu, handle_archive_job, resource
 from api.sam2.protocol import (
-    ErrorEvent,
-    MaskEvent,
-    ModelId,
-    ProgressEvent,
-    ResultEvent,
-    WorkerEvent,
-    decode_event,
+    ANALYSIS_REQUEST_VALIDATOR, ARCHIVE_MAGIC, MAXIMUM_ARCHIVE_BYTES, MAXIMUM_FRAME_BYTES,
+    ModelId, ProgressEvent, WORKER_EVENT_VALIDATOR,
 )
 
 logger = logging.getLogger("shrimply.sam2")
-spawn_context = multiprocessing.get_context("spawn")
-def run_worker(connection: Connection, model_id: ModelId, device: str) -> None:
-    from api.sam2.worker import run
-
-    run(connection, model_id, device)
-
-
-@dataclass(slots=True)
-class Worker:
-    key: resource.WorkerKey
-    profile: resource.ResourceProfile
-    process: BaseProcess
-    connection: Connection
-    state: resource.WorkerState = "loading"
-    reusable: bool = True
-
-    def healthy(self) -> bool:
-        return self.process.is_alive() and not self.connection.closed
-
-    def force_stop(self) -> None:
-        resource.force_stop_process(self.process, self.connection)
-        self.state = "stopped"
+MIB = 1024**2
+MODEL_PARAMETERS = {
+    "facebook/sam2.1-hiera-tiny": 38_963_010,
+    "facebook/sam2.1-hiera-small": 46_060_866,
+    "facebook/sam2.1-hiera-base-plus": 80_850_690,
+    "facebook/sam2.1-hiera-large": 224_447_154,
+}
 
 
-def start_worker(
-    key: resource.WorkerKey, profile: resource.ResourceProfile, model_id: ModelId
-) -> Worker:
-    parent, child = spawn_context.Pipe()
-    process = spawn_context.Process(
-        target=run_worker,
-        args=(child, model_id, gpu.device),
-        name=f"sam2:{model_id}",
+def profile(model_id: ModelId) -> resource.ResourceProfile:
+    return resource.ResourceProfile(resident_vram=MODEL_PARAMETERS[model_id] * gpu.inference_dtype(gpu.device).itemsize, active_vram=512 * MIB)
+
+
+async def handle_request(request: Request) -> Response:
+    return await handle_archive_job(
+        request, service="sam2", module="api.sam2.worker", operation="SAM2 analysis",
+        content_type="application/x-shrimply-sam2-analysis", magic=ARCHIVE_MAGIC,
+        max_header=MIB, max_frame=MAXIMUM_FRAME_BYTES, max_bytes=MAXIMUM_ARCHIVE_BYTES,
+        label="SAM2", archive_label="SAM2 proxy", prefix="shrimply-sam2-", thread_name="sam2-request",
+        req_validator=ANALYSIS_REQUEST_VALIDATOR, event_validator=WORKER_EVENT_VALIDATOR,
+        profile_for=profile, make_progress=lambda msg, _s: ProgressEvent(message=msg, completed_frames=0, total_frames=1),
+        job_logger=logger,
     )
-    try:
-        process.start()
-    except Exception:
-        parent.close()
-        child.close()
-        raise
-    child.close()
-    logger.info("Started SAM2 worker pid=%s model=%s", process.pid, model_id)
-    return Worker(key, profile, process, parent)
-
-
-def analyze(
-    job: resource.ManagedJob,
-    model_id: ModelId,
-    path: str,
-    send_event: Callable[[WorkerEvent | resource.QueuedEvent], None],
-) -> None:
-    key = resource.WorkerKey("sam2", model_id)
-    profile = sam2_resources.profile(model_id)
-    lease = resource.scheduler.acquire(
-        job,
-        key,
-        profile,
-        lambda: start_worker(key, profile, model_id),
-        send_event,
-    )
-    completed = False
-    retried = False
-    try:
-        while True:
-            worker = lease.worker
-            if not isinstance(worker, Worker):
-                raise RuntimeError("Invalid SAM2 worker")
-            connection = worker.connection
-            lease.set_state("loading" if worker.state == "loading" else "running")
-            send_event(
-                ProgressEvent(
-                    message=(
-                        f"Loading {model_id}..."
-                        if worker.state == "loading"
-                        else "Analyzing with loaded SAM2 model..."
-                    ),
-                    completed_frames=0,
-                    total_frames=1,
-                )
-            )
-            connection.send_bytes(path.encode())
-            while True:
-                job.check_cancelled()
-                if not connection.poll(resource.WORKER_POLL_SECONDS):
-                    if not worker.healthy():
-                        raise EOFError("SAM2 worker exited without a result")
-                    continue
-                event = decode_event(connection.recv_bytes())
-                match event:
-                    case ProgressEvent():
-                        lease.set_state(
-                            "loading"
-                            if event.message.startswith("Loading ")
-                            else "running"
-                        )
-                        send_event(event)
-                    case MaskEvent():
-                        lease.set_state("running")
-                        send_event(event)
-                    case ResultEvent():
-                        lease.complete()
-                        completed = True
-                        send_event(event)
-                        return
-                    case ErrorEvent():
-                        if not retried and gpu.is_out_of_memory(event.message):
-                            retried = True
-                            lease = lease.retry_after_oom()
-                            send_event(
-                                ProgressEvent(
-                                    message="Retrying after freeing GPU memory...",
-                                    completed_frames=0,
-                                    total_frames=1,
-                                )
-                            )
-                            break
-                        send_event(event)
-                        return
-    finally:
-        if not completed:
-            lease.discard()

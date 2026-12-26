@@ -1,12 +1,7 @@
 //! Installed and downloaded faces, preserving the exact face in font collections.
 use crate::{ShapedText, portable};
-use cairo::freetype::{Library, ffi};
-use parley::fontique::{Blob, Collection, FamilyInfo, FontInfo, SourceCache};
-pub use skrifa::bitmap::{BitmapData, BitmapGlyph};
-use skrifa::{FontRef, MetadataProvider};
-use std::sync::{Mutex, OnceLock};
-
-static SYSTEM: OnceLock<Mutex<Collection>> = OnceLock::new();
+use parley::fontique::{Blob, FamilyInfo, FontInfo, SourceCache};
+use skrifa::{FontRef, MetadataProvider, bitmap::BitmapGlyph};
 
 #[derive(Clone, Debug)]
 pub struct FontFace {
@@ -24,8 +19,7 @@ pub struct FontAxis {
 
 impl FontFace {
     pub fn new(data: Vec<u8>, index: u32, max_bytes: usize) -> Result<Self, String> {
-        let data = sfnt(data, max_bytes)?;
-        Self::from_blob(data.into(), index)
+        Self::from_blob(sfnt(data, max_bytes)?.into(), index)
     }
 
     pub fn installed(name: &str) -> Result<Self, String> {
@@ -39,10 +33,6 @@ impl FontFace {
 
     pub fn bytes(&self) -> &[u8] {
         self.data.as_ref()
-    }
-
-    pub fn index(&self) -> u32 {
-        self.index
     }
 
     pub fn covers(&self, character: char) -> bool {
@@ -70,14 +60,14 @@ impl FontFace {
             "ກ", "က", "ក", "Ꭰ", "⠿", "😀", "☎", "∑",
         ]
         .into_iter()
-        .find(|sample| sample.chars().all(|character| map.map(character).is_some()))
+        .find(|sample| sample.chars().all(|c| map.map(c).is_some()))
         .map(str::to_owned)
         .or_else(|| {
             map.mappings()
-                .take_while(|(codepoint, _)| *codepoint <= 0xffff)
-                .filter_map(|(codepoint, _)| char::from_u32(codepoint))
-                .find(|character| !character.is_control() && !character.is_whitespace())
-                .map(|character| character.to_string())
+                .take_while(|(cp, _)| *cp <= 0xffff)
+                .filter_map(|(cp, _)| char::from_u32(cp))
+                .find(|c| !c.is_control() && !c.is_whitespace())
+                .map(|c| c.to_string())
         })
     }
 
@@ -101,40 +91,22 @@ impl FontFace {
     }
 
     fn from_blob(data: Blob<u8>, index: u32) -> Result<Self, String> {
-        FontRef::from_index(data.as_ref(), index)
-            .map_err(|error| format!("invalid font: {error}"))?;
+        FontRef::from_index(data.as_ref(), index).map_err(|e| format!("invalid font: {e}"))?;
         Ok(Self { data, index })
     }
 }
 
 pub fn installed_families() -> Vec<String> {
-    let mut names = SYSTEM
-        .get_or_init(Mutex::default)
-        .lock()
-        .expect("system font collection lock")
+    let mut names: Vec<_> = portable::font_context()
+        .collection
         .family_names()
         .map(str::to_owned)
-        .collect::<Vec<_>>();
+        .collect();
     names.sort_by_key(|name| name.to_lowercase());
-    names.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     names
 }
 
-/// Resolve an ordinary family name locally, falling back to the host's Google font cache.
-/// Call on a worker thread when the fallback can perform network I/O.
-pub fn resolve_family(
-    name: &str,
-    activate_google: impl FnOnce(&str) -> Result<String, String>,
-) -> Result<crate::FontFamily, String> {
-    let name = name.trim();
-    crate::descriptor::validate_family(name)?;
-    if let Some(family) = installed_family(name) {
-        return Ok(crate::FontFamily::Local {
-            name: family.name().to_owned(),
-        });
-    }
-    activate_google(name).map(|name| crate::FontFamily::GoogleFonts { name })
-}
 pub fn installed_axes(name: &str) -> Vec<FontAxis> {
     let Some(family) = installed_family(name) else {
         return Vec::new();
@@ -152,45 +124,93 @@ pub fn installed_axes(name: &str) -> Vec<FontAxis> {
 }
 
 fn installed_family(name: &str) -> Option<FamilyInfo> {
-    SYSTEM
-        .get_or_init(Mutex::default)
-        .lock()
-        .expect("system font collection lock")
-        .family_by_name(name)
+    portable::font_context().collection.family_by_name(name)
 }
 
-/// Return a browser font's decoded SFNT stream, suitable for native registries.
+/// Return a decoded SFNT stream for raw SFNT or WOFF 1.0 fonts without C libraries.
 pub fn sfnt(data: Vec<u8>, max_bytes: usize) -> Result<Vec<u8>, String> {
     if data.len() > max_bytes {
         return Err("font exceeds the byte limit".into());
     }
-    if !matches!(data.get(..4), Some(b"wOFF" | b"wOF2")) {
-        return Ok(data);
+    match data.get(..4) {
+        Some(b"wOFF") => decode_woff1(&data, max_bytes),
+        Some(b"wOF2") => Err("Local font must be an uncompressed SFNT or WOFF1".into()),
+        _ => Ok(data),
     }
-    let declared_size = data
-        .get(16..20)
-        .map(|bytes| u32::from_be_bytes(bytes.try_into().expect("four size bytes")) as usize)
-        .ok_or("web font is missing its SFNT size")?;
-    if declared_size == 0 || declared_size > max_bytes {
+}
+
+#[cfg(feature = "catalog")]
+fn decode_woff1(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const HEADER_LEN: usize = 44;
+    const ENTRY_LEN: usize = 20;
+    let be_u16 = |o: usize| u16::from_be_bytes(data[o..o + 2].try_into().unwrap());
+    let be_u32 = |o: usize| u32::from_be_bytes(data[o..o + 4].try_into().unwrap());
+    if data.len() < HEADER_LEN {
+        return Err("WOFF font header is truncated".into());
+    }
+    let flavor = be_u32(4);
+    let num_tables = be_u16(12) as usize;
+    let total_sfnt = be_u32(16) as usize;
+    if num_tables == 0 || total_sfnt == 0 || total_sfnt > max_bytes {
         return Err("decoded web font exceeds the byte limit or has no SFNT stream".into());
     }
-    let library = Library::init().map_err(|error| error.to_string())?;
-    let mut face = library
-        .new_memory_face2(data.as_slice(), 0)
-        .map_err(|error| format!("decode web font: {error}"))?;
-    let mut size = 0;
-    // FreeType uses table zero to expose the complete decoded stream.
-    let result =
-        unsafe { ffi::FT_Load_Sfnt_Table(face.raw_mut(), 0, 0, std::ptr::null_mut(), &mut size) };
-    if result != ffi::FT_Err_Ok || size == 0 || size as usize > max_bytes {
-        return Err("decoded web font exceeds the byte limit or has no SFNT stream".into());
+    let dir_end = HEADER_LEN
+        .checked_add(num_tables * ENTRY_LEN)
+        .filter(|&end| end <= data.len())
+        .ok_or("WOFF table directory is truncated")?;
+    let mut out = Vec::with_capacity(total_sfnt);
+    let entry_selector = (num_tables as u16).ilog2() as u16;
+    let search_range = (1u16 << entry_selector) * 16;
+    let range_shift = (num_tables as u16) * 16 - search_range;
+    out.extend_from_slice(&flavor.to_be_bytes());
+    out.extend_from_slice(&(num_tables as u16).to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+    let records_start = out.len();
+    out.resize(records_start + num_tables * 16, 0);
+    let _ = dir_end;
+    for i in 0..num_tables {
+        let e = HEADER_LEN + i * ENTRY_LEN;
+        let offset = be_u32(e + 4) as usize;
+        let comp_len = be_u32(e + 8) as usize;
+        let orig_len = be_u32(e + 12) as usize;
+        let checksum = &data[e + 16..e + 20];
+        let src = offset
+            .checked_add(comp_len)
+            .and_then(|end| data.get(offset..end))
+            .ok_or("WOFF table payload is out of bounds")?;
+        let sfnt_offset = out.len();
+        if sfnt_offset.saturating_add(orig_len) > max_bytes {
+            return Err("decoded web font exceeds the byte limit".into());
+        }
+        if comp_len == orig_len {
+            out.extend_from_slice(src);
+        } else if comp_len < orig_len {
+            let mut dec = flate2::read::ZlibDecoder::new(src).take(orig_len as u64 + 1);
+            let read = dec
+                .read_to_end(&mut out)
+                .map_err(|err| format!("decode WOFF table: {err}"))?;
+            if read != orig_len {
+                return Err("WOFF table decompressed length mismatch".into());
+            }
+        } else {
+            return Err("invalid WOFF table lengths".into());
+        }
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        let rec = records_start + i * 16;
+        out[rec..rec + 4].copy_from_slice(&data[e..e + 4]);
+        out[rec + 4..rec + 8].copy_from_slice(checksum);
+        out[rec + 8..rec + 12].copy_from_slice(&(sfnt_offset as u32).to_be_bytes());
+        out[rec + 12..rec + 16].copy_from_slice(&(orig_len as u32).to_be_bytes());
     }
-    let mut decoded = vec![0; size as usize];
-    // `decoded` is allocated for the exact length reported above by the same face.
-    let result =
-        unsafe { ffi::FT_Load_Sfnt_Table(face.raw_mut(), 0, 0, decoded.as_mut_ptr(), &mut size) };
-    if result != ffi::FT_Err_Ok || size as usize != decoded.len() {
-        return Err("could not read the decoded web font".into());
-    }
-    Ok(decoded)
+    Ok(out)
+}
+
+#[cfg(not(feature = "catalog"))]
+fn decode_woff1(_data: &[u8], _max_bytes: usize) -> Result<Vec<u8>, String> {
+    Err("Local font must be an uncompressed SFNT".into())
 }

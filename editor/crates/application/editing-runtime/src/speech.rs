@@ -4,160 +4,213 @@ use shrimply_audio_engine::recording::GeneratedOpus;
 
 use super::*;
 
+fn select_model<'a, T>(
+    models: &'a [T],
+    id: impl Fn(&T) -> &str,
+    requested: Option<&str>,
+    preferred: &str,
+    kind: &str,
+) -> Result<&'a T, String> {
+    let model = requested
+        .and_then(|req| {
+            models
+                .iter()
+                .find(|m| shrimply_compute_client::matches_model_id(id(m), req))
+        })
+        .or_else(|| {
+            models
+                .iter()
+                .find(|m| shrimply_compute_client::matches_model_id(id(m), preferred))
+        })
+        .or_else(|| models.first())
+        .ok_or_else(|| format!("no configured compute server provided {kind} models"))?;
+    if let Some(req) = requested
+        && !shrimply_compute_client::matches_model_id(id(model), req)
+    {
+        return Err(format!("{kind} model {req:?} is not available"));
+    }
+    Ok(model)
+}
+
 pub(super) async fn list_stt_models(
     preferences: &SharedPreferences,
-    canceled: Arc<AtomicBool>,
+    canceled: CancelToken,
 ) -> Result<Value, String> {
-    let preferences = preferences::snapshot(preferences);
-    let server_url = preferences.compute_server_url;
-    let preferred = preferences.last_stt_model;
-    let (sender, receiver) = async_channel::bounded(1);
-    thread::Builder::new()
-        .name("shrimply-editing-stt-models".to_string())
-        .spawn(move || {
-            let _ = sender.send_blocking(stt_models(&server_url));
-        })
-        .map_err(|error| format!("could not start STT model discovery: {error}"))?;
-    let models = loop {
-        if canceled.load(Ordering::Acquire) {
-            return Err("editing API client canceled STT model discovery".to_string());
-        }
-        match receiver.try_recv() {
-            Ok(result) => break result?,
-            Err(async_channel::TryRecvError::Empty) => {
-                glib::timeout_future(CANCELLATION_POLL_INTERVAL).await;
-            }
-            Err(async_channel::TryRecvError::Closed) => {
-                return Err("STT model discovery worker stopped without a result".to_string());
-            }
-        }
-    };
-    let default_model = models
-        .iter()
-        .find(|model| **model == preferred)
-        .or_else(|| models.first())
+    let pref = preferences::snapshot(preferences);
+    let server_urls = pref.compute_server_urls;
+    let models = run_cancellable("STT model discovery", &canceled, move || {
+        all_stt_models(&server_urls)
+    })
+    .await?;
+    let default_model = select_model(&models, String::as_str, None, &pref.last_stt_model, "STT")
+        .ok()
         .cloned();
-    serde_json::to_value(ListSttModelsResponse {
+    to_json(&ListSttModelsResponse {
         models,
         default_model,
     })
-    .map_err(|error| format!("could not serialize STT model response: {error}"))
 }
 
-pub(super) fn stt_models(server_url: &str) -> Result<Vec<String>, String> {
-    let mut models = shrimply_compute_client::server_status(server_url)?
-        .capabilities
-        .into_iter()
-        .filter_map(|capability| capability.strip_prefix("stt:").map(str::to_string))
-        .filter(|model| !model.is_empty())
-        .collect::<Vec<_>>();
-    models.sort();
-    models.dedup();
+pub(super) async fn list_tts_models(
+    preferences: &SharedPreferences,
+    canceled: CancelToken,
+) -> Result<Value, String> {
+    let pref = preferences::snapshot(preferences);
+    let server_urls = pref.compute_server_urls;
+    let models = run_cancellable("TTS model discovery", &canceled, move || {
+        all_tts_models(&server_urls)
+    })
+    .await?;
+    let default_model = select_model(
+        &models,
+        |m| m.id.as_str(),
+        None,
+        &pref.last_tts_model,
+        "TTS",
+    )
+    .ok()
+    .map(|m| m.id.clone());
+    to_json(&ListTtsModelsResponse {
+        models: to_json_vec(models)?,
+        default_model,
+    })
+}
+
+fn all_stt_models(server_urls: &[String]) -> Result<Vec<String>, String> {
+    if server_urls.is_empty() {
+        return Err("Configure an Inference Server in Preferences".into());
+    }
+    let mut models = Vec::new();
+    let mut last_error = None;
+    for server_url in server_urls {
+        match shrimply_rpc::block_on(shrimply_compute_client::server_status(server_url))
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+        {
+            Ok(status) => {
+                let mut found: Vec<_> = status
+                    .capabilities
+                    .into_iter()
+                    .filter_map(|cap| cap.strip_prefix("stt:").map(str::to_string))
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                found.sort();
+                found.dedup();
+                for model in found {
+                    models.push(shrimply_compute_client::qualified_compute_model(
+                        server_url, &model,
+                    ));
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if models.is_empty()
+        && let Some(error) = last_error
+    {
+        return Err(error);
+    }
     Ok(models)
 }
 
-struct CompletedTranscription {
-    model: String,
-    segments: Vec<shrimply_transcription::TranscribedSegment>,
+fn all_tts_models(server_urls: &[String]) -> Result<Vec<shrimply_tts::TtsModel>, String> {
+    if server_urls.is_empty() {
+        return Err("Configure an Inference Server in Preferences".into());
+    }
+    let mut models = Vec::new();
+    let mut last_error = None;
+    for server_url in server_urls {
+        match shrimply_rpc::block_on(shrimply_tts::models(server_url))
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+        {
+            Ok(list) => {
+                let host = shrimply_compute_client::server_display_name(server_url);
+                for mut model in list {
+                    model.id =
+                        shrimply_compute_client::qualified_compute_model(server_url, &model.id);
+                    model.label = shrimply_compute_client::qualified_label(&model.label, host);
+                    models.push(model);
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if models.is_empty()
+        && let Some(error) = last_error
+    {
+        return Err(error);
+    }
+    Ok(models)
 }
 
 pub(super) async fn transcribe_audio(
-    live: &Rc<RefCell<Project>>,
-    player: &SharedPlayerState,
-    selection: &SharedSelectionState,
-    preferences: &SharedPreferences,
-    remote: Option<&Rc<RefCell<remote::Session>>>,
+    context: &execute::Context<'_>,
     request: TranscribeAudioRequest,
-    canceled: Arc<AtomicBool>,
+    canceled: CancelToken,
 ) -> Result<Value, String> {
     if let Some(language) = &request.language
         && !caption_languages().contains(language)
     {
         return Err(format!("{language} is not a supported caption language"));
     }
-    let project_path = shrimply_project_document::project::normalized_project_path(
-        &shrimply_project_document::project::active_project_path(),
-    );
-    let mut project = live.borrow().clone();
+    let project_path = active_project_path();
+    let mut project = context.project.borrow().clone();
     let original = content_revision(&project)?;
     let (transcription_project, ranges) = transcription_source(&project, &request)?;
-    let preference = preferences::snapshot(preferences);
-    let active_job = Arc::new(Mutex::new(None));
-    let worker_job = active_job.clone();
-    let worker_canceled = canceled.clone();
-    let requested_model = request.model.clone();
-    let (sender, receiver) = async_channel::bounded(1);
-    thread::Builder::new()
-        .name("shrimply-editing-transcribe".to_string())
-        .spawn(move || {
-            let result = run_transcription(
+    let pref = preferences::snapshot(context.preferences);
+    let active_job = Arc::new(Mutex::new(
+        None::<shrimply_compute_client::CancellationToken>,
+    ));
+    let (worker_job, worker_canceled, requested_model) =
+        (active_job.clone(), canceled.clone(), request.model.clone());
+    let (model, mut segments) = run_with_cancel_hook(
+        "transcription",
+        &canceled,
+        move || {
+            if let Some(job) = active_job.lock().expect("transcription job lock").as_ref() {
+                job.cancel();
+            }
+        },
+        move || {
+            run_transcription(
                 transcription_project,
                 ranges,
-                preference.compute_server_url,
-                preference.last_stt_model,
+                pref.compute_server_urls,
+                pref.last_stt_model,
                 requested_model,
                 worker_canceled,
                 worker_job,
-            );
-            let _ = sender.send_blocking(result);
-        })
-        .map_err(|error| format!("could not start transcription worker: {error}"))?;
+            )
+        },
+    )
+    .await?;
+    ensure_project_unchanged(
+        context.project,
+        &project_path,
+        &original,
+        &canceled,
+        "transcription",
+    )?;
 
-    let mut transcription = loop {
-        if canceled.load(Ordering::Acquire)
-            && let Some(job) = active_job
-                .lock()
-                .expect("editing API transcription active job lock was poisoned")
-                .as_ref()
-        {
-            job.cancel();
-        }
-        match receiver.try_recv() {
-            Ok(result) => break result?,
-            Err(async_channel::TryRecvError::Empty) => {
-                glib::timeout_future(CANCELLATION_POLL_INTERVAL).await;
-            }
-            Err(async_channel::TryRecvError::Closed) => {
-                return Err("transcription worker stopped without a result".to_string());
-            }
-        }
-    };
-    if canceled.load(Ordering::Acquire) {
-        return Err("editing API client canceled transcription".to_string());
-    }
-    let current_path = shrimply_project_document::project::normalized_project_path(
-        &shrimply_project_document::project::active_project_path(),
-    );
-    if current_path != project_path {
-        return Err("project path changed while audio was being transcribed".to_string());
-    }
-    if content_revision(&live.borrow())? != original {
-        return Err(
-            "project changed while audio was being transcribed; retry the request".to_string(),
-        );
-    }
-
-    let overlap_count = shrimply_transcription::sanitize_transcribed_segments(
-        &mut transcription.segments,
-        project.frame_step(),
-    );
+    let overlap_count =
+        shrimply_transcription::sanitize_transcribed_segments(&mut segments, project.frame_step());
     if overlap_count > 0 {
         tracing::warn!(
             overlap_count,
-            segment_count = transcription.segments.len(),
+            segment_count = segments.len(),
             "resolved overlapping editing API transcription segments"
         );
     }
-    if transcription.segments.is_empty() {
-        return Err("the selected audio produced no transcript".to_string());
+    if segments.is_empty() {
+        return Err("the selected audio produced no transcript".into());
     }
-    let captions = transcription
-        .segments
+    let captions = segments
         .into_iter()
-        .map(|segment| CaptionCueInput {
-            start_frame: segment.start.as_frame(project.fps),
-            end_frame: segment.end.as_frame(project.fps),
-            text: segment.text,
+        .map(|s| CaptionCueInput {
+            start_frame: s.start.as_frame(project.fps),
+            end_frame: s.end.as_frame(project.fps),
+            text: s.text,
             copy_style_from: None,
         })
         .collect();
@@ -177,150 +230,101 @@ pub(super) async fn transcribe_audio(
     )?;
     project
         .validate()
-        .map_err(|error| format!("transcription edit is invalid: {error}"))?;
-    let changed_presentations = shrimply_editing_api::query::presentations_affected_by_items(
-        &project,
-        &mutation.changed_item_ids.iter().copied().collect(),
-    )?;
-    let result = EditOperationResult {
-        details: None,
-        index: 0,
-        operation: "transcribe_audio".to_string(),
-        changed_addresses: changed_presentations
-            .iter()
-            .map(|clip| clip.address.clone())
-            .collect(),
-        deleted_addresses: mutation.deleted_addresses,
-        changed_tracks: mutation.changed_tracks,
-        presentations: changed_presentations,
+        .map_err(|e| format!("transcription edit is invalid: {e}"))?;
+    let change = ProjectChange {
+        duration: Some(project.duration()),
+        frame_rate: Some(project.fps),
+        captions: true,
+        inspector: true,
+        ..Default::default()
     };
-    let duration = project.duration();
-    let frame_rate = project.fps;
-    let duration_frame =
-        shrimply_editing_api::query::frame_time_from_time(duration, frame_rate, true);
-    if canceled.load(Ordering::Acquire) {
-        return Err("editing API client canceled transcription before commit".to_string());
-    }
-    let editor_selection = EditorSelection::capture(selection, &live.borrow());
-    let (project, _) = commit_candidate(
-        live,
-        remote,
-        project,
-        &original,
-        "editing API transcribe audio",
-        None,
-        &canceled,
+    context
+        .commit(
+            project,
+            &original,
+            "editing API transcribe audio",
+            Some(change),
+            &canceled,
+        )
+        .await?;
+    preferences::set_last_stt_model(context.preferences, &model);
+    single_op_edit_response(
+        &context.project.borrow(),
+        context.player,
+        "transcribe_audio",
+        mutation,
     )
-    .await?;
-    *live.borrow_mut() = project;
-    editor_selection.restore(selection, &live.borrow());
-    preferences::set_last_stt_model(preferences, &transcription.model);
-    player_state::refresh_project(
-        player,
-        ProjectChange {
-            duration: Some(duration),
-            frame_rate: Some(frame_rate),
-            captions: true,
-            inspector: true,
-            ..Default::default()
-        },
-    );
-    serde_json::to_value(EditResponse {
-        operations: vec![result],
-        duration: duration_frame,
-        revision: player_state::snapshot(player).revision,
-    })
-    .map_err(|error| format!("could not serialize transcription edit result: {error}"))
 }
 
 fn run_transcription(
     project: Project,
     ranges: Vec<(Time, Time)>,
-    server_url: String,
+    server_urls: Vec<String>,
     preferred_model: String,
     requested_model: Option<String>,
-    canceled: Arc<AtomicBool>,
+    canceled: CancelToken,
     active_job: Arc<Mutex<Option<shrimply_compute_client::CancellationToken>>>,
-) -> Result<CompletedTranscription, String> {
-    let models = stt_models(&server_url)?;
-    let model = requested_model
-        .as_ref()
-        .and_then(|requested| models.iter().find(|model| *model == requested))
-        .or_else(|| models.iter().find(|model| **model == preferred_model))
-        .or_else(|| models.first())
-        .cloned()
-        .ok_or_else(|| "the compute server provided no STT models".to_string())?;
-    if let Some(requested) = &requested_model
-        && requested != &model
-    {
-        return Err(format!("STT model {requested:?} is not available"));
-    }
+) -> Result<(String, Vec<shrimply_transcription::TranscribedSegment>), String> {
+    let models = all_stt_models(&server_urls)?;
+    let qualified = select_model(
+        &models,
+        String::as_str,
+        requested_model.as_deref(),
+        &preferred_model,
+        "STT",
+    )?
+    .clone();
+    let (server_url, raw_model) = shrimply_compute_client::parse_compute_model(&qualified)
+        .ok_or("Selected STT model has no compute server")?;
+    let (server_url, raw_model) = (server_url.to_owned(), raw_model.to_owned());
     let chunks = shrimply_transcription::prepare_transcription_chunks(&project, &ranges)?;
+    let sample_rate = i64::from(shrimply_transcription::SAMPLE_RATE);
     let mut output = Vec::new();
     for (index, chunk) in chunks.into_iter().enumerate() {
-        if canceled.load(Ordering::Acquire) {
-            return Err("editing API client canceled transcription".to_string());
+        if canceled.is_cancelled() {
+            return Err("editing API client canceled transcription".into());
         }
         let cancellation = shrimply_compute_client::CancellationToken::new(&server_url)?;
-        *active_job
-            .lock()
-            .expect("editing API transcription active job lock was poisoned") =
-            Some(cancellation.clone());
-        let result = shrimply_compute_client::transcribe(
+        *active_job.lock().expect("transcription job lock") = Some(cancellation.clone());
+        let result = shrimply_rpc::block_on(shrimply_compute_client::transcribe(
             &server_url,
             &cancellation,
-            &model,
+            &raw_model,
             &shrimply_compute_client::AudioUpload::Pcm {
-                data: chunk
-                    .samples
-                    .iter()
-                    .flat_map(|sample| sample.to_le_bytes())
-                    .collect(),
+                data: chunk.samples.iter().flat_map(|s| s.to_le_bytes()).collect(),
                 sample_rate: shrimply_transcription::SAMPLE_RATE,
                 channels: 1,
             },
             |message| tracing::info!(chunk = index + 1, %message, "editing API transcription progress"),
-        );
-        active_job
-            .lock()
-            .expect("editing API transcription active job lock was poisoned")
-            .take();
+        ))
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        active_job.lock().expect("transcription job lock").take();
         let transcription = result?;
-        if canceled.load(Ordering::Acquire) {
-            return Err("editing API client canceled transcription".to_string());
+        if canceled.is_cancelled() {
+            return Err("editing API client canceled transcription".into());
         }
         let duration = chunk.end.saturating_sub(chunk.start);
-        let mut segments = transcription
+        let to_time =
+            |f: u64| Time::from_fraction(f.min(i64::MAX as u64) as i64, sample_rate).min(duration);
+        let mut segments: Vec<_> = transcription
             .segments
             .into_iter()
-            .filter_map(|segment| {
-                let text = segment.text.trim();
+            .filter_map(|seg| {
+                let text = seg.text.trim();
                 if text.is_empty() {
                     return None;
                 }
-                let start = Time::from_fraction(
-                    segment.start_frame.min(i64::MAX as u64) as i64,
-                    i64::from(shrimply_transcription::SAMPLE_RATE),
-                )
-                .min(duration);
-                let mut end = Time::from_fraction(
-                    segment.end_frame.min(i64::MAX as u64) as i64,
-                    i64::from(shrimply_transcription::SAMPLE_RATE),
-                )
-                .min(duration);
-                if end <= start {
-                    end = start.saturating_add(Time::from_fraction(
-                        1,
-                        i64::from(shrimply_transcription::SAMPLE_RATE),
-                    ));
-                }
+                let start = to_time(seg.start_frame);
+                let end = to_time(seg.end_frame)
+                    .max(start.saturating_add(Time::from_fraction(1, sample_rate)));
                 Some(shrimply_transcription::TranscribedSegment {
                     start: chunk.start.saturating_add(start),
                     end: chunk.start.saturating_add(end).min(chunk.end),
-                    text: text.to_string(),
+                    text: text.to_owned(),
                 })
             })
-            .collect::<Vec<_>>();
+            .collect();
         if let Some(first) = segments.first_mut() {
             first.start = chunk.start;
         }
@@ -329,52 +333,35 @@ fn run_transcription(
         }
         output.extend(segments);
     }
-    Ok(CompletedTranscription {
-        model,
-        segments: output,
-    })
+    Ok((qualified, output))
 }
 
-pub(super) fn transcription_source(
+fn transcription_source(
     project: &Project,
     request: &TranscribeAudioRequest,
 ) -> Result<(Project, Vec<(Time, Time)>), String> {
-    let addresses = match (&request.track, request.clips.is_empty()) {
+    let addresses: HashSet<_> = match (&request.track, request.clips.is_empty()) {
         (Some(_), false) => {
-            return Err("transcribe_audio requires exactly one of track or clips".to_string());
+            return Err("transcribe_audio requires exactly one of track or clips".into());
         }
         (None, true) => {
             return Err(
-                "transcribe_audio requires an audio track or at least one audio clip".to_string(),
+                "transcribe_audio requires an audio track or at least one audio clip".into(),
             );
         }
         (Some(track), true) => {
             let TrackRef::Audio(source) = project
                 .track(track)
-                .ok_or_else(|| "transcription track was not found".to_string())?
+                .ok_or("transcription track was not found")?
             else {
-                return Err("transcription requires an audio track".to_string());
+                return Err("transcription requires an audio track".into());
             };
-            source
-                .items
-                .iter()
-                .map(|item| track.item(item.id))
-                .collect::<Vec<_>>()
+            source.items.iter().map(|i| track.item(i.id)).collect()
         }
-        (None, false) => request
-            .clips
-            .iter()
-            .map(|clip| {
-                project
-                    .audio_item(clip)
-                    .ok_or_else(|| format!("audio clip {} was not found", clip.item_id()))?;
-                Ok(clip.clone())
-            })
-            .collect::<Result<Vec<_>, String>>()?,
+        (None, false) => request.clips.iter().cloned().collect(),
     };
-    let addresses = addresses.into_iter().collect::<HashSet<_>>();
     if addresses.is_empty() {
-        return Err("the transcription source contains no audio clips".to_string());
+        return Err("the transcription source contains no audio clips".into());
     }
 
     let mut allowed = HashMap::<Option<Uuid>, HashSet<Uuid>>::new();
@@ -387,31 +374,31 @@ pub(super) fn transcription_source(
             item_id,
         } = address
         else {
-            return Err("transcription requires audio clips".to_string());
+            return Err("transcription requires audio clips".into());
         };
         let mut tracks = project.audio_tracks.as_slice();
         let mut sequence_id = None;
         for host_id in sequence_path {
             let host = tracks
                 .iter()
-                .flat_map(|track| &track.items)
-                .find(|item| item.id == *host_id)
-                .ok_or_else(|| "audio clip sequence path was not found".to_string())?;
+                .flat_map(|t| &t.items)
+                .find(|i| i.id == *host_id)
+                .ok_or("audio clip sequence path was not found")?;
             allowed.entry(sequence_id).or_default().insert(*host_id);
             let AudioSource::FoldedSequence(reference) = &host.source else {
-                return Err("audio clip sequence path contains a non-sequence clip".to_string());
+                return Err("audio clip sequence path contains a non-sequence clip".into());
             };
             sequence_id = Some(reference.sequence_id);
             tracks = &project
                 .folded_sequence(reference.sequence_id)
-                .ok_or_else(|| "audio clip sequence definition was not found".to_string())?
+                .ok_or("audio clip sequence definition was not found")?
                 .audio_tracks;
         }
         let item = tracks
             .iter()
-            .find(|track| track.id == *track_id)
-            .and_then(|track| track.items.iter().find(|item| item.id == *item_id))
-            .ok_or_else(|| "audio clip was not found".to_string())?;
+            .find(|t| t.id == *track_id)
+            .and_then(|t| t.items.iter().find(|i| i.id == *item_id))
+            .ok_or_else(|| format!("audio clip {item_id} was not found"))?;
         allowed.entry(sequence_id).or_default().insert(*item_id);
         if let AudioSource::FoldedSequence(reference) = &item.source {
             include_sequence_audio(
@@ -424,37 +411,32 @@ pub(super) fn transcription_source(
         ranges.push(
             project
                 .projected_item_times(address)
-                .ok_or_else(|| "audio clip has no visible projected range".to_string())?,
+                .ok_or("audio clip has no visible projected range")?,
         );
     }
 
     let mut selected = project.clone();
     selected.caption_tracks.clear();
     selected.video_tracks.clear();
-    let root = allowed.get(&None);
-    for track in &mut selected.audio_tracks {
-        track
-            .items
-            .retain(|item| root.is_some_and(|items| items.contains(&item.id)));
-    }
-    for sequence in &mut selected.folded_sequences {
-        sequence.video_tracks.clear();
-        let items = allowed.get(&Some(sequence.id));
-        for track in &mut sequence.audio_tracks {
+    let retain_tracks = |tracks: &mut Vec<document::AudioTrack>, set: Option<&HashSet<Uuid>>| {
+        for track in tracks {
             track
                 .items
-                .retain(|item| items.is_some_and(|items| items.contains(&item.id)));
+                .retain(|i| set.is_some_and(|s| s.contains(&i.id)));
         }
+    };
+    retain_tracks(&mut selected.audio_tracks, allowed.get(&None));
+    for seq in &mut selected.folded_sequences {
+        seq.video_tracks.clear();
+        retain_tracks(&mut seq.audio_tracks, allowed.get(&Some(seq.id)));
     }
 
-    ranges.sort_by_key(|range| *range);
+    ranges.sort_unstable();
     let mut chunks: Vec<(Time, Time)> = Vec::new();
     for (start, end) in ranges {
-        let Some((_, last_end)) = chunks.last_mut() else {
-            chunks.push((start, end));
-            continue;
-        };
-        if start < *last_end {
+        if let Some((_, last_end)) = chunks.last_mut()
+            && start < *last_end
+        {
             *last_end = (*last_end).max(end);
         } else {
             chunks.push((start, end));
@@ -463,7 +445,7 @@ pub(super) fn transcription_source(
     Ok((selected, chunks))
 }
 
-pub(super) fn include_sequence_audio(
+fn include_sequence_audio(
     project: &Project,
     sequence_id: Uuid,
     allowed: &mut HashMap<Option<Uuid>, HashSet<Uuid>>,
@@ -475,7 +457,7 @@ pub(super) fn include_sequence_audio(
     let sequence = project
         .folded_sequence(sequence_id)
         .ok_or_else(|| format!("audio sequence {sequence_id} was not found"))?;
-    for item in sequence.audio_tracks.iter().flat_map(|track| &track.items) {
+    for item in sequence.audio_tracks.iter().flat_map(|t| &t.items) {
         allowed
             .entry(Some(sequence_id))
             .or_default()
@@ -487,268 +469,164 @@ pub(super) fn include_sequence_audio(
     Ok(())
 }
 
-pub(super) async fn list_tts_models(
-    preferences: &SharedPreferences,
-    canceled: Arc<AtomicBool>,
-) -> Result<Value, String> {
-    let preferences = preferences::snapshot(preferences);
-    let server_url = preferences.compute_server_url;
-    let preferred = preferences.last_tts_model;
-    let (sender, receiver) = async_channel::bounded(1);
-    thread::Builder::new()
-        .name("shrimply-editing-tts-models".to_string())
-        .spawn(move || {
-            let _ = sender.send_blocking(shrimply_tts::models(&server_url));
-        })
-        .map_err(|error| format!("could not start TTS model discovery: {error}"))?;
-    let models = loop {
-        if canceled.load(Ordering::Acquire) {
-            return Err("editing API client canceled TTS model discovery".to_string());
-        }
-        match receiver.try_recv() {
-            Ok(result) => break result?,
-            Err(async_channel::TryRecvError::Empty) => {
-                glib::timeout_future(CANCELLATION_POLL_INTERVAL).await;
-            }
-            Err(async_channel::TryRecvError::Closed) => {
-                return Err("TTS model discovery worker stopped without a result".to_string());
-            }
-        }
-    };
-    let default_model = models
-        .iter()
-        .find(|model| model.id == preferred)
-        .or_else(|| models.first())
-        .map(|model| model.id.clone());
-    let models = models
-        .into_iter()
-        .map(|model| {
-            serde_json::to_value(model)
-                .map_err(|error| format!("could not serialize TTS model: {error}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    serde_json::to_value(ListTtsModelsResponse {
-        models,
-        default_model,
-    })
-    .map_err(|error| format!("could not serialize TTS model response: {error}"))
-}
-
-struct GeneratedTts {
-    audio: GeneratedOpus,
-    settings: shrimply_tts::TtsSettings,
-}
-
 pub(super) async fn generate_tts(
-    live: &Rc<RefCell<Project>>,
-    player: &SharedPlayerState,
-    selection: &SharedSelectionState,
-    preferences: &SharedPreferences,
-    remote: Option<&Rc<RefCell<remote::Session>>>,
+    context: &execute::Context<'_>,
     request: GenerateTtsRequest,
-    canceled: Arc<AtomicBool>,
+    canceled: CancelToken,
 ) -> Result<Value, String> {
     if request.text.trim().is_empty() {
-        return Err("text must not be empty".to_string());
+        return Err("text must not be empty".into());
     }
-    let project_path = shrimply_project_document::project::normalized_project_path(
-        &shrimply_project_document::project::active_project_path(),
-    );
-    let mut project = live.borrow().clone();
+    let project_path = active_project_path();
+    let mut project = context.project.borrow().clone();
     let original = content_revision(&project)?;
-    let playhead_frame = player_state::current_time(player).as_frame(project.fps);
-    let active_scope = selection_state::active_scope(selection);
-    let preferences = preferences::snapshot(preferences);
-    let cancellation =
-        shrimply_compute_client::CancellationToken::new(&preferences.compute_server_url)?;
-    let worker_cancellation = cancellation.clone();
-    let worker_path = project_path.clone();
-    let worker_request = request.clone();
-    let (sender, receiver) = async_channel::bounded(1);
-    thread::Builder::new()
-        .name("shrimply-editing-generate-tts".to_string())
-        .spawn(move || {
-            let result = prepare_generated_tts(
+    let playhead_frame = player_state::current_time(context.player).as_frame(project.fps);
+    let active_scope = selection_state::active_scope(context.selection);
+    let pref = preferences::snapshot(context.preferences);
+    let active_job = Arc::new(Mutex::new(
+        None::<shrimply_compute_client::CancellationToken>,
+    ));
+    let (worker_job, worker_path, worker_request) =
+        (active_job.clone(), project_path.clone(), request.clone());
+    let (audio, settings) = run_with_cancel_hook(
+        "TTS generation",
+        &canceled,
+        move || {
+            if let Some(job) = active_job.lock().expect("TTS job lock").as_ref() {
+                job.cancel();
+            }
+        },
+        move || {
+            prepare_generated_tts(
                 worker_path,
-                preferences.compute_server_url,
-                preferences.last_tts_model,
+                pref.compute_server_urls,
+                pref.last_tts_model,
                 worker_request,
-                worker_cancellation,
-            );
-            let _ = sender.send_blocking(result);
-        })
-        .map_err(|error| format!("could not start TTS generation worker: {error}"))?;
-    let mut cancellation_sent = false;
-    let generated = loop {
-        if canceled.load(Ordering::Acquire) && !cancellation_sent {
-            cancellation.cancel();
-            cancellation_sent = true;
-        }
-        match receiver.try_recv() {
-            Ok(result) => break result?,
-            Err(async_channel::TryRecvError::Empty) => {
-                glib::timeout_future(CANCELLATION_POLL_INTERVAL).await;
-            }
-            Err(async_channel::TryRecvError::Closed) => {
-                return Err("TTS generation worker stopped without a result".to_string());
-            }
-        }
-    };
-    if canceled.load(Ordering::Acquire) {
-        return Err("editing API client canceled TTS generation".to_string());
-    }
-    let current_path = shrimply_project_document::project::normalized_project_path(
-        &shrimply_project_document::project::active_project_path(),
-    );
-    if current_path != project_path {
-        return Err("project path changed while TTS was being generated".to_string());
-    }
-    if content_revision(&live.borrow())? != original {
-        return Err("project changed while TTS was being generated; retry the request".to_string());
-    }
-    let editor_selection = EditorSelection::capture(selection, &project);
+                worker_job,
+            )
+        },
+    )
+    .await?;
+    ensure_project_unchanged(
+        context.project,
+        &project_path,
+        &original,
+        &canceled,
+        "TTS generation",
+    )?;
     let mutation = imports::insert_generated_tts(
         &mut project,
         &request,
         playhead_frame,
         active_scope,
-        generated.audio.duration,
-        generated.settings,
-        generated.audio.path().to_path_buf(),
+        audio.duration,
+        settings,
+        audio.path().to_path_buf(),
     )?;
     project
         .validate()
-        .map_err(|error| format!("generated TTS edit is invalid: {error}"))?;
-    let changed_presentations = shrimply_editing_api::query::presentations_affected_by_items(
-        &project,
-        &mutation.changed_item_ids.iter().copied().collect(),
-    )?;
-    let mut presentations = changed_presentations.clone();
-    presentations.extend(mutation.deleted_presentations.clone());
-    let result = EditOperationResult {
-        details: None,
-        index: 0,
-        operation: "generate_tts".to_string(),
-        changed_addresses: changed_presentations
-            .iter()
-            .map(|clip| clip.address.clone())
-            .collect(),
-        deleted_addresses: mutation.deleted_addresses,
-        changed_tracks: mutation.changed_tracks,
-        presentations,
+        .map_err(|e| format!("generated TTS edit is invalid: {e}"))?;
+    let change = ProjectChange {
+        duration: Some(project.duration()),
+        frame_rate: Some(project.fps),
+        audio: true,
+        audio_beats: true,
+        audio_waveforms: true,
+        inspector: true,
+        ..Default::default()
     };
-    let duration = project.duration();
-    let frame_rate = project.fps;
-    let duration_frame =
-        shrimply_editing_api::query::frame_time_from_time(duration, frame_rate, true);
-    if canceled.load(Ordering::Acquire) {
-        return Err("editing API client canceled TTS generation before commit".to_string());
+    context
+        .commit(
+            project,
+            &original,
+            "editing API generate TTS",
+            Some(change),
+            &canceled,
+        )
+        .await?;
+    if context.remote.is_none() {
+        audio.keep();
     }
-    let (candidate, _) = commit_candidate(
-        live,
-        remote,
-        project,
-        &original,
-        "editing API generate TTS",
-        None,
-        &canceled,
+    single_op_edit_response(
+        &context.project.borrow(),
+        context.player,
+        "generate_tts",
+        mutation,
     )
-    .await?;
-    if remote.is_none() {
-        generated.audio.keep();
-    }
-    *live.borrow_mut() = candidate;
-    editor_selection.restore(selection, &live.borrow());
-    player_state::refresh_project(
-        player,
-        ProjectChange {
-            duration: Some(duration),
-            frame_rate: Some(frame_rate),
-            audio: true,
-            audio_beats: true,
-            audio_waveforms: true,
-            inspector: true,
-            ..Default::default()
-        },
-    );
-    serde_json::to_value(EditResponse {
-        operations: vec![result],
-        duration: duration_frame,
-        revision: player_state::snapshot(player).revision,
-    })
-    .map_err(|error| format!("could not serialize TTS edit result: {error}"))
 }
 
 fn prepare_generated_tts(
     project_path: PathBuf,
-    server_url: String,
+    server_urls: Vec<String>,
     preferred_model: String,
     request: GenerateTtsRequest,
-    cancellation: shrimply_compute_client::CancellationToken,
-) -> Result<GeneratedTts, String> {
-    let models = shrimply_tts::models(&server_url)?;
-    let model = request
-        .model
-        .as_ref()
-        .and_then(|id| models.iter().find(|model| &model.id == id))
-        .or_else(|| models.iter().find(|model| model.id == preferred_model))
-        .or_else(|| models.first())
-        .cloned()
-        .ok_or_else(|| "the compute server provided no TTS models".to_string())?;
-    if let Some(requested) = &request.model
-        && requested != &model.id
-    {
-        return Err(format!("TTS model {requested:?} is not available"));
-    }
+    active_job: Arc<Mutex<Option<shrimply_compute_client::CancellationToken>>>,
+) -> Result<(GeneratedOpus, shrimply_tts::TtsSettings), String> {
+    use shrimply_tts::{InputDefinition, InputPurpose, TtsValue};
+
+    let models = all_tts_models(&server_urls)?;
+    let model = select_model(
+        &models,
+        |m| m.id.as_str(),
+        request.model.as_deref(),
+        &preferred_model,
+        "TTS",
+    )?
+    .clone();
+    let (server_url, _) = shrimply_compute_client::parse_compute_model(&model.id)
+        .ok_or("Selected TTS model has no compute server")?;
+    let server_url = server_url.to_owned();
+    let cancellation = shrimply_compute_client::CancellationToken::new(&server_url)?;
+    *active_job.lock().expect("TTS job lock") = Some(cancellation.clone());
     let mut settings = shrimply_tts::TtsSettings::default();
     shrimply_tts::sync_settings(&mut settings, &model);
     for (key, input) in request.inputs {
         let definition = model
             .inputs
             .iter()
-            .find(|definition| definition.key() == key)
+            .find(|d| d.key() == key)
             .ok_or_else(|| format!("TTS model {} has no input {key:?}", model.id))?;
-        if definition.purpose() == Some(shrimply_tts::InputPurpose::Text) {
+        if definition.purpose() == Some(InputPurpose::Text) {
             return Err(format!(
                 "TTS input {key:?} is controlled by the top-level text field"
             ));
         }
         let value = match (definition, input) {
-            (shrimply_tts::InputDefinition::Text { .. }, TtsInputValue::Text { value }) => {
-                shrimply_tts::TtsValue::Text { value }
+            (InputDefinition::Text { .. }, TtsInputValue::Text { value }) => {
+                TtsValue::Text { value }
             }
-            (shrimply_tts::InputDefinition::Select { .. }, TtsInputValue::Select { value }) => {
-                shrimply_tts::TtsValue::Select { value }
+            (InputDefinition::Select { .. }, TtsInputValue::Select { value }) => {
+                TtsValue::Select { value }
             }
-            (shrimply_tts::InputDefinition::Audio { .. }, TtsInputValue::Audio { path }) => {
-                let path = PathBuf::from(&path).canonicalize().map_err(|error| {
-                    format!("could not resolve TTS audio input {path:?}: {error}")
-                })?;
+            (InputDefinition::Audio { .. }, TtsInputValue::Audio { path }) => {
+                let path = PathBuf::from(&path)
+                    .canonicalize()
+                    .map_err(|e| format!("could not resolve TTS audio input {path:?}: {e}"))?;
                 if !path.is_file() {
                     return Err(format!(
                         "TTS audio input is not a regular file: {}",
                         path.display()
                     ));
                 }
-                shrimply_tts::TtsValue::Audio {
+                TtsValue::Audio {
                     value: Asset::new(path),
                 }
             }
-            (shrimply_tts::InputDefinition::Toggle { .. }, TtsInputValue::Toggle { value }) => {
-                shrimply_tts::TtsValue::Toggle { value }
+            (InputDefinition::Toggle { .. }, TtsInputValue::Toggle { value }) => {
+                TtsValue::Toggle { value }
             }
-            (shrimply_tts::InputDefinition::Number { .. }, TtsInputValue::Number { value }) => {
+            (InputDefinition::Number { .. }, TtsInputValue::Number { value }) => {
                 if value.denominator <= 0 {
                     return Err(format!(
                         "TTS numeric input {key:?} requires a positive denominator"
                     ));
                 }
-                shrimply_tts::TtsValue::Number {
+                TtsValue::Number {
                     value: fraction_new(value.numerator, value.denominator),
                 }
             }
-            (shrimply_tts::InputDefinition::Table { .. }, TtsInputValue::Table { rows }) => {
-                shrimply_tts::TtsValue::Table { rows }
+            (InputDefinition::Table { .. }, TtsInputValue::Table { rows }) => {
+                TtsValue::Table { rows }
             }
             _ => return Err(format!("TTS input {key:?} has the wrong value type")),
         };
@@ -756,14 +634,18 @@ fn prepare_generated_tts(
     }
     shrimply_tts::set_text(&mut settings, &model, request.text);
     let speech_request = shrimply_tts::speech_request(&model, &settings)?;
-    let speech = shrimply_tts::synthesize(&server_url, &cancellation, &speech_request, |_| {
-        !cancellation.is_cancelled()
-    })?;
+    let speech = shrimply_rpc::block_on(shrimply_tts::synthesize(
+        &server_url,
+        &cancellation,
+        &speech_request,
+        |_| !cancellation.is_cancelled(),
+    ))
+    .map_err(|e| e.to_string())??;
     let audio = GeneratedOpus::save(
         &shrimply_path_core::project_directory_for(&project_path),
         &speech_request.filename,
         &speech.wav,
     )?;
     shrimply_tts::apply_speed_factor(&mut settings, &model, speech.speed_factor);
-    Ok(GeneratedTts { audio, settings })
+    Ok((audio, settings))
 }

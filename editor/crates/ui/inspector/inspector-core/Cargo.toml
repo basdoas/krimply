@@ -4,42 +4,36 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ika = { workspace = true, features = ["media"] }
-shrimply-components-core.workspace = true
-ika-fonts = { workspace = true, features = ["catalog"] }
-shrimply-trust-core.workspace = true
+shrimply-visual-core.workspace = true
+ebi-lang.workspace=true
+shrimply-project-service.workspace=true
+shrimply-components-nori.workspace = true
 async-channel.workspace = true
 hashbrown.workspace = true
 panko.workspace = true
-reqwest = { workspace = true, features = ["default", "blocking"] }
-rusqlite.workspace = true
 serde.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
 shrimply-asset.workspace = true
 shrimply-audio-engine = { workspace = true }
 shrimply-audio-modifiers = { workspace = true }
-shrimply-blender-core = { workspace = true }
 shrimply-3dgs-core = { workspace = true }
 shrimply-property-model = { workspace = true }
 shrimply-project-evaluation = { workspace = true }
 shrimply-i18n = { workspace = true }
 shrimply-keyframe-graph-nori = { workspace = true }
-shrimply-manim-bridge = { workspace = true }
 panko-core = { workspace = true }
+panko-media.workspace = true
 panko-geometry.workspace = true
 shrimply-media-info = { workspace = true }
 shrimply-media-import.workspace = true
-shrimply-editing-api = { workspace = true, features = ["local"] }
-shrimply-pdf = { workspace = true }
 shrimply-path-core.workspace = true
 shrimply-property-transfer = { workspace = true }
 shrimply-preview-provider-nori = { workspace = true }
-shrimply-preview-render-core.workspace = true
 shrimply-project-document = { workspace = true, features = ["editor", "preview"] }
-shrimply-project-service.workspace = true
 shrimply-project-types.workspace = true
+shrimply-resource-pipeline.workspace = true
 shrimply-compute-client = { workspace = true }
-shrimply-render-3d-core.workspace = true
 shrimply-scene-3d = { workspace = true }
 shrimply-shape-3d = { workspace = true }
 shrimply-editor-state = { workspace = true }
@@ -47,15 +41,35 @@ shrimply-text-3d = { workspace = true, features = ["mesh"] }
 shrimply-timeline-edit = { workspace = true }
 shrimply-tts = { workspace = true }
 shrimply-video-generation.workspace = true
-shrimply-visual-core = { workspace = true }
 shrimply-visual-modifiers = { workspace = true, features = ["preview", "text-mesh"] }
 strum.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-shrimply-preview-render-metal.workspace = true
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+shrimply-dependency-queue.workspace = true
 shrimply-preview-render-vulkan.workspace = true
+shrimply-rpc = { workspace = true, features = ["db"] }
+tokio.workspace = true
+shrimply-trust-core.workspace = true
+shrimply-manim-bridge = { workspace = true }
+shrimply-editing-api = { workspace = true, features = ["local"] }
+shrimply-pdf = { workspace = true }
+shrimply-preview-render-core.workspace = true
+
+ika = { workspace = true, features = ["media"] }
+ika-fonts = { workspace = true, features = ["catalog"] }
+shrimply-blender-core = { workspace = true }
+shrimply-browser-core = { workspace = true }
+ika-3d.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ika.workspace = true
+ika-fonts.workspace = true
+shrimply-editing-api.workspace = true
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version="0.3", features=["Window", "Blob","Document","Node"] }
+web-time = "1"

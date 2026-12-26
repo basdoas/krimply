@@ -1,10 +1,37 @@
 use crate::{
-    geometry::timeline_x,
-    items::{ItemKey, TrackKind, hit_item_at},
-    project::{CaptionItem, CommentItem, Project, Time},
+    items::{ItemKey, TrackKind, free_range_on_track, hit_item_at, insert_sorted, track_at_y},
+    project::{CaptionItem, CommentItem, CommentTrack, Project, Time},
     view::TimelineViewState,
 };
 use shrimply_timeline_snap::SnapRepo;
+
+fn insert_on_track(
+    project: &mut Project,
+    kind: TrackKind,
+    track_index: usize,
+    start: Time,
+    default_duration: Time,
+) -> Option<ItemKey> {
+    let target_duration =
+        crate::items::snapped_clip_duration(start, default_duration, project.frame_step());
+    let (start, end) = free_range_on_track(project, kind, track_index, start, target_duration)?;
+    let item_index = match kind {
+        TrackKind::Comment => insert_sorted(
+            &mut project.comment_tracks.get_mut(track_index)?.items,
+            CommentItem::new(start, end, String::new()),
+        ),
+        TrackKind::Caption => insert_sorted(
+            &mut project.caption_tracks.get_mut(track_index)?.items,
+            CaptionItem::new(start, end, String::new()),
+        ),
+        _ => unreachable!(),
+    };
+    Some(ItemKey {
+        kind,
+        track_index,
+        item_index,
+    })
+}
 
 /// Create a text item on double-click. The host commits the candidate project.
 pub fn insert(
@@ -15,69 +42,41 @@ pub fn insert(
     default_duration: Time,
 ) -> Option<ItemKey> {
     let (x, y) = (point.x, point.y);
-    if x < timeline_x(view) {
+    if x < view.timeline_x() || hit_item_at(project, view, x, y).is_some() {
         return None;
     }
-    let project_state = &*project;
-    let time = crate::math::time_at_x(view, x);
-    let snapped_time =
-        crate::snapping::snap_to_frame(snap_repository, time, project_state.frame_step());
-    let track_info = crate::items::track_at_y(project_state, y + view.scroll_y);
-    let has_hit = hit_item_at(project_state, view, x, y).is_some();
-    if has_hit {
-        return None;
-    }
-    let (kind, track_index, _) = track_info?;
+    let (kind, track_index, _) = track_at_y(project, y + view.scroll_y)?;
     if !matches!(kind, TrackKind::Caption | TrackKind::Comment) {
         return None;
     }
-    let mut end = snapped_time
-        .saturating_add(default_duration)
-        .snapped(project_state.frame_step());
-    let times: Vec<_> = match kind {
-        TrackKind::Comment => project_state
-            .comment_tracks
-            .get(track_index)?
-            .items
-            .iter()
-            .map(|item| (item.start, item.end))
-            .collect(),
-        TrackKind::Caption => project_state
-            .caption_tracks
-            .get(track_index)?
-            .items
-            .iter()
-            .map(|item| (item.start, item.end))
-            .collect(),
-        _ => unreachable!(),
-    };
-    for (start, item_end) in times {
-        if start <= snapped_time && snapped_time < item_end {
-            return None;
-        }
-        if start > snapped_time {
-            end = end.min(start);
-            break;
+    let step = project.frame_step();
+    let snapped_time =
+        crate::snapping::snap_to_frame(snap_repository, crate::math::time_at_x(view, x), step);
+    insert_on_track(project, kind, track_index, snapped_time, default_duration)
+}
+
+/// Insert a comment at the playhead, adding a comment track when none is free.
+pub fn insert_comment_at(project: &mut Project, position: Time, default_duration: Time) -> ItemKey {
+    let start = position.snapped(project.frame_step());
+    for track_index in 0..project.comment_tracks.len() {
+        if let Some(key) = insert_on_track(
+            project,
+            TrackKind::Comment,
+            track_index,
+            start,
+            default_duration,
+        ) {
+            return key;
         }
     }
-    if end <= snapped_time {
-        return None;
-    }
-    let item_index = match kind {
-        TrackKind::Comment => crate::items::insert_sorted(
-            &mut project.comment_tracks.get_mut(track_index)?.items,
-            CommentItem::new(snapped_time, end, String::new()),
-        ),
-        TrackKind::Caption => crate::items::insert_sorted(
-            &mut project.caption_tracks.get_mut(track_index)?.items,
-            CaptionItem::new(snapped_time, end, String::new()),
-        ),
-        _ => unreachable!(),
-    };
-    let item_key = ItemKey {
-        kind,
+    let track_index = project.comment_tracks.len();
+    project.comment_tracks.push(CommentTrack::default());
+    insert_on_track(
+        project,
+        TrackKind::Comment,
         track_index,
-        item_index,
-    };
-    Some(item_key)
+        start,
+        default_duration,
+    )
+    .expect("new comment track accepts a snapped comment")
 }

@@ -2,20 +2,10 @@
 
 Opening a `.kdenlive` file converts the active timeline into a new Shrimply
 project. This is a one-way conversion. The import uses original media paths
-and ignores proxies. See [Editing](../index.md#supported-formats) for how Shrimply
-handles MKV and WebM sources in imported projects.
+and ignores proxies. See [Import](../import.md#media-handling-on-import) for MKV and WebM handling.
 
-Only the **Supported** and **Approximate** rows below are converted. Anything
-else is left out, even when Shrimply has a similar feature.
-
-## Status meanings
-
-| Status | Meaning |
-| --- | --- |
-| Supported | The handled fields come across. |
-| Approximate | Comes across, with some detail simplified or dropped. |
-| Not imported | Left out, or kept only as a media path Shrimply may not play. |
-| Import stops | Import fails and writes nothing. |
+Only the **Supported** and **Approximate** rows below are converted; everything
+else is omitted.
 
 ## Project and timeline
 
@@ -70,7 +60,7 @@ the track, or the sequence are skipped.
 | Normal and Screen blend modes | Supported | Other blend modes become Normal. |
 | Crop | Approximate | An animated rectangular crop comes across. Rounded, circular, or colored padding becomes a plain rectangle. A crop after rotation can follow the unrotated source. |
 | Gaussian blur | Approximate | Blurring only color, or only alpha, is kept. Any other channel choice blurs the whole image. |
-| Chroma key | Approximate | Key color, variance, and similarity come across, including animation on variance and similarity. An animated key color becomes one color. Other key settings use Shrimply's defaults. |
+| Chroma key | Approximate | Key color and variance (mapped to Shrimply's similarity, including animation) come across. An animated key color becomes one color. Other key settings use Shrimply's defaults. |
 | Saturation | Supported | Imported as color correction, including animation. |
 | Hue shift | Supported | Imported as color correction, including animation. |
 | Lift / gamma / gain | Approximate | The red channel becomes brightness, gamma, and value. Differences between channels are dropped. |
@@ -80,12 +70,10 @@ the track, or the sequence are skipped.
 
 ## Effect masks
 
-Rectangle and ellipse Alpha Shapes masks are **Approximate**. They can cover
-Crop, Gaussian Blur, Chroma Key, Saturation, Hue Shift, and Lift / Gamma /
-Gain. A group of those effects shares one Shrimply mask.
-
-Other mask shapes, other mask modes, nested groups, and groups that contain
-any other effect are left out.
+| Kdenlive mask | Status | What you get |
+| --- | --- | --- |
+| Rectangle and ellipse Alpha Shapes | Approximate | Covers Crop, Gaussian Blur, Chroma Key, Saturation, Hue Shift, and Lift / Gamma / Gain. The mask is applied to each modifier in the group. |
+| Other mask shapes, modes, nested groups, or groups with other effects | Not imported | Mask and grouped effects are left out. |
 
 ## Audio effects
 

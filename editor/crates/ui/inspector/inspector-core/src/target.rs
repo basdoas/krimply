@@ -38,30 +38,21 @@ pub(crate) fn resolve(project: &Project, selection: &SharedSelectionState) -> In
 }
 
 impl InspectorTarget {
+    pub fn from_context(item: Option<&ItemAddress>, track: Option<&TrackAddress>) -> Option<Self> {
+        item.cloned()
+            .map(Self::Item)
+            .or_else(|| track.cloned().map(Self::Track))
+    }
+
     pub fn available(&self, project: &Project) -> bool {
         match self {
-            InspectorTarget::Project | InspectorTarget::MediaBin | InspectorTarget::Performance => {
-                true
-            }
-            InspectorTarget::Item(address) => project.item(address).is_some(),
-            InspectorTarget::Track(address) => project.track(address).is_some(),
-            InspectorTarget::Transition { item, side } => match project.item(item) {
-                Some(ItemRef::Video(item)) => {
-                    (*side == TransitionSide::Outro && item.transitions.to_next.is_some())
-                        || match side {
-                            TransitionSide::Intro => item.transitions.intro.is_some(),
-                            TransitionSide::Outro => item.transitions.outro.is_some(),
-                        }
-                }
-                Some(ItemRef::Audio(item)) => {
-                    (*side == TransitionSide::Outro && item.transitions.to_next.is_some())
-                        || match side {
-                            TransitionSide::Intro => item.transitions.intro.is_some(),
-                            TransitionSide::Outro => item.transitions.outro.is_some(),
-                        }
-                }
-                Some(ItemRef::Comment(_)) | Some(ItemRef::Caption(_)) | None => false,
-            },
+            Self::Project | Self::MediaBin | Self::Performance => true,
+            Self::Item(address) => project.item(address).is_some(),
+            Self::Track(address) => project.track(address).is_some(),
+            Self::Transition { item, side } => project
+                .item(item)
+                .and_then(|i| crate::transition::Selected::resolve(i, *side))
+                .is_some(),
         }
     }
 }

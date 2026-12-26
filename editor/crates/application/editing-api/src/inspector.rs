@@ -1,11 +1,14 @@
 use serde_json::{Value, json};
-use shrimply_project_document::project::{AudioSource, Project, normalize_tags};
+use shrimply_project_document::project::{
+    AUDIO_TRACK_GAIN_MAX_DB, AUDIO_TRACK_GAIN_MIN_DB, AudioSource, CanvasSize, ClipFrameRate,
+    Project, normalize_tags,
+};
 use shrimply_tts::{TtsSettings, TtsValue};
 use uuid::Uuid;
 
 use crate::edit::MutationResult;
 use crate::protocol::{
-    ClipAddress, GetInspectorRequest, ProjectSettingsRequest, ScopeRef, SetClipPropertiesRequest,
+    ClipAddress, GetInspectorRequest, ProjectSettingsRequest, SetClipPropertiesRequest,
     SetInspectorRequest, TrackAddress,
 };
 
@@ -83,311 +86,242 @@ pub fn tts_settings_mut<'a>(
     Ok(settings)
 }
 
-pub fn get(project: &Project, request: &GetInspectorRequest) -> Result<Value, String> {
-    resolve(project, request.item_id, request.track_id)?
-        .get(project, request.property_id.as_deref())
+enum Target {
+    Project,
+    Track(TrackAddress),
+    Clip(ClipAddress),
 }
 
-pub fn set(project: &mut Project, request: &SetInspectorRequest) -> Result<MutationResult, String> {
-    resolve(project, request.item_id, request.track_id)?.set(project, request)
-}
-
-fn resolve(
-    project: &Project,
-    item_id: Option<Uuid>,
-    track_id: Option<Uuid>,
-) -> Result<Box<dyn Inspector>, String> {
-    match (item_id, track_id) {
-        (None, None) => Ok(Box::new(ProjectTarget)),
-        (Some(_), Some(_)) => Err("provide either item_id or track_id".into()),
-        (None, Some(id)) => {
-            let address = crate::query::addresses_for_tracks(project, &[id].into())?
-                .into_iter()
-                .next()
-                .ok_or_else(|| format!("inspector track {id} was not found"))?;
-            Ok(Box::new(address))
+impl Target {
+    fn resolve(
+        project: &Project,
+        item_id: Option<Uuid>,
+        track_id: Option<Uuid>,
+    ) -> Result<Self, String> {
+        match (item_id, track_id) {
+            (None, None) => Ok(Self::Project),
+            (Some(_), Some(_)) => Err("provide either item_id or track_id".into()),
+            (None, Some(id)) => find_track(project, Some(id), None)
+                .map(Self::Track)
+                .ok_or_else(|| format!("inspector track {id} was not found")),
+            (Some(id), None) => find_track(project, None, Some(id))
+                .map(|addr| Self::Clip(addr.item(id)))
+                .ok_or_else(|| format!("inspector clip {id} was not found")),
         }
-        (Some(id), None) => {
-            // Resolve stored ownership even if a folded clip is outside the visible range.
-            for sequence_path in crate::query::concrete_scope_paths(project) {
-                for track in crate::query::scope_tracks(project, &ScopeRef { sequence_path })? {
-                    let address = track.address.item(id);
-                    if project.item(&address).is_some() {
-                        return Ok(Box::new(address));
+    }
+
+    fn read(&self, project: &Project) -> Result<Value, String> {
+        match self {
+            Self::Project => ProjectTarget.read(project),
+            Self::Track(track) => track.read(project),
+            Self::Clip(clip) => clip.read(project),
+        }
+    }
+
+    fn summary(&self) -> Value {
+        match self {
+            Self::Project => json!({"kind":"project"}),
+            Self::Track(addr) => json!({"kind":"track","address":addr}),
+            Self::Clip(addr) => json!({"kind":"item","address":addr}),
+        }
+    }
+
+    fn include(&self, id: &str) -> bool {
+        match self {
+            Self::Project => matches!(id, "/name" | "/fps" | "/canvas_size" | "/tags"),
+            Self::Track(_) => id != "/items",
+            Self::Clip(_) => true,
+        }
+    }
+
+    fn is_writable(&self, root: &Value, id: &str, value: &Value) -> bool {
+        match self {
+            Self::Project => self.include(id),
+            Self::Track(_) => matches!(id, "/enabled" | "/language" | "/gain_db"),
+            Self::Clip(_) => {
+                tts_field(root, id)
+                    || matches!(id, "/playback_speed" | "/frame_rate_limit")
+                    || (id == "/repeat_strategy" && root["content"]["kind"] != "sanim")
+                    || clip_field(root, id, value)
+            }
+        }
+    }
+
+    fn write(&self, project: &mut Project, path: &str, root: Value) -> Result<(), String> {
+        let field = root.pointer(path).expect("edited inspector field");
+        match self {
+            Self::Project => match path {
+                "/tags" => {
+                    let tags: Vec<String> = decode_ref(field)?;
+                    project.tags = normalize_tags(&tags);
+                    Ok(())
+                }
+                _ => {
+                    let mut req = ProjectSettingsRequest::default();
+                    match path {
+                        "/name" => req.name = Some(decode_ref(field)?),
+                        "/fps" => req.fps = Some(decode_ref(field)?),
+                        "/canvas_size" => {
+                            let size: CanvasSize = decode_ref(field)?;
+                            (req.width, req.height) = (Some(size.width), Some(size.height));
+                        }
+                        _ => unreachable!("validated project property"),
                     }
+                    crate::extra::settings(project, &req).map(|_| ())
+                }
+            },
+            Self::Track(track) => match path {
+                "/enabled" => {
+                    shrimply_timeline_edit::edit::set_track_enabled(
+                        project,
+                        track,
+                        decode_ref(field)?,
+                    )
+                    .ok_or("inspector track is unavailable")?;
+                    Ok(())
+                }
+                "/language" => {
+                    let language: Option<String> = decode_ref(field)?;
+                    shrimply_timeline_edit::edit::set_caption_track_language(
+                        project,
+                        track,
+                        language.as_deref(),
+                    )
+                    .map(|_| ())
+                }
+                "/gain_db" => {
+                    let gain: f32 = decode_ref(field)?;
+                    if !(AUDIO_TRACK_GAIN_MIN_DB..=AUDIO_TRACK_GAIN_MAX_DB).contains(&gain) {
+                        return Err("audio track gain is out of range".into());
+                    }
+                    track.replace(project, root)
+                }
+                _ => unreachable!("validated track property"),
+            },
+            Self::Clip(item) => {
+                if tts_field(&root, path) {
+                    set_tts_input(item, project, path, &root)
+                } else if path == "/playback_speed" {
+                    let mut speed: shrimply_project_document::project::PlaybackSpeed =
+                        shrimply_property_model::timeline_value::deserialize_timeline_value(field)
+                            .map_err(crate::text)?;
+                    if speed.expression.as_ref().is_some_and(|e| e.enabled) {
+                        return Err("playback_speed does not support expressions".into());
+                    }
+                    let valid = match &mut speed.base {
+                        shrimply_property_model::timeline_value::TimelineBase::Const(v) => {
+                            panko_core::fraction_is_finite(v.0)
+                        }
+                        shrimply_property_model::timeline_value::TimelineBase::Keyframes(kfs) => {
+                            kfs.sort_by_key(|k| k.time);
+                            kfs.iter()
+                                .all(|k| panko_core::fraction_is_finite(k.value.0))
+                        }
+                    };
+                    if !valid {
+                        return Err("playback_speed must be finite".into());
+                    }
+                    let mut root = root;
+                    *root.pointer_mut(path).expect("edited playback_speed") =
+                        crate::to_json(speed)?;
+                    item.replace(project, root)
+                } else if path == "/repeat_strategy" {
+                    let mut req = SetClipPropertiesRequest::for_address(item.clone());
+                    req.repeat_strategy = Some(decode_ref(field)?);
+                    crate::edit::set_properties(project, &req).map(|_| ())
+                } else if path == "/frame_rate_limit" {
+                    let limit: Option<ClipFrameRate> = decode_ref(field)?;
+                    if limit.is_some_and(|l| l.0 < panko_core::FRACTION_ZERO) {
+                        return Err("video frame rate must be nonnegative".into());
+                    }
+                    item.replace(project, root)
+                } else {
+                    if !numbers_in_range(field) {
+                        return Err("inspector number is out of range".into());
+                    }
+                    item.replace(project, root)
                 }
             }
-            Err(format!("inspector clip {id} was not found"))
+        }
+    }
+
+    fn affected(&self, project: &Project) -> MutationResult {
+        match self {
+            Self::Project => MutationResult::default(),
+            Self::Track(track) => crate::edit::changed_track(project, track.track_id()),
+            Self::Clip(clip) => crate::edit::changed(clip.item_id()),
         }
     }
 }
 
-trait Inspector {
-    fn get(&self, project: &Project, id: Option<&str>) -> Result<Value, String>;
-    fn set(
-        &self,
-        project: &mut Project,
-        request: &SetInspectorRequest,
-    ) -> Result<MutationResult, String>;
+pub(crate) fn get(project: &Project, request: &GetInspectorRequest) -> Result<Value, String> {
+    let target = Target::resolve(project, request.item_id, request.track_id)?;
+    let root = target.read(project)?;
+    let id = request.property_id.as_deref();
+    if let Some(id) = id {
+        let prop = find_property(&target, &root, id)?;
+        return Ok(json!({"target": target.summary(), "property": prop.describe()}));
+    }
+    let props: Vec<_> = properties(&target, &root, None)
+        .iter()
+        .map(Property::describe)
+        .collect();
+    Ok(json!({"target": target.summary(), "properties": props}))
 }
 
-trait Catalog: InspectorDocument + Sized + 'static {
-    const WRITERS: &'static [Field<Self>];
-
-    fn summary(&self) -> Value;
-
-    fn include(&self, _id: &str) -> bool {
-        true
+pub(crate) fn set(
+    project: &mut Project,
+    request: &SetInspectorRequest,
+) -> Result<MutationResult, String> {
+    let target = Target::resolve(project, request.item_id, request.track_id)?;
+    let mut root = target.read(project)?;
+    let prop = find_property(&target, &root, &request.property_id)?;
+    if !prop.writable {
+        return Err(format!("inspector property {} is read-only", prop.id));
     }
-
-    fn affected(&self, _project: &Project) -> Result<MutationResult, String> {
-        Ok(MutationResult::default())
+    let path = prop.pointer;
+    if !replace_field(&mut root, &path, request.value.clone())? {
+        return Ok(MutationResult::default());
     }
+    target.write(project, &path, root)?;
+    Ok(target.affected(project))
 }
 
-impl<T: Catalog> Inspector for T {
-    fn get(&self, project: &Project, id: Option<&str>) -> Result<Value, String> {
-        let root = self.read(project)?;
-        let properties = properties(self, &root, id);
-        if let Some(id) = id {
-            return Ok(
-                json!({"target": self.summary(), "property": find(properties, id)?.describe()}),
-            );
-        }
-        let properties: Vec<_> = properties.iter().map(Property::describe).collect();
-        Ok(json!({"target": self.summary(), "properties": properties}))
-    }
-
-    fn set(
-        &self,
-        project: &mut Project,
-        request: &SetInspectorRequest,
-    ) -> Result<MutationResult, String> {
-        let mut root = self.read(project)?;
-        let id = &request.property_id;
-        let property = find(properties(self, &root, Some(id)), id)?;
-        let write = property
-            .write
-            .ok_or_else(|| format!("inspector property {} is read-only", property.id))?;
-        let path = property.pointer;
-        if !replace_field(&mut root, &path, request.value.clone())? {
-            return Ok(MutationResult::default());
-        }
-        write(self, project, Edit { path: &path, root })?;
-        self.affected(project)
-    }
+fn find_property<'a>(target: &Target, root: &'a Value, id: &str) -> Result<Property<'a>, String> {
+    properties(target, root, Some(id))
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| format!("inspector property {id} was not found"))
 }
 
-struct Edit<'a> {
-    path: &'a str,
-    root: Value,
+fn find_track(
+    project: &Project,
+    track_id: Option<Uuid>,
+    item_id: Option<Uuid>,
+) -> Option<TrackAddress> {
+    crate::query::all_track_addresses(project)
+        .into_iter()
+        .find(|addr| {
+            track_id.is_some_and(|id| addr.track_id() == id)
+                || item_id.is_some_and(|id| {
+                    project
+                        .track(addr)
+                        .is_some_and(|t| t.items().any(|i| i.id() == id))
+                })
+        })
 }
 
-impl Edit<'_> {
-    fn value<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, String> {
-        decode(
-            self.root
-                .pointer_mut(self.path)
-                .expect("edited inspector field")
-                .take(),
-        )
-    }
-}
-
-type Setter<T> = fn(&T, &mut Project, Edit<'_>) -> Result<(), String>;
-
-enum Selector {
-    Exact(&'static str),
-    Predicate(fn(&Value, &str, &Value) -> bool),
-}
-
-struct Field<T> {
-    selector: Selector,
-    write: Setter<T>,
-}
-
-impl<T> Field<T> {
-    const fn exact(id: &'static str, write: Setter<T>) -> Self {
-        Self {
-            selector: Selector::Exact(id),
-            write,
-        }
-    }
-
-    const fn pattern(predicate: fn(&Value, &str, &Value) -> bool, write: Setter<T>) -> Self {
-        Self {
-            selector: Selector::Predicate(predicate),
-            write,
-        }
-    }
-
-    fn applies(&self, root: &Value, id: &str, value: &Value) -> bool {
-        match self.selector {
-            Selector::Exact(expected) => id == expected,
-            Selector::Predicate(predicate) => predicate(root, id, value),
-        }
-    }
-}
-
-impl Catalog for ProjectTarget {
-    const WRITERS: &'static [Field<Self>] = &[
-        Field::exact("/name", |_, project, mut edit| {
-            let name = edit.value()?;
-            set_project(
-                project,
-                ProjectSettingsRequest {
-                    name: Some(name),
-                    ..Default::default()
-                },
-            )
-        }),
-        Field::exact("/fps", |_, project, mut edit| {
-            let fps = edit.value()?;
-            set_project(
-                project,
-                ProjectSettingsRequest {
-                    fps: Some(fps),
-                    ..Default::default()
-                },
-            )
-        }),
-        Field::exact("/canvas_size", |_, project, mut edit| {
-            let size: shrimply_project_document::project::CanvasSize = edit.value()?;
-            set_project(
-                project,
-                ProjectSettingsRequest {
-                    width: Some(size.width),
-                    height: Some(size.height),
-                    ..Default::default()
-                },
-            )
-        }),
-        Field::exact("/tags", |_, project, mut edit| {
-            let tags: Vec<String> = edit.value()?;
-            project.tags = normalize_tags(&tags);
-            Ok(())
-        }),
-    ];
-
-    fn summary(&self) -> Value {
-        json!({"kind":"project"})
-    }
-
-    fn include(&self, id: &str) -> bool {
-        Self::WRITERS
-            .iter()
-            .any(|field| matches!(field.selector, Selector::Exact(path) if path == id))
-    }
-}
-
-impl Catalog for TrackAddress {
-    const WRITERS: &'static [Field<Self>] = &[
-        Field::exact("/enabled", |track, project, mut edit| {
-            let enabled = edit.value()?;
-            shrimply_timeline_edit::edit::set_track_enabled(project, track, enabled)
-                .ok_or("inspector track is unavailable")?;
-            Ok(())
-        }),
-        Field::exact("/language", |track, project, mut edit| {
-            let language: Option<String> = edit.value()?;
-            shrimply_timeline_edit::edit::set_caption_track_language(
-                project,
-                track,
-                language.as_deref(),
-            )?;
-            Ok(())
-        }),
-        Field::exact("/gain_db", |track, project, edit| {
-            use shrimply_project_document::project::{
-                AUDIO_TRACK_GAIN_MAX_DB, AUDIO_TRACK_GAIN_MIN_DB,
-            };
-            let gain: f32 = decode(edit.root["gain_db"].clone())?;
-            if !(AUDIO_TRACK_GAIN_MIN_DB..=AUDIO_TRACK_GAIN_MAX_DB).contains(&gain) {
-                return Err("audio track gain is out of range".into());
-            }
-            track.replace(project, edit.root)
-        }),
-    ];
-
-    fn summary(&self) -> Value {
-        json!({"kind":"track", "address":self})
-    }
-
-    fn include(&self, id: &str) -> bool {
-        id != "/items"
-    }
-
-    fn affected(&self, project: &Project) -> Result<MutationResult, String> {
-        crate::edit::changed_track(project, self.track_id())
-    }
-}
-
-impl Catalog for ClipAddress {
-    const WRITERS: &'static [Field<Self>] = &[
-        Field::pattern(tts_field, set_tts_input),
-        Field::exact("/playback_speed", |item, project, mut edit| {
-            let speed = edit.value()?;
-            let mut request = playback_properties(item);
-            request.playback_speed = Some(speed);
-            crate::edit::set_properties(project, &request).map(|_| ())
-        }),
-        Field::exact("/frame_rate_limit", |item, project, edit| {
-            let limit: Option<shrimply_project_document::project::ClipFrameRate> =
-                decode(edit.root["frame_rate_limit"].clone())?;
-            if limit.is_some_and(|limit| limit.0 < panko_core::FRACTION_ZERO) {
-                return Err("video frame rate must be nonnegative".into());
-            }
-            item.replace(project, edit.root)
-        }),
-        Field::pattern(
-            |root, id, _| id == "/repeat_strategy" && root["content"]["kind"] != "sanim",
-            |item, project, mut edit| {
-                let repeat_strategy = edit.value()?;
-                let mut request = playback_properties(item);
-                request.repeat_strategy = Some(repeat_strategy);
-                crate::edit::set_properties(project, &request).map(|_| ())
-            },
-        ),
-        Field::pattern(clip_field, set_clip_field),
-    ];
-
-    fn summary(&self) -> Value {
-        json!({"kind":"item", "address":self})
-    }
-
-    fn affected(&self, _project: &Project) -> Result<MutationResult, String> {
-        Ok(crate::edit::changed(self.item_id()))
-    }
-}
-
-fn set_project(project: &mut Project, settings: ProjectSettingsRequest) -> Result<(), String> {
-    crate::extra::settings(project, &settings).map(|_| ())
-}
-
-fn playback_properties(item: &ClipAddress) -> SetClipPropertiesRequest {
-    SetClipPropertiesRequest {
-        address: item.clone(),
-        text: None,
-        enabled: None,
-        gain_db: None,
-        playback_speed: None,
-        repeat_strategy: None,
-    }
-}
-
-fn tts_field(root: &Value, id: &str, _: &Value) -> bool {
+fn tts_field(root: &Value, id: &str) -> bool {
     if root["source"]["kind"] != "tts" {
         return false;
     }
     let Some((input_path, field)) = id.rsplit_once('/') else {
         return false;
     };
-    if !input_path.starts_with("/source/inputs/") {
-        return false;
-    }
-    let kind = root
-        .pointer(input_path)
-        .and_then(|input| input["kind"].as_str());
+    let kind = input_path
+        .starts_with("/source/inputs/")
+        .then(|| root.pointer(input_path).and_then(|i| i["kind"].as_str()))
+        .flatten();
     matches!(
         (kind, field),
         (Some("table"), "rows") | (Some("text" | "select" | "toggle" | "number"), "value")
@@ -397,18 +331,14 @@ fn tts_field(root: &Value, id: &str, _: &Value) -> bool {
 fn set_tts_input(
     item: &ClipAddress,
     project: &mut Project,
-    mut edit: Edit<'_>,
+    path: &str,
+    root: &Value,
 ) -> Result<(), String> {
-    let (input_path, _) = edit.path.rsplit_once('/').expect("TTS input path");
+    let (input_path, _) = path.rsplit_once('/').expect("TTS input path");
     let key = input_path
         .strip_prefix("/source/inputs/")
         .expect("TTS input key");
-    let value: TtsValue = decode(
-        edit.root
-            .pointer_mut(input_path)
-            .expect("edited TTS input")
-            .take(),
-    )?;
+    let value: TtsValue = decode_ref(root.pointer(input_path).expect("edited TTS input"))?;
     if let TtsValue::Number { value } = &value
         && !panko_core::fraction_is_finite(*value)
     {
@@ -421,7 +351,6 @@ fn set_tts_input(
 }
 
 fn clip_field(root: &Value, id: &str, value: &Value) -> bool {
-    // Attachment, identity, collection structure and timeline geometry have separate operations.
     const FIELDS: &[&str] = &[
         "/text",
         "/color",
@@ -445,7 +374,6 @@ fn clip_field(root: &Value, id: &str, value: &Value) -> bool {
     const GROUPS: &[&str] = &[
         "transform",
         "compositing",
-        "gain",
         "modifiers",
         "visibility",
         "motion_blur",
@@ -458,7 +386,10 @@ fn clip_field(root: &Value, id: &str, value: &Value) -> bool {
         "shape",
         "background",
         "pdf",
+        "asciinema",
         "blender",
+        "web_animation",
+        "browser",
         "layered_image",
         "obj",
         "gaussian",
@@ -482,141 +413,111 @@ fn clip_field(root: &Value, id: &str, value: &Value) -> bool {
         "track_id",
         "expression",
     ];
-    let Some((group, _)) = id.strip_prefix('/').and_then(|id| id.split_once('/')) else {
+    let Some((group, _)) = id.strip_prefix('/').and_then(|s| s.split_once('/')) else {
         return FIELDS.contains(&id);
     };
     let content = group == "content"
         && root["content"]["kind"]
             .as_str()
-            .is_some_and(|kind| CONTENT.contains(&kind));
+            .is_some_and(|k| CONTENT.contains(&k));
     let generator = group == "source" && root["source"]["kind"] == "generator";
     (GROUPS.contains(&group) || content || generator)
-        && !id.split('/').any(|segment| READ_ONLY.contains(&segment))
+        && !id.split('/').any(|seg| READ_ONLY.contains(&seg))
         && (matches!(value, Value::Bool(_) | Value::Number(_) | Value::String(_))
             || value
                 .as_array()
-                .is_some_and(|values| !values.is_empty() && values.iter().all(Value::is_number)))
+                .is_some_and(|vs| !vs.is_empty() && vs.iter().all(Value::is_number)))
 }
 
-fn set_clip_field(item: &ClipAddress, project: &mut Project, edit: Edit<'_>) -> Result<(), String> {
-    fn numbers_in_range(value: &Value) -> bool {
-        match value {
-            Value::Number(number) => number
-                .as_f64()
-                .is_some_and(|value| value.abs() <= f64::from(f32::MAX)),
-            Value::Array(values) => values.iter().all(numbers_in_range),
-            Value::Object(fields) => fields.values().all(numbers_in_range),
-            _ => true,
-        }
+fn numbers_in_range(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_f64().is_some_and(|v| v.abs() <= f64::from(f32::MAX)),
+        Value::Array(vs) => vs.iter().all(numbers_in_range),
+        Value::Object(fs) => fs.values().all(numbers_in_range),
+        _ => true,
     }
-
-    // Some stored JSON numbers narrow to f32 during deserialization.
-    let value = edit
-        .root
-        .pointer(edit.path)
-        .expect("edited inspector field");
-    if !numbers_in_range(value) {
-        return Err("inspector number is out of range".into());
-    }
-    item.replace(project, edit.root)
 }
 
-struct Property<'a, T> {
+struct Property<'a> {
     id: String,
     pointer: String,
     value: &'a Value,
-    write: Option<Setter<T>>,
+    writable: bool,
 }
 
-impl<T> Property<'_, T> {
+impl Property<'_> {
     fn describe(&self) -> Value {
-        json!({"id": self.id, "value": self.value, "writable": self.write.is_some()})
+        json!({"id": self.id, "value": self.value, "writable": self.writable})
     }
 }
 
-fn find<'a, T>(properties: Vec<Property<'a, T>>, id: &str) -> Result<Property<'a, T>, String> {
-    properties
-        .into_iter()
-        .find(|property| property.id == id)
-        .ok_or_else(|| format!("inspector property {id} was not found"))
-}
-
-fn properties<'a, T: Catalog>(
-    catalog: &T,
-    root: &'a Value,
-    requested: Option<&str>,
-) -> Vec<Property<'a, T>> {
-    fn visit<'a, T: Catalog>(
-        catalog: &T,
+fn properties<'a>(target: &Target, root: &'a Value, requested: Option<&str>) -> Vec<Property<'a>> {
+    fn visit<'a>(
+        target: &Target,
         root: &Value,
         requested: Option<&str>,
-        mut property: Property<'a, T>,
-        output: &mut Vec<Property<'a, T>>,
+        mut prop: Property<'a>,
+        output: &mut Vec<Property<'a>>,
     ) {
-        if !property.id.is_empty()
-            && (!catalog.include(&property.id)
+        if !prop.id.is_empty()
+            && (!target.include(&prop.id)
                 || requested.is_some_and(|id| {
-                    id != property.id
+                    id != prop.id
                         && !id
-                            .strip_prefix(property.id.as_str())
-                            .is_some_and(|suffix| suffix.starts_with('/'))
+                            .strip_prefix(prop.id.as_str())
+                            .is_some_and(|s| s.starts_with('/'))
                 }))
         {
             return;
         }
-        property.write = T::WRITERS
-            .iter()
-            .find(|field| field.applies(root, &property.id, property.value))
-            .map(|field| field.write);
-        if property.write.is_some() {
-            output.push(property);
+        prop.writable = target.is_writable(root, &prop.id, prop.value);
+        if prop.writable {
+            output.push(prop);
             return;
         }
         let mut child = |id: &str, pointer: &str, value| {
             visit(
-                catalog,
+                target,
                 root,
                 requested,
                 Property {
-                    id: format!("{}/{id}", property.id),
-                    pointer: format!("{}/{pointer}", property.pointer),
+                    id: format!("{}/{id}", prop.id),
+                    pointer: format!("{}/{pointer}", prop.pointer),
                     value,
-                    write: None,
+                    writable: false,
                 },
                 output,
             );
         };
-        if let Some(fields) = property
-            .value
-            .as_object()
-            .filter(|fields| !fields.is_empty())
-        {
+        if let Some(fields) = prop.value.as_object().filter(|f| !f.is_empty()) {
             for (key, value) in fields {
-                let key = key.replace('~', "~0").replace('/', "~1");
+                let key = crate::preview::escape_json_pointer(key);
                 child(&key, &key, value);
             }
-        } else if let Some(entries) = property.value.as_array().filter(|entries| {
-            !entries.is_empty() && entries.iter().all(|entry| entry_id(entry).is_some())
-        }) {
+        } else if let Some(entries) = prop
+            .value
+            .as_array()
+            .filter(|es| !es.is_empty() && es.iter().all(|e| entry_id(e).is_some()))
+        {
             for (index, value) in entries.iter().enumerate() {
                 let id = entry_id(value).expect("inspector entry UUID");
                 child(&format!("@{id}"), &index.to_string(), value);
             }
         } else {
-            output.push(property);
+            output.push(prop);
         }
     }
 
     let mut output = Vec::new();
     visit(
-        catalog,
+        target,
         root,
         requested,
         Property {
             id: String::new(),
             pointer: String::new(),
             value: root,
-            write: None,
+            writable: false,
         },
         &mut output,
     );
@@ -631,8 +532,8 @@ fn encode(value: impl serde::Serialize) -> Result<Value, String> {
     serde_json::to_value(value).map_err(invalid_value)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
-    serde_json::from_value(value).map_err(invalid_value)
+fn decode_ref<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
+    T::deserialize(value).map_err(invalid_value)
 }
 
 fn invalid_value(error: serde_json::Error) -> String {

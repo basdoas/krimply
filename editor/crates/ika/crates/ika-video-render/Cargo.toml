@@ -7,49 +7,51 @@ license = "GPL-3.0-or-later"
 [features]
 default = ["renderer"]
 renderer = []
-android-media = ["renderer", "dep:glow", "dep:shrimply-gpu-vulkan", "dep:shrimply-video-decoder", "dep:shrimply-visual-frame"]
-preview = ["renderer", "dep:glow", "dep:ika-wgpu", "dep:wgpu"]
+android-media = ["renderer"]
+preview = ["renderer"]
 
-[target.'cfg(any(target_os = "linux", windows, target_os = "android"))'.dependencies]
-shrimply-profiling.workspace = true
-shrimply-3dgs-vulkan.workspace = true
-shrimply-3dgs-core.workspace = true
-shrimply-render-3d-core.workspace = true
-shrimply-scene-3d.workspace = true
-shrimply-asset.workspace = true
-
-[target.'cfg(any(target_os = "linux", windows))'.dependencies]
-ash.workspace = true
-shrimply-gpu-vulkan.workspace = true
+[dependencies]
 ffmpeg-next.workspace = true
-glow = { workspace = true, optional = true }
-ika-wgpu = { path = "../ika-wgpu", features = ["scene"], optional = true }
+half.workspace = true
+ika = { workspace = true, features = ["scene"] }
+ika-compositing = { workspace = true, features = ["gpu", "native"] }
 ika-video.workspace = true
-shrimply-visual-frame.workspace = true
-shrimply-render-core = { workspace = true, features = ["shaders"] }
 panko-geometry.workspace = true
 panko.workspace = true
+pollster = "1"
+rayon.workspace = true
+shrimply-3dgs-core.workspace = true
+shrimply-3dgs-shaders.workspace = true
+shrimply-asset.workspace = true
+shrimply-profiling.workspace = true
+ika-3d.workspace = true
+shrimply-render-core = { workspace = true, features = ["shaders", "background"] }
+shrimply-scene-3d.workspace = true
+shrimply-visual-frame.workspace = true
 tracing.workspace = true
-wgpu = { workspace = true, features = ["vulkan"], optional = true }
+wgpu.workspace = true
 
-[target.'cfg(any(target_os = "linux", windows))'.build-dependencies]
-pkg-config = "0.3"
-serde_json.workspace = true
+[build-dependencies]
 shrimply-slang-build.workspace = true
+
+[target.'cfg(any(target_os = "android", target_os = "linux", windows))'.dependencies]
+ash = { version = "0.38", default-features = false }
+wgpu = { workspace = true, features = ["vulkan"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", default-features = false, features = ["api-level-26", "api-level-31"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
-shrimply-denoise-oidn.workspace = true
-uuid.workspace = true
+libloading.workspace = true
 
-[target.'cfg(target_os = "android")'.dependencies]
-ash.workspace = true
-glow = { workspace = true, optional = true }
-shrimply-gpu-vulkan = { workspace = true, optional = true }
-tracing.workspace = true
-ndk = { version = "0.9.0", default-features = false, features = ["api-level-31"] }
-shrimply-video-decoder = { workspace = true, optional = true }
-shrimply-visual-frame = { workspace = true, optional = true }
-shrimply-render-core = { workspace = true, features = ["shaders"] }
-panko-geometry.workspace = true
-panko.workspace = true
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-core-video = { workspace = true, features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "objc2-io-surface"] }
+objc2-io-surface = { version = "0.3", default-features = false, features = ["IOSurfaceRef", "objc2-core-foundation"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes", "objc2-io-surface"] }
+wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security"] }
+wgpu = { workspace = true, features = ["dx12"] }

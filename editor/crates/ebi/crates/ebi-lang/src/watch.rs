@@ -1,6 +1,6 @@
 //! Content-driven hot reload with atomic last-good revisions and failure recovery.
 use crate::{Engine, Prepared, Sources};
-use ebi_core::{Diagnostic, Value, digest};
+use ebi_core::{Diagnostic, Value, digest_json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -65,6 +65,7 @@ pub enum Reload {
     },
 }
 
+#[derive(Default)]
 pub struct Session {
     pub engine: Engine,
     entry: String,
@@ -80,16 +81,24 @@ pub struct Session {
 impl Session {
     pub fn new(entry: impl Into<String>) -> Self {
         Self {
-            engine: Engine::default(),
             entry: entry.into(),
-            overrides: BTreeMap::new(),
-            json_overrides: None,
-            last_error: None,
-            preparation_error: None,
-            observed: BTreeMap::new(),
-            previous_overrides: String::new(),
-            revision: 0,
-            current: None,
+            ..Default::default()
+        }
+    }
+    fn commit(&mut self, prepared: Arc<Prepared>, changed_elements: Vec<String>) -> Reload {
+        self.revision += 1;
+        self.current = Some(prepared.clone());
+        Reload::Updated {
+            revision: self.revision,
+            prepared,
+            changed_elements,
+        }
+    }
+    fn fail(&mut self, diagnostic: Diagnostic) -> Reload {
+        self.last_error = Some(diagnostic.clone());
+        Reload::Failed {
+            diagnostic,
+            last_good_revision: self.current.as_ref().map(|_| self.revision),
         }
     }
     pub fn current(&self) -> Option<&Arc<Prepared>> {
@@ -97,17 +106,15 @@ impl Session {
     }
     /// Reflow the last valid immutable plan without touching source or evaluating code.
     fn configuration_fingerprint(&self) -> String {
-        digest(
-            &serde_json::to_vec(&(
-                &self.overrides,
-                &self.json_overrides,
-                &self.engine.limits,
-                &self.engine.viewport,
-                self.engine.available_duration,
-                self.engine.preparation,
-            ))
-            .expect("serializable overrides"),
-        )
+        digest_json(&(
+            &self.overrides,
+            &self.json_overrides,
+            &self.engine.limits,
+            &self.engine.viewport,
+            self.engine.available_duration,
+            self.engine.preparation,
+        ))
+        .expect("serializable overrides")
     }
     pub fn relayout(
         &mut self,
@@ -128,22 +135,9 @@ impl Session {
                     .into_iter()
                     .map(str::to_owned)
                     .collect();
-                self.revision += 1;
-                let prepared = Arc::new(prepared);
-                self.current = Some(prepared.clone());
-                Reload::Updated {
-                    revision: self.revision,
-                    prepared,
-                    changed_elements,
-                }
+                self.commit(Arc::new(prepared), changed_elements)
             }
-            Err(diagnostic) => {
-                self.last_error = Some(diagnostic.clone());
-                Reload::Failed {
-                    diagnostic,
-                    last_good_revision: self.current.as_ref().map(|_| self.revision),
-                }
-            }
+            Err(diagnostic) => self.fail(diagnostic),
         }
     }
     pub fn set(&mut self, key: impl Into<String>, value: Value) {
@@ -216,46 +210,52 @@ impl Session {
         if !changed {
             return Reload::Unchanged;
         }
-        self.previous_overrides = overrides;
         let mut planning_performance = vec![];
         let mut planning_micros = 0;
         let cold = self.current.is_none();
-        if let Some(publish) = probe.as_mut().filter(|_| cold) {
-            let duration = if let Some(json) = &self.json_overrides {
-                self.engine.duration_json(&self.entry, sources, json)
-            } else {
-                self.engine.duration(&self.entry, sources, &self.overrides)
-            };
-            if let Ok(report) = duration {
-                publish(report.duration);
-                planning_micros = report.statistics.prepare_micros;
-                planning_performance = report
-                    .performance
-                    .into_iter()
-                    .map(|mut warning| {
-                        warning.message = format!("duration planning: {}", warning.message);
-                        warning
-                    })
-                    .collect();
-            }
+        let overrides_input = match &self.json_overrides {
+            Some(json) => crate::Overrides::Json(json),
+            None => crate::Overrides::Typed(&self.overrides),
+        };
+        if let Some(publish) = probe.as_mut().filter(|_| cold)
+            && let Ok(report) = self
+                .engine
+                .duration_with(&self.entry, sources, overrides_input)
+        {
+            publish(report.duration);
+            planning_micros = report.statistics.prepare_micros;
+            planning_performance = report
+                .performance
+                .into_iter()
+                .map(|mut warning| {
+                    warning.message = format!("duration planning: {}", warning.message);
+                    warning
+                })
+                .collect();
         }
 
-        let prepared = if let Some(json) = &self.json_overrides {
-            self.engine.prepare_json(&self.entry, sources, json)
-        } else {
-            self.engine.prepare(&self.entry, sources, &self.overrides)
+        let prepared = self
+            .engine
+            .prepare_with(&self.entry, sources, overrides_input, false)
+            .map(|mut prepared| {
+                if !cold && let Some(publish) = probe {
+                    publish(prepared.animation.duration);
+                }
+                prepared.statistics.prepare_micros = prepared
+                    .statistics
+                    .prepare_micros
+                    .saturating_add(planning_micros);
+                prepared.performance.extend(planning_performance);
+                prepared
+            });
+        // A codec may swallow a short read or return a partial scene. Never
+        // publish it, even when the dependency fingerprint hasn't changed.
+        #[cfg(not(target_arch = "wasm32"))]
+        if shrimply_dependency_queue::pending() {
+            self.previous_overrides.clear();
+            return Reload::Unchanged;
         }
-        .map(|mut prepared| {
-            if !cold && let Some(publish) = probe {
-                publish(prepared.animation.duration);
-            }
-            prepared.statistics.prepare_micros = prepared
-                .statistics
-                .prepare_micros
-                .saturating_add(planning_micros);
-            prepared.performance.extend(planning_performance);
-            prepared
-        });
+        self.previous_overrides = overrides;
         match prepared {
             Ok(prepared) => {
                 self.last_error = None;
@@ -309,16 +309,12 @@ impl Session {
                         changed_elements.insert(id.to_owned());
                     }
                 };
-                if let Some(old) = &old_elements {
-                    for id in old.by_id.keys() {
-                        compare(id);
-                    }
-                }
-                for id in new_elements.by_id.keys().filter(|id| {
-                    old_elements
-                        .as_ref()
-                        .is_none_or(|old| !old.by_id.contains_key(*id))
-                }) {
+                let all_ids: BTreeSet<&str> = old_elements
+                    .iter()
+                    .flat_map(|old| old.by_id.keys().copied())
+                    .chain(new_elements.by_id.keys().copied())
+                    .collect();
+                for id in all_ids {
                     compare(id);
                 }
                 if let Some(old) = &self.current {
@@ -342,23 +338,13 @@ impl Session {
                 if let Some(old) = &old_elements {
                     old.propagate(&mut changed_elements);
                 }
-                self.revision += 1;
-                self.current = Some(prepared.clone());
-                Reload::Updated {
-                    revision: self.revision,
-                    prepared,
-                    changed_elements: changed_elements.into_iter().collect(),
-                }
+                self.commit(prepared, changed_elements.into_iter().collect())
             }
             Err(diagnostic) => {
-                self.last_error = Some(diagnostic.clone());
                 self.preparation_error = Some(diagnostic.clone());
                 // Keep old dependencies too: a failed edit may stop before reading them.
                 self.observed.extend(self.engine.attempted.clone());
-                Reload::Failed {
-                    diagnostic,
-                    last_good_revision: self.current.as_ref().map(|_| self.revision),
-                }
+                self.fail(diagnostic)
             }
         }
     }

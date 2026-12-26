@@ -1,9 +1,10 @@
 //! Authoring and timeline integration for the vector formula Box.
 use crate::{
     native::{self, Context},
-    prelude::{self, Builtin, MarkupContent, Parameter, parameter},
+    prelude::{self, Builtin, MarkupContent, Parameter, opt, params},
 };
 use ebi_core::{
+    args::Args,
     math::latex::{self, Formula, MathFont},
     *,
 };
@@ -13,39 +14,48 @@ use std::sync::Arc;
 const BOLD_FONT_WEIGHT: u16 = 700;
 
 pub(crate) fn register(output: &mut Vec<Builtin>, common: Vec<Parameter>) {
-    let mut parameters = vec![
-        parameter("text", Type::String, true),
-        parameter("font_size", Type::Numeric(Unit::Length), false),
-        parameter("color", Type::Color, false),
-        parameter("display", Type::Bool, false),
-        parameter(
-            "font",
-            Type::string_choices(MathFont::OPTIONS.map(|(name, _)| name)),
-            false,
-        ),
-        parameter("font_weight", Type::Numeric(Unit::Number), false),
-    ];
-    parameters.extend(common);
-    parameters.push(prelude::corner_radius_parameter());
-    let mut builtin = Builtin::pure(
-        "Tex",
-        "Typeset LaTeX math in a Box. Pass math as a literal markup body or a raw string.",
-        parameters,
-        Type::Element,
-        construct,
+    output.push(
+        Builtin::pure(
+            "Tex",
+            "Typeset LaTeX math in a Box. Pass math as a literal markup body or a raw string.",
+            params![
+                "text": Type::String, ?"font_size": Type::length(), ?"color": Type::Color,
+                ?"display": Type::Bool, ?"font": MathFont::ty(),
+                ?"font_weight": Type::number(), ..common, ..[prelude::corner_radius_parameter()],
+            ],
+            Type::Element,
+            construct,
+        )
+        .with_content(MarkupContent::Literal {
+            parameter: "text",
+            dedent: true,
+        }),
     );
-    builtin.content = MarkupContent::Literal {
-        parameter: "text",
-        dedent: true,
-    };
-    output.push(builtin);
 }
 
 pub(crate) fn part_parameters() -> [Parameter; 2] {
-    [
-        parameter("part", Type::String, false),
-        parameter("occurrence", Type::Numeric(Unit::Number), false),
-    ]
+    [opt("part", Type::String), opt("occurrence", Type::number())]
+}
+
+pub(crate) fn matches_parameter() -> Parameter {
+    let selector = Type::union_of([
+        Type::String,
+        Type::record([("part", Type::String), ("occurrence", Type::number())]),
+    ]);
+    opt(
+        "matches",
+        Type::list(Type::record([("from", selector.clone()), ("to", selector)])),
+    )
+}
+
+fn fragment(source: &str, value: &Value) -> Result<std::ops::Range<usize>, String> {
+    match value {
+        Value::String(part) => latex::part(source, part, 1),
+        _ => {
+            let a = Args::new(value.fields()?);
+            latex::part(source, a.str("part")?, a.usize("occurrence")?)
+        }
+    }
 }
 
 fn construct(
@@ -53,27 +63,21 @@ fn construct(
     args: &OrdMap<String, Value>,
     mut context: Context<'_>,
 ) -> Result<Value, String> {
-    let (source, display) = latex::expression(native::required(args, "text")?.string()?);
-    let weight = args
+    let a = Args::new(args);
+    let (source, display) = latex::expression(a.str("text")?);
+    let weight = a
         .get("font_weight")
-        .map(ebi_core::text::parse_font_weight)
+        .map(text::parse_font_weight)
         .transpose()?
-        .unwrap_or_else(|| ebi_core::text::NORMAL_FONT_WEIGHT.into());
+        .unwrap_or_else(|| text::NORMAL_FONT_WEIGHT.into());
     let formula = Arc::new(Formula {
         source: source.into(),
         size: native::number(args, "font_size", 24.into())?,
-        font: args
-            .get("font")
-            .map(|value| MathFont::parse(value.string()?))
-            .transpose()?
-            .unwrap_or_default(),
-        bold: weight > ((ebi_core::text::NORMAL_FONT_WEIGHT + BOLD_FONT_WEIGHT) / 2).into(),
-        display: args
-            .get("display")
-            .map(Value::boolean)
-            .transpose()?
-            .unwrap_or(display),
-        color: color(args, "light1")?,
+        font: a.parsed("font", MathFont::default(), MathFont::parse)?,
+        bold: weight > ((text::NORMAL_FONT_WEIGHT + BOLD_FONT_WEIGHT) / 2).into(),
+        display: a.bool_or("display", display)?,
+        color: a.color_or("color", "light1")?,
+        matches: None,
     });
     let Value::Element(mut root) = native::make_element_with_geometry(
         "Box",
@@ -97,14 +101,6 @@ fn construct(
         .expect("Tex Box")
         .push_back(frame);
     Ok(Value::Element(root))
-}
-
-fn color(args: &OrdMap<String, Value>, default: &str) -> Result<Color, String> {
-    match args.get("color") {
-        Some(Value::Color(color)) => Ok(color.clone()),
-        None => Color::parse(default),
-        _ => Err("Tex color requires a Color".into()),
-    }
 }
 
 fn typeset(
@@ -187,6 +183,7 @@ pub(crate) fn execute_effect(
     args: &OrdMap<String, Value>,
     mut context: Context<'_>,
 ) -> Result<Value, String> {
+    let a = Args::new(args);
     let select = name == "Code.select";
     if (select && args.contains_key("ranges"))
         || (!select
@@ -196,21 +193,15 @@ pub(crate) fn execute_effect(
     {
         return Err("Tex selection and edits use part= and optional occurrence= instead of Code ranges or files".into());
     }
-    if !select
-        && args
-            .get("animation")
-            .map(Value::string)
-            .transpose()?
-            .is_some_and(|value| value != "morph")
-    {
+    if !select && a.opt_str("animation")?.is_some_and(|v| v != "morph") {
         return Err("Tex edits use animation=\"morph\"".into());
     }
     let start = *context.cursor;
-    let window = math::temporal::Window {
-        cycle: context.cycle,
-        clip: context.clip,
-    };
-    if window.interval(start, context.duration)?.is_none() {
+    if context
+        .window()
+        .interval(start, context.duration)?
+        .is_none()
+    {
         return Ok(Value::Unit);
     }
     if context
@@ -233,63 +224,73 @@ pub(crate) fn execute_effect(
         unreachable!("Tex formula property");
     };
     let formula = current.layout.latex.as_ref().expect("Tex formula source");
-    let part = args.get("part").map(Value::string).transpose()?;
-    let occurrence = args
-        .get("occurrence")
-        .map(|value| value.number()?.usize())
-        .transpose()?;
+    let part = a.opt_str("part")?;
+    let occurrence = a.opt_usize("occurrence")?;
     if occurrence.is_some() && part.is_none() {
         return Err("Tex occurrence requires part=".into());
     }
     let range = part
         .map(|part| latex::part(&formula.source, part, occurrence.unwrap_or(1)))
         .transpose()?;
-    let target = if select {
-        let color = color(args, "blue2")?;
-        typeset(
-            view,
-            formula.clone(),
-            range.map(|range| (range, &color)),
-            &mut context,
-        )?
+    // Correspondence belongs only to the incoming edit, never to the next transition.
+    let mut next = formula.as_ref().clone();
+    next.matches = None;
+    let color;
+    let selection = if select {
+        color = a.color_or("color", "blue2")?;
+        range.map(|r| (r, &color))
     } else {
-        let text = native::required(args, "code")?.string()?;
-        let mut target = formula.as_ref().clone();
-        target.source = if let Some(range) = range {
+        let text = a.str("code")?;
+        next.source = if let Some(range) = range {
             let mut changed = formula.source.to_string();
             changed.replace_range(range, text);
             changed.into()
         } else {
             latex::expression(text).0.into()
         };
-        typeset(view, Arc::new(target), None, &mut context)?
+        None
     };
-    if target == *current {
+    let mut target = typeset(view, Arc::new(next), selection, &mut context)?;
+    if let Some(matches) = a.opt_list("matches")? {
+        if matches.is_empty() || matches.len() > latex::MAX_DRAW_ITEMS {
+            return Err(format!(
+                "Tex matches requires 1 to {} pairs",
+                latex::MAX_DRAW_ITEMS
+            ));
+        }
+        let dest = &target
+            .layout
+            .latex
+            .as_ref()
+            .expect("typeset formula")
+            .source;
+        context
+            .charge_work((matches.len() + 2).saturating_mul(formula.source.len() + dest.len()))?;
+        let ranges = matches
+            .iter()
+            .map(|pair| {
+                let pair = Args::new(pair.fields()?);
+                Ok([
+                    fragment(&formula.source, pair.req("from")?)?,
+                    fragment(dest, pair.req("to")?)?,
+                ])
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let plan = latex::Matches::new(&current, &target, ranges)?;
+        Arc::make_mut(target.layout.latex.as_mut().expect("typeset formula")).matches =
+            Some(Arc::new(plan));
+    } else if target == *current {
         return Ok(Value::Unit);
     }
     let to = Value::Element(Arc::new(target));
     let mut retained = *context.retained_bytes;
     let mut items = context.limits.data.max_values;
-    value_budget::charge(
-        &to,
-        &mut retained,
-        &mut items,
-        context.limits.data.max_depth,
-    )?;
-    context.animation.schedule_in_window(
-        &[Motion {
-            element: view.clone(),
-            property: Property::Latex,
-            from: Some(Value::Element(current)),
-            to,
-            reveal: None,
-            horizontal: None,
-            easing: None,
-        }],
-        start,
-        context.duration,
-        context.easing,
-        window,
+    context.charge_value(&to, &mut retained, &mut items)?;
+    context.schedule_property(
+        view.clone(),
+        Property::Latex,
+        Some(Value::Element(current)),
+        to,
     )?;
     *context.retained_bytes = retained;
     Ok(Value::Unit)

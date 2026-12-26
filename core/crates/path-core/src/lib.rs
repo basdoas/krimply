@@ -5,6 +5,7 @@ use std::sync::{OnceLock, RwLock};
     target_os = "linux",
     target_os = "macos",
     target_os = "android",
+    target_arch = "wasm32",
     windows
 )))]
 compile_error!("shrimply-path-core supports only Linux, macOS, Windows, and Android");
@@ -38,6 +39,7 @@ const MACOS_APPLICATION_DIRECTORY: &str = "Shrimply Debug";
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 const MACOS_APPLICATION_DIRECTORY: &str = "Shrimply";
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cached::proc_macro::cached]
 pub fn config_directory() -> PathBuf {
     #[cfg(target_os = "android")]
@@ -66,6 +68,26 @@ pub fn config_directory() -> PathBuf {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub fn documents_directory() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::process::Command::new("xdg-user-dir")
+        .arg("DOCUMENTS")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|path| PathBuf::from(path.trim_end()))
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+    let home = std::env::home_dir().unwrap_or_else(config_directory);
+    let documents = home.join("Documents");
+    if documents.is_dir() { documents } else { home }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[cached::proc_macro::cached]
 pub fn cache_directory() -> Result<PathBuf, String> {
     #[cfg(target_os = "android")]
@@ -123,18 +145,41 @@ pub fn project_directory() -> PathBuf {
     project_directory_for(&active_project_path())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn remote_sessions_directory() -> PathBuf {
     config_directory().join("project-sessions")
 }
 
-pub fn project_directory_for(target: &Path) -> PathBuf {
+#[cfg(not(target_arch = "wasm32"))]
+fn remote_session_relative(target: &Path) -> Option<PathBuf> {
     let sessions = remote_sessions_directory();
-    if let Ok(relative) = target.strip_prefix(&sessions).or_else(|error| {
-        sessions
-            .canonicalize()
-            .map_err(|_| error)
-            .and_then(|canonical| target.strip_prefix(canonical))
-    }) {
+    target
+        .strip_prefix(&sessions)
+        .or_else(|error| {
+            sessions
+                .canonicalize()
+                .map_err(|_| error)
+                .and_then(|canonical| target.strip_prefix(canonical))
+        })
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+pub fn is_remote_session_path(target: &Path) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        remote_session_relative(target).is_some()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = target;
+        false
+    }
+}
+
+pub fn project_directory_for(target: &Path) -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(relative) = remote_session_relative(target) {
         return cache_directory()
             .expect("a remote project needs an app cache directory")
             .join("project-session-data")

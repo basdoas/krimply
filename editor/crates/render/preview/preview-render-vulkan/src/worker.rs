@@ -9,12 +9,13 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Frame {
     pub rendered: Buffer,
+    pub screens: shrimply_preview_render_core::MediaScreens,
     pub scope: Option<ScopeFrame>,
     pub width: u32,
     pub height: u32,
     pub scaled_preview: bool,
     pub ebi_sources: Arc<shrimply_visual_core::ebi::inspection::FrameSources>,
-    contains_live_input: bool,
+    pub content: shrimply_preview_render_core::FrameContent,
 }
 
 #[derive(Clone)]
@@ -25,12 +26,17 @@ pub struct ScopeFrame {
 }
 
 impl shrimply_preview_render_core::playback::PreviewFrameCapture for Frame {
-    fn text_capture(&self) -> Option<shrimply_preview_render_core::playback::TextCapture> {
-        if self.contains_live_input {
-            return None;
-        }
+    fn media_screens(&self) -> &shrimply_preview_render_core::MediaScreens {
+        &self.screens
+    }
+
+    fn contains_live_input(&self) -> bool {
+        self.content == shrimply_preview_render_core::FrameContent::Live
+    }
+
+    fn png_capture(&self) -> shrimply_preview_render_core::playback::PngCapture {
         let frame = self.clone();
-        Some(Arc::new(move || frame.png()))
+        Arc::new(move || frame.png())
     }
 }
 
@@ -42,7 +48,7 @@ impl Frame {
                 .as_ref()
                 .filter(|frame| frame.target.as_ref() == target)
                 .map(|frame| (&frame.buffer, frame.size)),
-            None => (!self.scaled_preview).then_some((&self.rendered, [self.width, self.height])),
+            None => Some((&self.rendered, [self.width, self.height])),
         }
     }
 
@@ -62,28 +68,31 @@ impl PendingGpuFrame for PreviewFrame {
     fn completed(&self) -> Result<bool, String> {
         PreviewFrame::completed(self)
     }
-
+    fn wait_timeout(&self, timeout: std::time::Duration) -> Result<bool, String> {
+        PreviewFrame::wait_timeout(self, timeout)
+    }
     fn loading(&self) -> bool {
-        self.rendered.loading
+        shrimply_preview_render_core::MediaScreen::loading(&self.rendered.screens)
     }
-
     fn settled(&self) -> bool {
-        self.rendered.accuracy.settled(self.rendered.loading)
+        self.rendered
+            .accuracy
+            .settled(!self.rendered.screens.is_empty())
     }
-
     fn into_frame(self) -> (Frame, FrameAudioAnalysis) {
-        let rendered = self.rendered;
+        let r = self.rendered;
         (
             Frame {
-                rendered: rendered.buffer,
-                scope: rendered.scope,
-                width: rendered.width,
-                height: rendered.height,
-                scaled_preview: rendered.scaled_preview,
-                ebi_sources: rendered.ebi_sources,
-                contains_live_input: rendered.contains_live_input,
+                rendered: r.buffer,
+                screens: r.screens,
+                scope: r.scope,
+                width: r.width,
+                height: r.height,
+                scaled_preview: r.scaled_preview,
+                ebi_sources: r.ebi_sources,
+                content: r.content,
             },
-            rendered.audio_analysis,
+            r.audio_analysis,
         )
     }
 }
@@ -94,27 +103,21 @@ impl GpuCompositor for Compositor {
     fn scene(&mut self) -> &mut Scene {
         &mut self.scene
     }
-
     fn set_decoder_limit(&mut self, maximum: usize) {
         Compositor::set_decoder_limit(self, maximum);
     }
-
     fn invalidate(&mut self) {
         Compositor::invalidate(self);
     }
-
     fn request_project_frame(&mut self, audio_changed: bool) {
         Compositor::request_project_frame(self, audio_changed);
     }
-
     fn take_manim_updates(&mut self) -> Vec<shrimply_manim_state::Update> {
         Compositor::take_manim_updates(self)
     }
-
     fn poll_deferred(&mut self) -> Result<(), String> {
         self.renderer.retire_native_transfers()
     }
-
     fn schedule_analysis<F: Send + 'static>(
         &self,
         project: &Project,
@@ -122,7 +125,6 @@ impl GpuCompositor for Compositor {
     ) {
         schedule_sam2_analysis(project, channels, crate::Sam2ProxyFrameSource::new);
     }
-
     fn render(
         &mut self,
         project: &Project,
@@ -178,37 +180,22 @@ fn spawn(
     config: RenderResourceConfig,
     observer: Option<PlaybackRenderObserver>,
     wake: Option<Wake>,
-    live_inputs: bool,
+    editable: bool,
     target: Option<CaptureTarget>,
 ) -> (VideoCommandSender, EventReceiver<VideoEvent<Frame>>) {
     let (sender, events, mut channels) = channels(observer, wake);
-    channels.live_inputs = live_inputs;
-    std::thread::spawn(move || run(project, config, channels, target));
+    channels.editable = editable;
+    std::thread::spawn(move || {
+        let mut compositor = match Compositor::new() {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                let _ = channels.event_tx.send(VideoEvent::Error(error));
+                return;
+            }
+        };
+        compositor.set_capture_target(target);
+        let _ = compositor.renderer.warmup();
+        run_gpu_worker(compositor, project, config, channels);
+    });
     (sender, events)
-}
-
-pub fn worker<F: From<Frame> + Send + 'static>(
-    project: Project,
-    config: RenderResourceConfig,
-    channels: VideoWorkerChannels<F>,
-) {
-    run(project, config, channels, None);
-}
-
-fn run<F: From<Frame> + Send + 'static>(
-    project: Project,
-    config: RenderResourceConfig,
-    channels: VideoWorkerChannels<F>,
-    target: Option<CaptureTarget>,
-) {
-    let mut compositor = match Compositor::new() {
-        Ok(compositor) => compositor,
-        Err(error) => {
-            let _ = channels.event_tx.send(VideoEvent::Error(error));
-            return;
-        }
-    };
-    compositor.set_capture_target(target);
-    let _ = compositor.renderer.warmup();
-    run_gpu_worker(compositor, project, config, channels);
 }

@@ -1,107 +1,16 @@
 use super::*;
 
-#[derive(Clone, Copy)]
-pub enum PointerButton {
-    Primary,
-    Middle,
-}
-
-pub enum Event {
-    ContextMenu {
-        point: Vec2,
-        touch: bool,
-    },
-    Touch(Vec<nori::input::TouchChange>),
-    Modifiers(TimelineModifiers),
-    Motion {
-        point: Vec2,
-        modifiers: TimelineModifiers,
-    },
-    RelativeMotion {
-        delta: Vec2,
-    },
-    Press {
-        point: Vec2,
-        button: PointerButton,
-        double: bool,
-        modifiers: TimelineModifiers,
-    },
-    Release {
-        point: Vec2,
-        button: PointerButton,
-        modifiers: TimelineModifiers,
-    },
-    Leave,
-    Scroll(TimelineScrollEvent),
-    Cancel,
-}
-
-pub struct Requests {
-    pub context_menu: Option<(Vec2, bool)>,
-    pub pause_playback: bool,
-    pub track_add: Option<TrackAddMenuRequest>,
-    pub audio_record: Option<TrackRecordingRequest>,
-    pub video_record: Option<TrackRecordingRequest>,
-}
-
-#[derive(Clone, Copy)]
-pub struct PointerState {
-    pub position: Option<Vec2>,
-    pub modifiers: TimelineModifiers,
-    pub capture_requested: bool,
-    pub software_position: Option<Vec2>,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum TouchButtonPhase {
-    Pressed,
-    Released,
-    Cancelled,
-}
-
-pub(super) struct TouchButtonFeedback {
-    serial: u64,
-    pub(super) button: TrackButtonId,
-    bounds: Rect,
-    origin: Vec2,
-    pub(super) phase: TouchButtonPhase,
-}
-
 impl Scene {
-    /// Hosts may replace only touch indication; Rust retains hit testing and actions.
-    pub fn set_native_button_indication(&mut self, native: bool) {
-        self.native_button_indication = native;
+    pub fn pointer_state(&self) -> &nori::input::PointerState<bool> {
+        &self.pointer
     }
 
-    pub fn button_feedback(&self) -> serde_json::Value {
-        self.touch_button_feedback.as_ref().map_or(serde_json::Value::Null, |feedback| {
-            serde_json::json!({
-                "owner": self.button_feedback_owner,
-                "serial": feedback.serial,
-                "bounds": [feedback.bounds.left(), feedback.bounds.top(), feedback.bounds.width(), feedback.bounds.height()],
-                "origin": [feedback.origin.x - feedback.bounds.left(), feedback.origin.y - feedback.bounds.top()],
-                "radius": nori::button::DEFAULT_CORNER_RADIUS,
-                "clip": [0.0, RULER_HEIGHT as f32, self.viewport.width(), (self.viewport.height() - RULER_HEIGHT as f32).max(0.0)],
-                "phase": match feedback.phase {
-                    TouchButtonPhase::Pressed => "pressed",
-                    TouchButtonPhase::Released => "released",
-                    TouchButtonPhase::Cancelled => "cancelled",
-                },
-            })
-        })
+    pub fn capture_requested(&self) -> bool {
+        self.pointer.is_down(PointerButton::Middle) && self.view.drag_mode == DragMode::MiddlePan
     }
 
-    pub fn view(&self) -> TimelineViewState {
-        self.view
-    }
-
-    pub fn pointer_state(&self) -> PointerState {
-        PointerState {
-            position: self.pointer_pos,
-            modifiers: self.modifiers,
-            capture_requested: self.middle_down && self.view.drag_mode == DragMode::MiddlePan,
-            software_position: self.software_cursor.as_ref().map(|cursor| cursor.position),
-        }
+    pub fn software_cursor_position(&self) -> Option<Vec2> {
+        self.touch.software_cursor.as_ref().map(|c| c.position)
     }
 
     pub fn begin_relative_pointer(
@@ -110,22 +19,30 @@ impl Scene {
         cursor: shrimply_components_nori::cursor::SoftwareCursor,
     ) {
         self.media_refresh.redraw.set(true);
-        self.software_cursor = Some(TimelineSoftwareCursor { position, cursor });
+        self.touch.software_cursor = Some(TimelineSoftwareCursor { position, cursor });
     }
 
-    fn relative_motion(&mut self, delta: Vec2) {
-        let Some(cursor) = self.software_cursor.as_mut() else {
+    fn pan_bounds(&self) -> Rect {
+        Rect::from_min_size(
+            vec2(self.view.timeline_x() as f32, 0.0),
+            vec2(
+                timeline_width(self.viewport.width().into(), self.view) as f32,
+                self.viewport.height(),
+            ),
+        )
+    }
+
+    pub fn can_pan_at(&self, point: Vec2) -> bool {
+        let bounds = self.pan_bounds();
+        point.cmpge(bounds.min).all() && point.cmplt(bounds.max).all()
+    }
+
+    pub fn relative_motion(&mut self, delta: Vec2) {
+        self.prepare_input(None);
+        let bounds = self.pan_bounds();
+        let Some(cursor) = self.touch.software_cursor.as_mut() else {
             return;
         };
-        let bounds = Rect::from_min_max(
-            vec2(timeline_x(self.view) as f32, 0.0),
-            vec2(
-                (timeline_x(self.view)
-                    + timeline_width(f64::from(self.viewport.width()), self.view))
-                    as f32,
-                self.viewport.max.y,
-            ),
-        );
         let unwrapped = cursor.position + delta;
         let wrapped = bounds.wrap_point(unwrapped);
         let wrap_offset = wrapped - unwrapped;
@@ -133,119 +50,132 @@ impl Scene {
             self.view.drag_start_x += f64::from(wrap_offset.x);
             self.view.drag_start_y += f64::from(wrap_offset.y);
         }
-        self.pointer_pos = Some(wrapped);
+        self.pointer.position = Some(wrapped);
         cursor.position = wrapped;
+        pointer::on_motion(self, wrapped);
     }
 
     pub fn end_relative_pointer(&mut self) -> Option<Vec2> {
         self.media_refresh.redraw.set(true);
-        self.software_cursor.take().map(|cursor| cursor.position)
+        self.touch.software_cursor.take().map(|c| c.position)
     }
 
-    /// Queue toolkit input for the next update. Native hosts never implement gesture rules.
-    pub fn event(&mut self, event: Event) {
-        self.process_event(event, false);
-    }
-
-    fn process_event(&mut self, event: Event, touch: bool) {
-        self.media_refresh.redraw.set(true);
+    fn prepare_input(&mut self, hover: Option<Vec2>) {
         self.sync_revision();
-        match event {
-            Event::ContextMenu { point, touch } => {
-                self.pointer_cancelled();
-                self.pending_context_menu = self.context_target(point).map(|_| (point, touch));
-            }
-            Event::Touch(changes) => {
-                self.pointer_touch = true;
-                self.touch(&changes);
-            }
-            Event::Modifiers(modifiers) => self.modifiers = modifiers,
-            Event::Motion { point, modifiers } => {
-                self.pointer_pos = Some(point);
-                self.pointer_touch = touch;
-                self.modifiers = modifiers;
-            }
-            Event::RelativeMotion { delta } => self.relative_motion(delta),
-            Event::Press {
-                point,
-                button,
-                double,
-                modifiers,
-            } => {
-                self.modifiers = modifiers;
-                self.pointer_pos = Some(point);
-                self.pointer_press_origin = Some(point);
-                self.pointer_touch = touch;
-                self.pointer_release_pos = None;
-                match button {
-                    PointerButton::Primary => {
-                        self.suppress_double_click_selection = double;
-                        self.primary_pressed = true;
-                        self.primary_down = true;
-                    }
-                    PointerButton::Middle => {
-                        self.middle_pressed = true;
-                        self.middle_down = true;
-                    }
-                }
-            }
-            Event::Release {
-                point,
-                button,
-                modifiers,
-            } => {
-                self.modifiers = modifiers;
-                self.pointer_pos = Some(point);
-                self.pointer_touch = touch;
-                match button {
-                    PointerButton::Primary => {
-                        self.pointer_release_pos = Some(point);
-                        self.primary_released = true;
-                        self.primary_down = false;
-                    }
-                    PointerButton::Middle => {
-                        self.middle_released = true;
-                        self.middle_down = false;
-                    }
-                }
-            }
-            Event::Leave => self.pointer_exited(),
-            Event::Scroll(scroll) => self.pending_scrolls.push(scroll),
-            Event::Cancel => {
-                self.touch_input.cancel();
-                self.cancel_touch_drag();
-            }
+        if hover.is_some_and(|point| f64::from(point.x) >= self.view.timeline_x())
+            && self.preferences.tools.get().cursor != CursorTool::Cut
+            && self.controls.hovered.is_none()
+            && !self.pointer.any_down()
+            && self.view.drag_mode == DragMode::None
+        {
+            self.media_refresh.overlay.set(true);
+        } else {
+            self.media_refresh.redraw.set(true);
         }
     }
 
-    fn touch(&mut self, changes: &[nori::input::TouchChange]) {
+    pub fn pointer_event(&mut self, event: PointerEvent<'_>) {
+        self.pointer_event_from(event, nori_ui::ScrollInput::Wheel);
+    }
+
+    pub fn pointer_event_from(&mut self, event: PointerEvent<'_>, source: nori_ui::ScrollInput) {
+        self.prepare_input(match event {
+            PointerEvent::Hover(input) => Some(input.sample.position),
+            _ => None,
+        });
+        self.dispatch_pointer(event, source);
+    }
+
+    fn dispatch_pointer(&mut self, event: PointerEvent<'_>, source: nori_ui::ScrollInput) {
+        match event {
+            PointerEvent::Hover(input) | PointerEvent::Samples { input, .. } => {
+                let history = match event {
+                    PointerEvent::Samples { samples, .. } => samples,
+                    _ => &[],
+                };
+                self.pointer.move_to(input, history);
+                pointer::on_motion(self, input.sample.position);
+            }
+            PointerEvent::Begin(input) => {
+                let point = input.sample.position;
+                if input.button == PointerButton::Secondary {
+                    self.open_context_menu(point, input.tool == nori::input::PointerTool::Touch);
+                    return;
+                }
+                if input.button == PointerButton::Middle && !self.can_pan_at(point) {
+                    return;
+                }
+                self.pointer
+                    .begin_drag(input, CLICK_DRAG_TOLERANCE, input.click_count == 2);
+                pointer::on_press(self);
+            }
+            PointerEvent::End(input) => {
+                if let Some(drag) = self.pointer.end_drag(input) {
+                    pointer::on_release(self, drag);
+                }
+            }
+            PointerEvent::Leave => {
+                self.pointer.leave();
+                self.pointer_exited();
+            }
+            PointerEvent::Scroll { input, delta, unit } => {
+                pointer::on_scroll(self, input, delta, unit, source)
+            }
+            PointerEvent::Cancel => {
+                self.cancel_contacts();
+                self.cancel_touch_drag();
+            }
+        }
+        // Dispatch player changes only after pointer handlers release the project borrow.
+        if let Some(position) = self.pending.seek.take() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.active_audio_recording.is_some()
+                && position < player_state::snapshot(&self.player).position
+            {
+                player_state::set_playing(&self.player, false);
+                self.finish_audio_recording();
+            }
+            player_state::seek_time(&self.player, position);
+        }
+    }
+
+    fn open_context_menu(&mut self, point: Vec2, touch: bool) {
+        self.pointer_cancelled();
+        self.pending.context_menu = self.context_target(point).map(|_| (point, touch));
+    }
+
+    pub fn touch_active(&self) -> bool {
+        self.touch.input.active()
+    }
+
+    pub fn touch(&mut self, changes: &[nori::input::TouchChange]) {
+        self.prepare_input(None);
+        self.pointer.touch = true;
         use nori::input::{TouchAction, TouchCancelReason};
-        let previous = self.touch_input.single_contact();
-        let actions = self.touch_input.update(changes);
-        if let Some((origin, point)) = self.touch_input.single_contact() {
+        let previous = self.touch.input.single_contact();
+        let actions = self.touch.input.update(changes);
+        if let Some((origin, point)) = self.touch.input.single_contact() {
             if previous.is_none() {
                 let project = self.project.borrow();
-                self.touch_button_feedback =
-                    track_button_at(&project, self.view, origin.x.into(), origin.y.into())
-                        .and_then(|button| {
+                let view = self.presented_view();
+                self.touch.button =
+                    track_button_at(&project, view, origin.x.into(), origin.y.into()).and_then(
+                        |button| {
                             let bounds =
-                                track_controls::track_button_bounds(&project, self.view, button)?;
-                            self.button_feedback_serial = self
-                                .button_feedback_serial
-                                .checked_add(1)
-                                .expect("button feedback serial overflow");
-                            Some(TouchButtonFeedback {
-                                serial: self.button_feedback_serial,
+                                track_controls::track_button_bounds(&project, view, button)?;
+                            Some(TouchButtonState {
                                 button,
                                 bounds,
-                                origin,
-                                phase: TouchButtonPhase::Pressed,
+                                cancelled: false,
                             })
-                        });
+                        },
+                    );
             }
-            if self.touch_button_feedback.as_ref().is_some_and(|feedback| {
-                feedback.phase == TouchButtonPhase::Pressed && !feedback.bounds.contains(point)
-            }) {
+            if self
+                .touch
+                .button
+                .is_some_and(|tb| !tb.cancelled && !tb.bounds.contains(point))
+            {
                 self.pointer_cancelled();
             }
         }
@@ -253,150 +183,129 @@ impl Scene {
             match action {
                 TouchAction::History { redo } => {
                     self.cancel_touch_drag();
-                    player_state::change_history(
+                    shrimply_editor_state::change_history(
                         &self.project,
                         &self.player,
-                        if redo { project::redo } else { project::undo },
+                        &self.selection,
+                        redo,
                     );
                 }
                 TouchAction::Press(point) => {
-                    if self
-                        .touch_button_feedback
-                        .as_ref()
-                        .is_some_and(|feedback| feedback.phase == TouchButtonPhase::Cancelled)
-                    {
+                    if self.touch.button.is_some_and(|tb| tb.cancelled) {
                         continue;
                     }
-                    self.touch_selection = Some(selection_state::snapshot(&self.selection));
                     let player = player_state::snapshot(&self.player);
-                    self.touch_playhead = Some(player.position);
-                    self.touch_playing = Some(player.playing);
-                    self.process_event(
-                        Event::Press {
-                            point,
-                            button: PointerButton::Primary,
-                            double: false,
-                            modifiers: self.modifiers,
-                        },
-                        true,
+                    self.touch.snapshot = Some(TouchSnapshot {
+                        selection: selection_state::snapshot(&self.selection),
+                        playhead: player.position,
+                        playing: player.playing,
+                    });
+                    self.dispatch_pointer(
+                        PointerEvent::Begin(PointerInput::touch(point)),
+                        nori_ui::ScrollInput::Gesture,
                     );
-                    self.update_input();
                 }
                 TouchAction::Move(point) => {
-                    self.process_event(
-                        Event::Motion {
-                            point,
-                            modifiers: self.modifiers,
-                        },
-                        true,
+                    self.dispatch_pointer(
+                        PointerInput::touch(point).event(nori::input::TouchPhase::Move),
+                        nori_ui::ScrollInput::Gesture,
                     );
-                    self.update_input();
                 }
                 TouchAction::Release(point) => {
-                    if self
-                        .touch_button_feedback
-                        .as_ref()
-                        .is_some_and(|feedback| !feedback.bounds.contains(point))
+                    // Buttons require the actual lift inside their bounds, even for a tap.
+                    if let Some(button) = self.touch.button
+                        && changes.iter().any(|change| {
+                            change.phase == nori::input::TouchPhase::End
+                                && !button.bounds.contains(change.point)
+                        })
                     {
                         self.pointer_cancelled();
                     }
-                    if !self
-                        .touch_button_feedback
-                        .as_ref()
-                        .is_some_and(|feedback| feedback.phase == TouchButtonPhase::Cancelled)
-                    {
-                        self.process_event(
-                            Event::Release {
-                                point,
-                                button: PointerButton::Primary,
-                                modifiers: self.modifiers,
-                            },
-                            true,
+                    if !self.touch.button.is_some_and(|tb| tb.cancelled) {
+                        self.dispatch_pointer(
+                            PointerEvent::End(PointerInput::touch(point)),
+                            nori_ui::ScrollInput::Gesture,
                         );
-                        self.update_input();
                     }
-                    if let Some(feedback) = &mut self.touch_button_feedback
-                        && feedback.phase == TouchButtonPhase::Pressed
-                    {
-                        feedback.phase = TouchButtonPhase::Released;
-                    }
+                    self.touch.button = None;
+                    self.pointer.leave();
                     self.pointer_exited();
-                    self.touch_selection = None;
-                    self.touch_playhead = None;
-                    self.touch_playing = None;
+                    self.touch.snapshot = None;
                 }
                 TouchAction::Cancel(reason) => {
-                    // Adding a second finger rolls back the first finger's
-                    // provisional drag, including its playback pause. Native
-                    // cancellation must never resume audio.
-                    let playing = if reason == TouchCancelReason::GestureChange {
-                        self.touch_playing
-                    } else {
-                        None
-                    };
+                    let playing = (reason == TouchCancelReason::GestureChange)
+                        .then_some(self.touch.snapshot.as_ref().map(|s| s.playing))
+                        .flatten();
                     self.cancel_touch_drag();
                     if let Some(playing) = playing {
                         player_state::set_playing(&self.player, playing);
                     }
                 }
-                TouchAction::Transform {
-                    previous_center,
-                    center,
-                    scale,
-                } => {
-                    self.horizontal_scrollbar.cancel_scroll();
-                    self.vertical_scrollbar.cancel_scroll();
-                    let minimum = min_seconds_per_pixel(frame_step_seconds(&self.project.borrow()));
-                    crate::math::touch_transform(
+                TouchAction::Transform(gesture) => self.apply_transform(gesture),
+            }
+        }
+    }
+
+    pub fn transform(&mut self, gesture: nori::input::TransformGesture) {
+        self.prepare_input(None);
+        self.apply_transform(gesture);
+    }
+
+    fn apply_transform(&mut self, gesture: nori::input::TransformGesture) {
+        use nori::input::{TouchPhase, scroll::ScrollEvent};
+        if gesture.phase == TouchPhase::Begin {
+            self.scroll_phase(&ScrollEvent::Begin);
+        }
+        if !gesture.is_noop() {
+            self.cancel_scrollbars();
+            let minimum = min_seconds_per_pixel(frame_step_seconds(&self.project.borrow()));
+            let viewport = self.track_viewport();
+            if viewport.timeline_width > 0.0 {
+                if self.scroll.elastic() && gesture.scale == 1. {
+                    viewport.clamp(&mut self.view, minimum);
+                    self.scroll.pan(
                         &mut self.view,
-                        previous_center,
-                        center,
-                        scale,
-                        minimum,
+                        viewport,
+                        -gesture.pan,
+                        nori_ui::ScrollInput::Gesture,
                     );
-                    self.save_zoom();
+                } else {
+                    self.scroll.cancel_edges();
+                    crate::math::transform_view(&mut self.view, gesture, minimum);
+                    viewport.clamp(&mut self.view, minimum);
                 }
+            }
+        }
+        if gesture.phase.finished() {
+            self.scroll_phase(&ScrollEvent::End {
+                cancelled: gesture.phase == TouchPhase::Cancel,
+            });
+            self.save_zoom();
+        }
+    }
+
+    fn cancel_contacts(&mut self) {
+        for action in self.touch.input.cancel() {
+            if let nori::input::TouchAction::Transform(gesture) = action {
+                self.apply_transform(gesture);
             }
         }
     }
 
     fn cancel_touch_drag(&mut self) {
-        self.pending_pause_playback = false;
-        self.touch_playing = None;
+        self.pending.pause_playback = false;
+        let snapshot = self.touch.snapshot.take();
         let seeking = self.view.drag_mode == DragMode::Seek;
         self.pointer_cancelled();
-        if let Some(snapshot) = self.touch_selection.take() {
-            selection_state::restore(&self.selection, snapshot);
+        if let Some(snapshot) = snapshot {
+            selection_state::restore(&self.selection, snapshot.selection);
+            if seeking {
+                player_state::seek_time(&self.player, snapshot.playhead);
+            }
         }
-        if let Some(position) = self.touch_playhead.take().filter(|_| seeking) {
-            player_state::seek_time(&self.player, position);
-        }
     }
 
-    pub fn draw(&mut self, canvas: &ika::gpu::canvas::Canvas, size: Vec2) {
-        self.draw_frame(
-            canvas,
-            size,
-            Frame {
-                before_seek: None,
-                accent_color: Color::BLUE3,
-                active_audio_recording_key: None,
-                active_video_recording_key: None,
-                live_recording: None,
-                live_video_recording: None,
-            },
-        );
-        self.apply_internal_actions();
-    }
-
-    pub fn is_recording(&self) -> bool {
-        self.active_audio_recording.is_some() || self.active_video_recording.is_some()
-    }
-
-    pub fn toggle_audio_recording(&mut self, key: TrackKey) -> Result<(), String> {
-        self.toggle_audio_recording_at(key, player_state::current_time(&self.player))
-    }
-
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn toggle_audio_recording_at(
         &mut self,
         key: TrackKey,
@@ -422,143 +331,65 @@ impl Scene {
         Ok(())
     }
 
-    pub fn draw_frame(
+    pub fn draw_tracks(
         &mut self,
-        canvas: &ika::gpu::canvas::Canvas,
+        painter: &Painter,
         size: Vec2,
-        mut frame: Frame<'_>,
+        theme: &nori_ui::ResolvedTheme,
+        track_controls_progress: f64,
     ) {
-        self.media_refresh.redraw.set(false);
-        self.suspended = false;
-        self.sync_revision();
+        self.scrollbar_layout = nori_ui::Theme::scrollbar_layout(theme);
         self.viewport = Rect::from_min_size(Vec2::ZERO, size);
-        self.apply_preferences(&preferences::snapshot(&self.preferences));
-        self.update_media();
-        self.track_controls_animating = false;
-        let before_seek = frame.before_seek.take();
-        let chunks = waveform::chunks_per_second(self.project.borrow().fps);
-        let live_recording = self
-            .active_audio_recording
-            .as_ref()
-            .and_then(|recording| recording.draw(chunks));
-        let (active_video_recording_key, live_video_recording) = self.video_recording_draw();
-        frame::draw(
-            self,
-            &TimelinePainter::new(canvas),
-            size,
-            Frame {
-                before_seek: None,
-                accent_color: frame.accent_color,
-                active_audio_recording_key: self
-                    .active_audio_recording
-                    .as_ref()
-                    .map(|recording| recording.key),
-                active_video_recording_key,
-                live_recording: live_recording.as_ref(),
-                live_video_recording,
-            },
-        );
-        self.flush_seek(before_seek);
-        self.finish_pointer_frame();
+        self.view.track_controls_progress = track_controls_progress;
+        self.sync_revision();
+        self.media_refresh.redraw.set(false);
+        self.controls.animating = false;
+        frame::draw(self, painter, theme);
     }
 
-    fn flush_seek(&mut self, before_seek: Option<&mut dyn FnMut(Time)>) {
-        if let Some(position) = self.pending_seek.take() {
-            if self.active_audio_recording.is_some()
-                && position < player_state::snapshot(&self.player).position
-            {
-                player_state::set_playing(&self.player, false);
-                self.finish_audio_recording();
-            }
-            self.stop_video_recording_before_backward_seek(position);
-            if let Some(before_seek) = before_seek {
-                before_seek(position);
-            }
-            player_state::seek_time(&self.player, position);
-        }
-    }
-
-    /// Poll background results without requiring a live graphics context.
-    pub fn update_media(&mut self) -> bool {
-        if self.suspended {
-            return false;
-        }
+    /// Apply worker results and recording edits outside tracked paint, even when hidden.
+    pub fn poll(&mut self, size: Option<Vec2>) -> bool {
         let mut changed = false;
-        if let Some(point) = self.touch_input.poll_long_press() {
-            self.event(Event::ContextMenu { point, touch: true });
+        if let Some(point) = self.touch.input.poll_long_press() {
+            self.prepare_input(None);
+            self.open_context_menu(point, true);
             changed = true;
         }
-        changed |= self.maintain_recording();
-        changed |= self.poll_drop_preview();
-        changed |= self.poll_caption_speech();
-        changed |= self.poll_transcription();
-        changed |= self.performance.updated();
-        changed |= self.sync_waveforms();
-        if self.media_refresh.beats.replace(false) {
-            self.reload_beats();
-            changed = true;
-        }
-        while let Ok((key, update)) = self.beat_updates.try_recv() {
-            audio::beat::apply_update(&mut self.beats, key, update);
-            changed = true;
-        }
-        changed
-    }
-
-    /// Poll jobs even while idle, but retain the last surface until UI state changes.
-    pub fn needs_redraw(&mut self, size: Vec2) -> bool {
-        if self.update_media() {
-            self.media_refresh.redraw.set(true);
-        }
-        self.redraw_pending()
-            || self.viewport.size() != size
-            || (self.waveforms.loading() && self.wake.is_none())
-    }
-
-    /// Detach from a native surface while retaining view state for a later realization.
-    pub fn suspend(&mut self) {
-        self.suspend_capture(false);
-    }
-
-    /// A native capture service can keep recording while its editor surface is detached.
-    pub fn suspend_while_recording(&mut self) {
-        self.suspend_capture(true);
-    }
-
-    fn suspend_capture(&mut self, preserve_recording: bool) {
-        self.touch_input.cancel();
-        self.cancel_touch_drag();
-        if !preserve_recording {
-            self.finish_audio_recording();
-            self.stop_video_recording();
-        }
-        self.suspended = true;
-        self.clear_drop_preview();
-        self.text_drop_preview = None;
-        self.waveforms.cancel();
-        self.beat_cancel.store(true, Ordering::Relaxed);
-        self.beat_updates = mpsc::channel().1;
-        self.media_refresh.beats.set(true);
-    }
-
-    pub fn audio_recording_in_progress(&self) -> bool {
-        self.active_audio_recording.is_some()
-    }
-
-    pub fn maintain_recording(&mut self) -> bool {
-        let mut changed = false;
-        if let Some(recording) = self.active_audio_recording.as_ref() {
-            if player_state::snapshot(&self.player).playing {
-                recording.maintain_duration(&self.player);
-            } else {
-                self.finish_audio_recording();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(recording) = self.active_audio_recording.as_ref() {
+                if player_state::snapshot(&self.player).playing {
+                    recording.maintain_duration(&self.player);
+                } else {
+                    self.finish_audio_recording();
+                    changed = true;
+                }
+            }
+            changed |= self.sync_waveforms();
+            if self.media_refresh.beats.replace(false) {
+                self.beats
+                    .reload(self.project.borrow().clone(), self.wake.clone());
                 changed = true;
             }
+            changed |= self.beats.poll();
         }
-        changed | self.maintain_video_recording()
+        changed |= self.poll_caption_speech();
+        if changed {
+            self.media_refresh.redraw.set(true);
+        }
+        changed |= self.performance.updated();
+        let Some(size) = size else {
+            return changed;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.waveforms.loading() && self.wake.is_none() {
+            return true;
+        }
+        changed || self.overlay_pending() || self.redraw_pending() || self.viewport.size() != size
     }
 
-    pub(super) fn finish_audio_recording(&mut self) {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_audio_recording(&mut self) {
         let Some(recording) = self.active_audio_recording.take() else {
             return;
         };
@@ -570,307 +401,145 @@ impl Scene {
 
     fn sync_revision(&mut self) {
         let revision = player_state::snapshot(&self.player).revision;
-        if self.revision != revision
-            || self.expanded_paths != self.project.borrow().expanded_sequence_paths
-        {
-            let project = self.project.borrow();
-            self.view.track_index_width = crate::paint::math::track_index_width(&project);
-            self.timeline_end = folded_sequence::expanded_timeline_end(&project);
-            self.expanded_paths
-                .clone_from(&project.expanded_sequence_paths);
-        }
         if self.revision != revision {
+            let project = self.project.borrow();
+            let sequence_changed = self.active_sequence != project.active_sequence();
+            if sequence_changed {
+                self.active_sequence = project.active_sequence();
+                self.view = TimelineViewState {
+                    track_controls_progress: self.view.track_controls_progress,
+                    ..Default::default()
+                };
+                self.view.restore_zoom(project.timeline_zoom);
+                self.initial_center = self
+                    .view
+                    .initialized
+                    .then_some(project.cursor_position)
+                    .flatten();
+                self.scroll = Default::default();
+                self.context = Default::default();
+                self.last_playhead_position = None;
+            }
+            self.track_layout = None;
+            self.media_refresh.redraw.set(true);
+            self.view.track_index_width = crate::math::track_index_width(&project);
+            self.timeline_end = timeline_end(&project);
+            drop(project);
+            if sequence_changed {
+                self.clear_drop_preview();
+            }
             self.revision = revision;
-            // An external project edit invalidates the old selection snapshot.
-            self.touch_input.cancel();
-            self.touch_selection = None;
-            self.touch_playhead = None;
-            self.touch_playing = None;
-            self.pointer_cancelled();
+            if sequence_changed || self.view.drag_mode != DragMode::Seek {
+                self.cancel_contacts();
+                self.touch.snapshot = None;
+                self.pointer_cancelled();
+            }
         }
     }
 
-    pub fn animating(&self) -> bool {
-        if !self.external_imports.is_empty() {
+    pub fn tracks_animating(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        // The editor wakes on process completion, including detached timelines.
+        if self.wake.is_none() && !self.external.imports.is_empty() {
             return true;
         }
-        !self.pending_scrolls.is_empty()
-            || self.touch_input.waiting_long_press()
-            || self.track_controls_animating
-            || self.move_preview.animating()
-            || self.controls_animation.is_some()
-            || self.horizontal_scrollbar.animating()
-            || self.vertical_scrollbar.animating()
-            || self.overscroll.is_some_and(|overscroll| {
-                shrimply_components_nori::overshoot_distance(
-                    overscroll.distance,
-                    overscroll.started_at.elapsed(),
-                ) > shrimply_components_nori::OVERSHOOT_VISIBLE_DISTANCE
-            })
+        self.touch.input.waiting_long_press()
+            || self.controls.animating
+            || self.drags.move_preview.animating()
+    }
+
+    fn overlay_pending(&self) -> bool {
+        self.media_refresh.overlay.get()
+            || self.scroll.overscroll.is_some()
+            || self.scroll.horizontal.animating()
+            || self.scroll.vertical.animating()
+            || self
+                .next_redraw()
+                .is_some_and(|at| at <= nori::animation::Instant::now())
+            || !player_state::collaborators(&self.player).is_empty()
     }
 
     pub(super) fn pointer_in_viewport(&self, point: Vec2) -> bool {
         self.viewport.contains(point) && point.cmplt(self.viewport.max).all()
     }
 
-    pub fn cursor_at(&self, point: Vec2) -> TimelineCursor {
-        items::timeline_cursor(
-            &self.project.borrow(),
-            items::CursorState {
-                view: self.view,
-                drag_mode: self.view.drag_mode,
-                resize_edge: self.resize_drag.as_ref().map(|resize| resize.edge),
-                folded_drag: self.folded_drag.as_ref().map(|drag| drag.kind),
-                item_transition_drag: self.transition_drag.is_some(),
-                clip_transition_center_drag: self
-                    .clip_transition_drag
-                    .as_ref()
-                    .map(|drag| drag.center_resize),
-            },
-            point.x.into(),
-            point.y.into(),
-        )
-    }
-
-    pub fn pointer_cursor(&self) -> TimelineCursor {
-        self.pointer_pos
-            .map_or(TimelineCursor::Default, |point| self.cursor_at(point))
-    }
-
-    pub fn pointer_moved(&mut self, point: Vec2) {
-        self.pointer_pos = Some(point);
-        self.update_input();
-    }
-
-    pub fn pointer_exited(&mut self) {
-        self.media_refresh.redraw.set(true);
-        self.pointer_pos = None;
-        self.cut_preview = None;
-        if let Some(id) = self.hovered_track_button.take() {
-            self.track_buttons
-                .entry(id)
-                .or_default()
-                .event(nori::button::Event::PointerLeft);
+    pub fn cursor_at(&self, point: Vec2) -> Cursor {
+        match self.view.drag_mode {
+            DragMode::ResizeItem | DragMode::Cue => Cursor::ResizeHorizontal,
+            DragMode::Transition => {
+                let transition = &self.drags.transition;
+                if transition.clip.as_ref().is_some_and(|d| d.center_resize) {
+                    Cursor::ResizeHorizontal
+                } else if transition.item.is_some() || transition.clip.is_some() {
+                    Cursor::Crosshair
+                } else {
+                    Cursor::Default
+                }
+            }
+            DragMode::None => items::timeline_cursor(
+                &self.project.borrow(),
+                self.presented_view(),
+                point.x.into(),
+                point.y.into(),
+            ),
+            _ => Cursor::Default,
         }
     }
 
-    pub fn pointer_cancelled(&mut self) {
+    fn pointer_exited(&mut self) {
         self.media_refresh.redraw.set(true);
-        self.pointer_pos = None;
-        if let Some(feedback) = &mut self.touch_button_feedback
-            && feedback.phase == TouchButtonPhase::Pressed
-        {
-            feedback.phase = TouchButtonPhase::Cancelled;
+        self.drags.cut_preview = None;
+        if let Some(id) = self.controls.hovered.take() {
+            self.controls
+                .button_event(id, nori::button::Event::PointerLeft);
         }
-        self.pending_seek = None;
+    }
+
+    pub(super) fn pointer_cancelled(&mut self) {
+        self.media_refresh.redraw.set(true);
+        self.pointer.cancel();
+        if let Some(tb) = &mut self.touch.button {
+            tb.cancelled = true;
+        }
+        self.pending.seek = None;
         if self.view.drag_mode == DragMode::Seek {
             player_state::set_scrubbing(&self.player, false);
         }
-        self.horizontal_scrollbar.end_drag();
-        self.vertical_scrollbar.end_drag();
-        self.horizontal_scrollbar.cancel_scroll();
-        self.vertical_scrollbar.cancel_scroll();
-        for id in [
-            self.pressed_track_button.take(),
-            self.hovered_track_button.take(),
-        ]
-        .into_iter()
-        .flatten()
+        self.scroll.horizontal.end_drag();
+        self.scroll.vertical.end_drag();
+        self.cancel_scrollbars();
+        for id in [self.controls.pressed.take(), self.controls.hovered.take()]
+            .into_iter()
+            .flatten()
         {
-            self.track_buttons
-                .entry(id)
-                .or_default()
-                .event(nori::button::Event::Cancelled);
+            self.controls
+                .button_event(id, nori::button::Event::Cancelled);
         }
-        self.pressed_track_selection = None;
-        self.dragged_group = None;
-        self.folded_drag = None;
-        self.move_preview.clear();
-        self.resize_drag = None;
-        self.transition_drag = None;
-        self.clip_transition_drag = None;
-        self.cut_preview = None;
-        self.view.selection = None;
+        self.controls.pressed_selection = None;
+        self.clear_active_drags();
         self.view.drag_mode = DragMode::None;
         self.view.drag_moved = false;
-        self.primary_down = false;
-        self.middle_down = false;
-        self.suppress_double_click_selection = false;
-        self.finish_pointer_frame();
     }
 
-    pub fn double_click_down(&mut self, point: Vec2, toggle: bool, extend: bool) {
-        self.pointer_down_with_count(point, toggle, extend, true);
-    }
-
-    pub fn pointer_down(&mut self, point: Vec2, toggle: bool, extend: bool) {
-        self.pointer_down_with_count(point, toggle, extend, false);
-    }
-
-    fn pointer_down_with_count(&mut self, point: Vec2, toggle: bool, extend: bool, double: bool) {
-        self.pointer_cancelled();
-        self.event(Event::Press {
-            point,
-            button: PointerButton::Primary,
-            double,
-            modifiers: TimelineModifiers {
-                ctrl: toggle,
-                shift: extend,
-            },
-        });
-        self.update_input();
-        self.apply_internal_actions();
-    }
-
-    pub fn pointer_dragged(&mut self, point: Vec2, toggle: bool, extend: bool) {
-        self.event(Event::Motion {
-            point,
-            modifiers: TimelineModifiers {
-                ctrl: toggle,
-                shift: extend,
-            },
-        });
-        self.update_input();
-    }
-
-    pub fn pointer_up(
-        &mut self,
-        point: Vec2,
-        toggle: bool,
-        extend: bool,
-    ) -> Result<Option<TrackButtonId>, String> {
-        self.event(Event::Release {
-            point,
-            button: PointerButton::Primary,
-            modifiers: TimelineModifiers {
-                ctrl: toggle,
-                shift: extend,
-            },
-        });
-        self.update_input();
-        self.apply_internal_actions();
-        Ok(self
-            .pending_track_add_menu
-            .take()
-            .map(|request| (request.key, TrackLabelAction::Add))
-            .or_else(|| {
-                self.pending_audio_record
-                    .take()
-                    .map(|request| (request.key, TrackLabelAction::AudioRecord))
-            })
-            .or_else(|| {
-                self.pending_video_record
-                    .take()
-                    .map(|request| (request.key, TrackLabelAction::VideoRecord))
-            }))
-    }
-
-    fn apply_internal_actions(&mut self) {
-        self.flush_seek(None);
-        if std::mem::take(&mut self.pending_pause_playback) {
+    pub fn take_requests(&mut self) -> Requests {
+        if std::mem::take(&mut self.pending.pause_playback) {
             player_state::set_playing(&self.player, false);
         }
-        if let Some(key) = self.pending_track_toggle.take() {
+        if let Some(key) = self.pending.track_toggle.take() {
             let mut project = self.project.borrow_mut();
             if track_controls::toggle_track_enabled(&mut project, key) {
                 project::commit_edit(&project, "toggle-track-enabled");
-                let change = ProjectChange {
-                    duration: Some(project.duration()),
-                    audio: key.kind == TrackKind::Audio,
-                    video: key.kind == TrackKind::Video,
-                    captions: key.kind == TrackKind::Caption,
-                    inspector: true,
-                    ..Default::default()
-                };
+                let change =
+                    project_change_for_kinds(Some(project.duration()), [key.kind], true, false);
                 drop(project);
                 player_state::refresh_project(&self.player, change);
             }
         }
-        if let Some(path) = self.pending_sequence_toggle.take() {
-            folded_sequence::toggle_sequence(&self.project, &self.selection, path);
+        if let Some((id, cursor)) = self.pending.open_sequence.take()
+            && let Err(error) = self.navigate_sequence_at(Some(id), cursor)
+        {
+            self.pending_errors.push_back(error);
         }
-    }
-
-    /// Apply completed shared edits and return only operations requiring a native service.
-    pub fn take_requests(&mut self) -> Requests {
-        let pause_playback = std::mem::take(&mut self.pending_pause_playback);
-        self.apply_internal_actions();
-        Requests {
-            context_menu: self.pending_context_menu.take(),
-            pause_playback,
-            track_add: self.pending_track_add_menu.take(),
-            audio_record: self.pending_audio_record.take(),
-            video_record: self.pending_video_record.take(),
-        }
-    }
-
-    pub(super) fn update_input(&mut self) {
-        self.media_refresh.redraw.set(true);
-        self.sync_revision();
-        self.apply_preferences(&preferences::snapshot(&self.preferences));
-        let project = self.project.clone();
-        let player = self.player.clone();
-        let selection = self.selection.clone();
-        let (duration, step, track_height) = {
-            let project = project.borrow();
-            let player = player_state::snapshot(&player);
-            let virtual_tracks = drawing::active_virtual_tracks(
-                self.dragged_group.as_ref(),
-                self.import_preview.as_ref(),
-            );
-            (
-                self.timeline_end
-                    .max(player.duration)
-                    .max(player.position)
-                    .max(Time::from_seconds(1))
-                    .as_secs_f64(),
-                frame_step_seconds(&project),
-                timeline_track_content_height(&project, &virtual_tracks),
-            )
-        };
-        let width = f64::from(self.viewport.width());
-        let height = f64::from(self.viewport.height());
-        pointer::handle_timeline_input(
-            &project,
-            &player,
-            &selection,
-            self,
-            width,
-            timeline_width(width, self.view),
-            height,
-            track_height,
-            duration,
-            step,
-        );
-        self.finish_pointer_frame();
-    }
-
-    /// Queue scroll input for the next frame. Deltas use native input units and content
-    /// motion coordinates; wheel direction is translated by the host.
-    pub fn scroll(&mut self, point: Vec2, delta: Vec2, zoom: bool, input: TimelineScrollInput) {
-        self.pointer_pos = Some(point);
-        self.pending_scrolls.push(TimelineScrollEvent {
-            delta: -delta,
-            ctrl: zoom,
-            pointer: Some(point),
-            input,
-        });
-    }
-
-    pub fn magnify(&mut self, point: Vec2, magnification: f64) {
-        if f64::from(point.x) < timeline_x(self.view) {
-            return;
-        }
-        self.media_refresh.redraw.set(true);
-        self.horizontal_scrollbar.cancel_scroll();
-        self.vertical_scrollbar.cancel_scroll();
-        let minimum = min_seconds_per_pixel(frame_step_seconds(&self.project.borrow()));
-        crate::math::zoom_at_x(
-            &mut self.view,
-            point.x.into(),
-            crate::math::pinch_zoom_factor(magnification),
-            minimum,
-        );
-        self.save_zoom();
+        std::mem::take(&mut self.pending)
     }
 }

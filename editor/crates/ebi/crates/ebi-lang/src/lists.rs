@@ -1,9 +1,9 @@
 //! Typed value edits. Timing is applied by the shared function-call effect mechanism.
 use crate::{
     native::Context,
-    prelude::{Builtin, Execution, Parameter},
+    prelude::{Builtin, parameter},
 };
-use ebi_core::{List, ListEdit, ListEditResult, Span, Type, Unit, Value};
+use ebi_core::{List, ListEdit, ListEditResult, Span, Type, Value, args::Args};
 
 // imbl's configured vector chunks contain at most 64 entries (4 with its
 // small-chunks feature). Charge a conservative copied-path bound, not all
@@ -96,28 +96,29 @@ pub(crate) fn edit_names() -> impl Iterator<Item = &'static str> {
 
 pub(crate) fn register(builtins: &mut Vec<Builtin>) {
     for &(operation, documentation, arguments) in EDITS {
-        builtins.push(Builtin {
-            name: operation,
-            documentation,
-            parameters: arguments
-                .iter()
-                .map(|name| Parameter {
-                    name,
-                    ty: if name.ends_with("index") {
-                        Type::Numeric(Unit::Number)
-                    } else {
-                        Type::Unknown
-                    },
-                    required: !(operation == "pop" && *name == "index"),
-                })
-                .collect(),
-            result: Type::Unknown,
-            state_effect: false,
-            timing: Default::default(),
-            content: Default::default(),
-            execute: Execution::Collection(execute),
-            check,
-        });
+        builtins.push(
+            Builtin::new(
+                operation,
+                documentation,
+                arguments
+                    .iter()
+                    .map(|&name| {
+                        parameter(
+                            name,
+                            if name.ends_with("index") {
+                                Type::number()
+                            } else {
+                                Type::Unknown
+                            },
+                            !(operation == "pop" && name == "index"),
+                        )
+                    })
+                    .collect(),
+                Type::Unknown,
+                crate::prelude::Execution::Collection(execute),
+            )
+            .with_check(check),
+        );
     }
 }
 
@@ -160,25 +161,21 @@ fn check(builtin: &Builtin, actuals: &[Type]) -> Result<Type, String> {
 
 pub(crate) fn execute(
     name: &str,
-    args: &imbl::OrdMap<String, Value>,
+    args: &crate::prelude::ArgMap,
     context: Context<'_>,
 ) -> Result<Value, String> {
-    let Some(Value::List(items)) = args.get("items") else {
+    let a = Args::new(args);
+    let Some(Value::List(items)) = a.get("items") else {
         return Err(format!("{name}: items must be a List<T>"));
     };
-    let index = |parameter: &str| -> Result<usize, String> {
-        args.get(parameter)
-            .ok_or_else(|| format!("{name}: missing '{parameter}'"))?
-            .number()
-            .and_then(ebi_core::Number::usize)
-            .map_err(|reason| {
-                format!("{name}: {parameter} must be a nonnegative integer; {reason}")
-            })
+    let index = |p: &str| {
+        a.usize(p)
+            .map_err(|reason| format!("{name}: {p} must be a nonnegative integer; {reason}"))
     };
     let value = || {
-        args.get("value")
+        a.req("value")
             .cloned()
-            .ok_or_else(|| format!("{name}: missing 'value'"))
+            .map_err(|_| format!("{name}: missing 'value'"))
     };
     if matches!(name, "pop" | "popleft") && items.is_empty() {
         return Err(format!(
@@ -220,19 +217,11 @@ pub(crate) fn execute(
             context.limits.data.max_values
         ));
     }
-    let (mut budget_bytes, mut budget_items) = (
-        context.limits.data.max_bytes,
-        context.limits.data.max_values,
-    );
+    let (mut budget_bytes, mut budget_items) = context.value_budget();
     if let Some(value) = edit.added() {
         ebi_core::validate_value(&edit.output().element_type, value)
             .map_err(|reason| format!("{name}: inserted value is invalid: {reason}"))?;
-        ebi_core::value_budget::charge(
-            value,
-            &mut budget_bytes,
-            &mut budget_items,
-            context.limits.data.max_depth,
-        )?;
+        context.charge_value(value, &mut budget_bytes, &mut budget_items)?;
     }
     let cow_bytes = if edit.changed() {
         copied_path_bytes(edit.output().len(), if edit.moved() { 4 } else { 2 })?

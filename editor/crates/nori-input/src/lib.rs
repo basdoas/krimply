@@ -1,177 +1,119 @@
-//! Input dispatch shared by native window events and UI automation.
+//! Shared input events and gesture state. Headless providers need no window host.
 
-use panko_geometry::Vec2;
-use std::time::{Duration, Instant};
+use panko_geometry::{Rect, Vec2};
+use web_time::Instant;
 
-pub struct AutoScroll {
-    origin: Vec2,
-    last: Instant,
+#[cfg(feature = "dispatch")]
+mod dispatch;
+#[cfg(feature = "dispatch")]
+pub use dispatch::*;
+pub mod drag;
+mod math;
+pub mod pointer;
+#[cfg(feature = "dispatch")]
+pub mod scroll;
+pub mod shortcut;
+mod slider;
+mod touch;
+
+pub use math::{Slider, SliderDrag, touch_dragged};
+pub use pointer::{
+    Cursor, CursorUpdate, PointerButton, PointerDrag, PointerEvent, PointerInput, PointerSample,
+    PointerState, PointerTool, ScrollUnit,
+};
+pub use slider::SliderMove;
+pub use touch::*;
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(default))]
+pub struct Modifiers {
+    pub shift: bool,
+    #[cfg_attr(feature = "serde", serde(rename = "control"))]
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
 }
 
-impl AutoScroll {
-    pub fn new(origin: Vec2, now: Instant) -> Self {
-        Self { origin, last: now }
+impl Modifiers {
+    /// The platform shortcut modifier. Keep raw Control available for tool gestures.
+    pub fn primary(self) -> bool {
+        if shortcut::ShortcutStyle::CURRENT == shortcut::ShortcutStyle::Apple {
+            self.meta
+        } else {
+            self.ctrl
+        }
     }
 
-    pub fn origin(&self) -> Vec2 {
-        self.origin
-    }
-
-    pub fn advance(&mut self, position: Option<Vec2>, now: Instant) -> Vec2 {
-        let elapsed = now
-            .saturating_duration_since(self.last)
-            .min(Duration::from_millis(50));
-        self.last = now;
-        let delta = position.map_or(Vec2::ZERO, |position| position - self.origin);
-        let velocity = |distance: f32| {
-            let outside = (distance.abs() - 8.0).max(0.0);
-            distance.signum() * (outside * (4.0 + outside * 0.06)).min(1800.0)
-        };
-        Vec2::new(velocity(delta.x), velocity(delta.y)) * elapsed.as_secs_f32()
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum ControlEvent<A> {
-    Press(Vec2),
-    Release(Vec2),
-    Cancel,
-    FocusNext { reverse: bool },
-    Activate(A),
-}
-
-#[derive(Clone, Copy)]
-pub enum Dispatch<A> {
-    Ignored,
-    Handled,
-    Activate(A),
-}
-
-use panko_geometry::Rect;
-
-#[derive(Clone, Copy, Default)]
-pub struct Pointer {
-    pub position: Option<Vec2>,
-    pub pressed: bool,
-}
-
-pub struct Target<A> {
-    pub bounds: Rect,
-    pub action: A,
-    pub label: String,
-    pub selected: bool,
-    pub disabled: bool,
-}
-
-pub struct Dispatcher<A> {
-    focused: Option<A>,
-    captured: Option<A>,
-}
-
-impl<A> Default for Dispatcher<A> {
-    fn default() -> Self {
-        Self {
-            focused: None,
-            captured: None,
+    pub fn secondary(&self) -> bool {
+        if shortcut::ShortcutStyle::CURRENT == shortcut::ShortcutStyle::Apple {
+            self.ctrl
+        } else {
+            self.meta
         }
     }
 }
 
-impl<A: Copy + Eq> Dispatcher<A> {
-    pub fn focus(&mut self, action: Option<A>) {
-        self.focused = action;
-    }
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum Key {
+    Character(char),
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+    ArrowDown,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Function(u8),
+    Backspace,
+    Delete,
+    Escape,
+    BrowserBack,
+    Enter,
+    Space,
+    Tab,
+    Control,
+    Shift,
+    Alt,
+    #[default]
+    Unknown,
+}
 
-    pub fn focused(&self) -> Option<A> {
-        self.focused
-    }
-
-    pub fn captured(&self) -> Option<A> {
-        self.captured
-    }
-
-    fn target_at(targets: &[Target<A>], position: Vec2) -> Option<&Target<A>> {
-        targets
-            .iter()
-            .rev()
-            .find(|target| target.bounds.contains(position))
-    }
-
-    pub fn hit(targets: &[Target<A>], position: Vec2) -> Option<A> {
-        Self::target_at(targets, position)
-            .filter(|target| !target.disabled)
-            .map(|target| target.action)
-    }
-
-    pub fn reconcile(&mut self, targets: &[Target<A>]) {
-        let enabled = |action| {
-            targets
-                .iter()
-                .any(|target| target.action == action && !target.disabled)
-        };
-        self.focused = self.focused.filter(|&action| enabled(action));
-        self.captured = self.captured.filter(|&action| enabled(action));
-    }
-
-    pub fn dispatch(&mut self, event: ControlEvent<A>, targets: &[Target<A>]) -> Dispatch<A> {
-        match event {
-            ControlEvent::Press(position) => {
-                self.focused = None;
-                let target = Self::target_at(targets, position);
-                self.captured = target
-                    .filter(|target| !target.disabled)
-                    .map(|target| target.action);
-                if target.is_some() {
-                    Dispatch::Handled
-                } else {
-                    Dispatch::Ignored
-                }
-            }
-            ControlEvent::Release(position) => match self.captured.take() {
-                Some(action) if Self::hit(targets, position) == Some(action) => {
-                    Dispatch::Activate(action)
-                }
-                Some(_) => Dispatch::Handled,
-                None => Dispatch::Ignored,
-            },
-            ControlEvent::Cancel => {
-                self.captured = None;
-                Dispatch::Handled
-            }
-            ControlEvent::FocusNext { reverse } => {
-                let available = targets
-                    .iter()
-                    .filter(|target| !target.disabled)
-                    .map(|target| target.action);
-                self.focused = if reverse {
-                    next(available.rev(), self.focused)
-                } else {
-                    next(available, self.focused)
-                };
-                Dispatch::Handled
-            }
-            ControlEvent::Activate(action) => {
-                if targets
-                    .iter()
-                    .any(|target| target.action == action && !target.disabled)
-                {
-                    Dispatch::Activate(action)
-                } else {
-                    Dispatch::Ignored
-                }
-            }
+impl Key {
+    pub fn character(text: &str) -> Self {
+        let mut chars = text.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => Self::Character(c),
+            _ => Self::Unknown,
         }
     }
 }
 
-fn next<A: Copy + Eq>(mut available: impl Iterator<Item = A>, focused: Option<A>) -> Option<A> {
-    let first = available.next()?;
-    match focused {
-        Some(action) if action == first => available.next().or(Some(first)),
-        Some(action) => {
-            available.find(|&value| value == action);
-            available.next().or(Some(first))
-        }
-        None => Some(first),
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KeyState {
+    #[default]
+    Pressed,
+    Released,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KeyboardEvent {
+    pub key: Key,
+    pub physical_digit: Option<u8>,
+    pub state: KeyState,
+    pub repeat: bool,
+    pub modifiers: Modifiers,
+}
+
+pub enum Event<'a> {
+    Pointer(PointerEvent<'a>),
+    Keyboard(KeyboardEvent),
+    Touch(&'a [TouchChange]),
+    Transform(TransformGesture),
+}
+
+impl<'a> From<PointerEvent<'a>> for Event<'a> {
+    fn from(event: PointerEvent<'a>) -> Self {
+        Self::Pointer(event)
     }
 }

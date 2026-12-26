@@ -1,329 +1,120 @@
 use std::{any::Any, cell::RefCell, collections::HashMap};
 
 use panko::Vec2;
+use shrimply_paint_edit_nori::PaintTools;
 use shrimply_preview_provider_nori::{
-    PreviewBuilder, PreviewContext, PreviewExtensionKey, PreviewItemGeometry, PreviewTarget,
+    PointerEvent, PreviewBuilder, PreviewCanvas, PreviewContext, PreviewEditSink,
+    PreviewItemGeometry, PreviewProvider, PreviewRefresh, PreviewResponse, PreviewTarget,
     PreviewViewport, Rect, SnapScene,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use shrimply_project_document::project::TrackedCameraPreview;
 use shrimply_project_document::project::{
-    ItemAddress, PreviewGuides, Project, Time, TrackedCameraPreview, VideoItemContent,
+    CanvasSize, ItemAddress, PreviewInputs, Project, Time, VideoItem, VideoItemContent,
 };
-use shrimply_project_evaluation::{TransformExpressionCache, VisualEvaluation};
-use shrimply_property_model::timeline_value::{TimelineExpressionValue, TimelineValue};
+use shrimply_project_evaluation::{FrameAudioAnalysis, TransformExpressionCache, VisualEvaluation};
+use shrimply_property_model::timeline_value::{TimelineValue, TimelineValueType};
+use uuid::Uuid;
 
-#[derive(Clone, Copy)]
-pub struct SnapPreparation<'a> {
-    pub audio_analysis: &'a shrimply_project_evaluation::FrameAudioAnalysis,
-    pub expression_cache: &'a RefCell<TransformExpressionCache>,
-    pub extensions: &'a HashMap<PreviewExtensionKey, Box<dyn Any>>,
-    pub guides: Option<&'a PreviewGuides>,
-    pub radius_px: f32,
-}
-
-#[derive(Clone, Copy)]
-pub struct GeometryPreparation<'a> {
-    pub audio_analysis: &'a shrimply_project_evaluation::FrameAudioAnalysis,
-    pub expression_cache: &'a RefCell<TransformExpressionCache>,
-    pub viewport: PreviewViewport,
-    pub extensions: Option<&'a HashMap<PreviewExtensionKey, Box<dyn Any>>>,
-}
-
-pub struct PreparedGeometry {
+pub(crate) struct PreparedData {
+    pub item: ItemAddress,
+    pub target: PreviewTarget,
+    pub project_revision: u64,
     pub evaluation: VisualEvaluation,
     pub keyframe_time: Time,
     pub geometry: PreviewItemGeometry,
-    pub source_bounds: HashMap<uuid::Uuid, Rect>,
-    pub tracked_camera: Option<TrackedCameraPreview>,
-    pub item_id: uuid::Uuid,
+    pub source_bounds: HashMap<Uuid, Rect>,
+    pub timeline_position: Time,
+    pub viewport: PreviewViewport,
+    pub snap_scene: Option<SnapScene>,
+    pub deferred_refresh: PreviewRefresh,
+    pub audio_analysis: FrameAudioAnalysis,
 }
 
-impl PreparedGeometry {
-    pub fn context<'a>(
+impl PreparedData {
+    fn context<'a>(
         &'a self,
-        position: Time,
         expression_cache: &'a RefCell<TransformExpressionCache>,
-        viewport: PreviewViewport,
-    ) -> BuildContext<'a> {
-        BuildContext::new(
-            &self.evaluation,
-            position,
+    ) -> EvalContext<'a> {
+        EvalContext {
+            evaluation: &self.evaluation,
+            timeline_position: self.timeline_position,
             expression_cache,
-            viewport,
-            &self.source_bounds,
-            self.item_id,
-        )
-        .geometry(self.geometry)
-        .tracked_camera(self.tracked_camera.as_ref())
-    }
-}
-
-pub fn prepare_geometry(
-    project: &Project,
-    address: &ItemAddress,
-    position: Time,
-    preparation: GeometryPreparation<'_>,
-) -> Option<PreparedGeometry> {
-    let GeometryPreparation {
-        audio_analysis,
-        expression_cache,
-        viewport,
-        extensions,
-    } = preparation;
-    let item = project.video_item(address)?;
-    let sequence_position =
-        project.visual_sequence_sample_position(address.sequence_path(), position)?;
-    let keyframe_time = project.keyframe_time(address, position)?;
-    let evaluation = VisualEvaluation::for_item_with_audio(
-        project,
-        item,
-        item.playback_sample_time(sequence_position),
-        audio_analysis,
-    );
-    let mut source_bounds = HashMap::from([(item.id, item_source_bounds(project, item))]);
-    update_text_source_bounds(&mut source_bounds, item, &evaluation, expression_cache);
-    let tracked_camera = item
-        .tracking_camera_source()
-        .filter(|source| {
-            source.track_id != address.track_id()
-                && project
-                    .video_tracks_for_path(address.sequence_path())
-                    .into_iter()
-                    .flatten()
-                    .any(|track| track.id == source.track_id)
-        })
-        .and_then(|source| sample_camera(item.id, source, evaluation.local_time()));
-    let context = BuildContext::new(
-        &evaluation,
-        position,
-        expression_cache,
-        viewport,
-        &source_bounds,
-        item.id,
-    )
-    .tracked_camera(tracked_camera.as_ref())
-    .extensions(extensions);
-    let geometry = item.preview_geometry(&context)?;
-    Some(PreparedGeometry {
-        evaluation,
-        keyframe_time,
-        geometry,
-        source_bounds,
-        tracked_camera,
-        item_id: item.id,
-    })
-}
-
-pub fn prepare_snap_scene(
-    project: &Project,
-    selected: &ItemAddress,
-    position: Time,
-    viewport: PreviewViewport,
-    source_bounds: &mut HashMap<uuid::Uuid, Rect>,
-    preparation: SnapPreparation<'_>,
-) -> SnapScene {
-    let mut scene = SnapScene::new(viewport, preparation.radius_px);
-    if let Some(guides) = preparation.guides {
-        scene.add_guides(&guides.vertical, &guides.horizontal);
-    }
-    let Some(tracks) = project.video_tracks_for_path(selected.sequence_path()) else {
-        return scene;
-    };
-    let Some(sequence_position) =
-        project.visual_sequence_sample_position(selected.sequence_path(), position)
-    else {
-        return scene;
-    };
-    for track in tracks.iter().filter(|track| track.enabled) {
-        for item in &track.items {
-            let address = ItemAddress::Video {
-                sequence_path: selected.sequence_path().to_vec(),
-                track_id: track.id,
-                item_id: item.id,
-            };
-            if &address == selected {
-                continue;
-            }
-            if sequence_position < item.start || sequence_position >= item.end {
-                continue;
-            }
-            let evaluation = VisualEvaluation::for_item_with_audio(
-                project,
-                item,
-                item.playback_sample_time(sequence_position),
-                preparation.audio_analysis,
-            );
-            if !shrimply_project_evaluation::resolve_bool(
-                &item.visibility,
-                &evaluation,
-                &mut preparation.expression_cache.borrow_mut(),
-            ) {
-                continue;
-            }
-            source_bounds
-                .entry(item.id)
-                .or_insert_with(|| item_source_bounds(project, item));
-            update_text_source_bounds(
-                source_bounds,
-                item,
-                &evaluation,
-                preparation.expression_cache,
-            );
-            let context = BuildContext::new(
-                &evaluation,
-                position,
-                preparation.expression_cache,
-                viewport,
-                source_bounds,
-                item.id,
-            )
-            .extensions(Some(preparation.extensions));
-            scene.add_provider(item, &context);
+            viewport: self.viewport,
+            source_bounds: &self.source_bounds,
+            item_id: self.item.item_id(),
+            extras: EvalExtras {
+                geometry: Some(self.geometry),
+                snap_scene: self.snap_scene.as_ref(),
+                override_bounds: None,
+            },
         }
     }
-    scene
+}
+
+pub(crate) struct PreparedProvider {
+    pub data: PreparedData,
+    pub provider: Box<dyn PreviewProvider>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct EvalExtras<'a> {
+    geometry: Option<PreviewItemGeometry>,
+    override_bounds: Option<(Uuid, Rect)>,
+    snap_scene: Option<&'a SnapScene>,
 }
 
 #[derive(Clone, Copy)]
-pub struct BuildContext<'a> {
+pub(crate) struct EvalContext<'a> {
     evaluation: &'a VisualEvaluation,
     timeline_position: Time,
     expression_cache: &'a RefCell<TransformExpressionCache>,
     viewport: PreviewViewport,
-    geometry: Option<PreviewItemGeometry>,
-    source_bounds: &'a HashMap<uuid::Uuid, Rect>,
-    snap_scene: Option<&'a SnapScene>,
-    tracked_camera: Option<&'a TrackedCameraPreview>,
-    extensions: Option<&'a HashMap<PreviewExtensionKey, Box<dyn Any>>>,
-    item_id: uuid::Uuid,
+    source_bounds: &'a HashMap<Uuid, Rect>,
+    item_id: Uuid,
+    extras: EvalExtras<'a>,
 }
 
-impl<'a> BuildContext<'a> {
-    pub fn new(
-        evaluation: &'a VisualEvaluation,
-        timeline_position: Time,
-        expression_cache: &'a RefCell<TransformExpressionCache>,
-        viewport: PreviewViewport,
-        source_bounds: &'a HashMap<uuid::Uuid, Rect>,
-        item_id: uuid::Uuid,
-    ) -> Self {
-        Self {
-            evaluation,
-            timeline_position,
-            expression_cache,
-            viewport,
-            geometry: None,
-            source_bounds,
-            snap_scene: None,
-            tracked_camera: None,
-            extensions: None,
-            item_id,
-        }
-    }
-
-    pub fn geometry(mut self, geometry: PreviewItemGeometry) -> Self {
-        self.geometry = Some(geometry);
-        self
-    }
-
-    pub fn snapping(mut self, snap_scene: Option<&'a SnapScene>) -> Self {
-        self.snap_scene = snap_scene;
-        self
-    }
-
-    pub fn tracked_camera(mut self, tracked_camera: Option<&'a TrackedCameraPreview>) -> Self {
-        self.tracked_camera = tracked_camera;
-        self
-    }
-
-    pub fn extensions(
-        mut self,
-        extensions: Option<&'a HashMap<PreviewExtensionKey, Box<dyn Any>>>,
-    ) -> Self {
-        self.extensions = extensions;
-        self
-    }
-
-    pub fn evaluation(&self) -> &'a VisualEvaluation {
-        self.evaluation
-    }
-
-    pub fn expression_cache(&self) -> &'a RefCell<TransformExpressionCache> {
-        self.expression_cache
-    }
-
-    pub fn source_bounds(&self) -> &'a HashMap<uuid::Uuid, Rect> {
-        self.source_bounds
-    }
-
-    pub fn with_source_bounds<'b>(
-        self,
-        source_bounds: &'b HashMap<uuid::Uuid, Rect>,
-    ) -> BuildContext<'b>
-    where
-        'a: 'b,
-    {
-        BuildContext {
-            evaluation: self.evaluation,
-            timeline_position: self.timeline_position,
-            expression_cache: self.expression_cache,
-            viewport: self.viewport,
-            geometry: self.geometry,
-            source_bounds,
-            snap_scene: self.snap_scene,
-            tracked_camera: self.tracked_camera,
-            extensions: self.extensions,
-            item_id: self.item_id,
-        }
-    }
-}
-
-impl PreviewContext for BuildContext<'_> {
+impl PreviewContext for EvalContext<'_> {
     fn timeline_position(&self) -> Time {
         self.timeline_position
     }
-
     fn local_time(&self) -> Time {
         self.evaluation.local_time()
     }
-
     fn viewport(&self) -> PreviewViewport {
         self.viewport
     }
-
-    fn target_geometry(&self, _target: PreviewTarget) -> Option<PreviewItemGeometry> {
-        self.geometry
+    fn target_geometry(&self, _: PreviewTarget) -> Option<PreviewItemGeometry> {
+        self.extras.geometry
     }
-
-    fn source_bounds(&self, item_id: uuid::Uuid) -> Option<Rect> {
+    fn source_bounds(&self, item_id: Uuid) -> Option<Rect> {
+        if let Some((id, rect)) = self.extras.override_bounds
+            && id == item_id
+        {
+            return Some(rect);
+        }
         self.source_bounds.get(&item_id).copied()
     }
-
-    fn item_geometry(&self, item_id: uuid::Uuid) -> Option<PreviewItemGeometry> {
-        (item_id == self.item_id).then_some(self.geometry).flatten()
+    fn item_geometry(&self, item_id: Uuid) -> Option<PreviewItemGeometry> {
+        (item_id == self.item_id)
+            .then_some(self.extras.geometry)
+            .flatten()
     }
-
     fn snapping(&self) -> Option<&SnapScene> {
-        self.snap_scene
-    }
-
-    fn extension(&self, _target: PreviewTarget, key: PreviewExtensionKey) -> Option<&dyn Any> {
-        if key == shrimply_project_document::project::TRACKED_CAMERA_PREVIEW {
-            return self.tracked_camera.map(|camera| camera as &dyn Any);
-        }
-        self.extensions?.get(&key).map(|value| value.as_ref())
+        self.extras.snap_scene
     }
 }
 
-impl PreviewBuilder for BuildContext<'_> {
-    fn resolve<T: TimelineExpressionValue>(&self, value: &TimelineValue<T>) -> T {
+impl PreviewBuilder for EvalContext<'_> {
+    fn resolve<T: TimelineValueType>(&self, value: &TimelineValue<T>) -> T {
         shrimply_project_evaluation::resolve(
             value,
             self.evaluation,
             &mut self.expression_cache.borrow_mut(),
         )
     }
-
-    fn resolve_at<T: TimelineExpressionValue>(&self, value: &TimelineValue<T>, time: Time) -> T {
+    fn resolve_at<T: TimelineValueType>(&self, value: &TimelineValue<T>, time: Time) -> T {
         shrimply_project_evaluation::resolve(
             value,
             &self.evaluation.at_local_time(time),
@@ -332,100 +123,462 @@ impl PreviewBuilder for BuildContext<'_> {
     }
 }
 
-pub fn live_frame_bounds(
-    item: &shrimply_project_document::project::VideoItem,
-    frame: &shrimply_video_recording::live_preview::LivePreviewFrame,
-) -> Rect {
-    let screen = item.live_item().is_some_and(|clip| clip.source.is_screen());
-    frame.bounds_in_clip((item.source_width, item.source_height), !screen)
+pub(crate) struct Edits<'a> {
+    project: &'a mut Project,
+    item: &'a ItemAddress,
+    keyframe_time: Time,
+    context: EvalContext<'a>,
 }
 
-pub(crate) fn item_source_bounds(
-    project: &Project,
-    item: &shrimply_project_document::project::VideoItem,
-) -> Rect {
-    use shrimply_video_recording::live_preview;
+impl PreviewEditSink for Edits<'_> {
+    fn keyframe_time(&self) -> Time {
+        self.keyframe_time
+    }
+    fn target_mut(&mut self, target: PreviewTarget) -> &mut dyn Any {
+        self.project
+            .preview_target_mut(target)
+            .expect("preview target is missing")
+    }
+    fn updated_geometry(&self, _: PreviewTarget) -> Option<PreviewItemGeometry> {
+        let item = self.project.video_item(self.item)?;
+        let mut ctx = self.context;
+        if let Some(rect) = text_source_bounds(item, ctx.evaluation, ctx.expression_cache) {
+            ctx.extras.override_bounds = Some((item.id, rect));
+        }
+        item.preview_geometry(&ctx)
+    }
+}
 
-    if item.is_live() && live_preview::is_enabled() {
-        let frame = if item.has_recorded_live_media() {
-            live_preview::recording_frame(
-                item.id,
-                item.live_state()
-                    .is_some_and(|state| state.needs_recording()),
-            )
-        } else {
-            live_preview::item_frame(item.id)
+impl PreparedProvider {
+    pub fn invoke(
+        &mut self,
+        project: &mut Project,
+        expression_cache: &RefCell<TransformExpressionCache>,
+        invalidate_sam2: bool,
+        run: impl FnOnce(&mut dyn PreviewProvider, &EvalContext<'_>, &mut Edits<'_>) -> PreviewResponse,
+    ) -> PreviewResponse {
+        let context = self.data.context(expression_cache);
+        let mut edits = Edits {
+            project,
+            item: &self.data.item,
+            keyframe_time: self.data.keyframe_time,
+            context,
         };
-        if let Some(frame) = frame {
-            return live_frame_bounds(item, &frame);
+        let response = run(&mut *self.provider, &context, &mut edits);
+        let _ = invalidate_sam2;
+        #[cfg(not(target_arch = "wasm32"))]
+        if invalidate_sam2
+            && response.edit.changed()
+            && let Some(item) = edits.project.video_item(&self.data.item)
+        {
+            shrimply_visual_core::sam2::invalidate_item_analysis(
+                &self.data.item,
+                item,
+                self.data.target.owner_id(),
+            );
+        }
+        response
+    }
+
+    pub fn pointer(
+        &mut self,
+        project: &mut Project,
+        cache: &RefCell<TransformExpressionCache>,
+        snap: Option<(f32, bool)>,
+        event: PointerEvent<'_>,
+    ) -> PreviewResponse {
+        if matches!(event, PointerEvent::Begin(_)) {
+            self.data.snap_scene = snap.map(|(radius_px, guides_visible)| {
+                let _t = shrimply_process_reporting::diagnostics::timing(
+                    "Selected visual / gesture snapping preparation",
+                );
+                prepare_snap_scene(project, &mut self.data, cache, guides_visible, radius_px)
+            });
+        }
+        let mut response = self.invoke(project, cache, true, |p, ctx, e| {
+            p.on_pointer(event, ctx, e)
+        });
+        if matches!(event, PointerEvent::Cancel) {
+            response.edit = response.edit.canceled();
+        }
+        let terminal = matches!(event, PointerEvent::End(_) | PointerEvent::Cancel);
+        if response.edit.changed() && !response.edit.commits() && !terminal {
+            self.data.deferred_refresh |= response.edit.refresh;
+        } else if response.edit.commits() || terminal {
+            response.edit.refresh |=
+                std::mem::replace(&mut self.data.deferred_refresh, PreviewRefresh::NONE);
+        }
+        response
+    }
+
+    pub fn draw(
+        &mut self,
+        canvas: &PreviewCanvas,
+        expression_cache: &RefCell<TransformExpressionCache>,
+    ) {
+        let context = self.data.context(expression_cache);
+        if self.provider.base_frame_exclusion().is_some() {
+            self.provider.on_draw(canvas, &context);
+        } else {
+            shrimply_preview_provider_nori::with_control_outline(canvas, |c| {
+                self.provider.on_draw(c, &context);
+            });
         }
     }
-    let size = if item.source_width > 0 && item.source_height > 0 {
-        Vec2::new(item.source_width as f32, item.source_height as f32)
-    } else {
-        Vec2::new(
-            project.canvas_size.width as f32,
-            project.canvas_size.height as f32,
-        )
-    };
-    Rect::from_min_size(Vec2::ZERO, size.max(Vec2::ONE))
 }
 
-pub fn update_text_source_bounds(
-    source_bounds: &mut HashMap<uuid::Uuid, Rect>,
-    item: &shrimply_project_document::project::VideoItem,
-    evaluation: &VisualEvaluation,
-    expression_cache: &RefCell<TransformExpressionCache>,
+fn update_bounds(
+    project: &Project,
+    item: &VideoItem,
+    eval: &VisualEvaluation,
+    cache: &RefCell<TransformExpressionCache>,
+    bounds: &mut HashMap<Uuid, Rect>,
 ) {
-    let VideoItemContent::Text(text) = &item.content else {
-        return;
+    if let Some(rect) = text_source_bounds(item, eval, cache) {
+        bounds.insert(item.id, rect);
+    } else {
+        bounds
+            .entry(item.id)
+            .or_insert_with(|| item_source_bounds(project, item));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_target(
+    project: &Project,
+    address: &ItemAddress,
+    target: PreviewTarget,
+    position: Time,
+    project_revision: u64,
+    viewport: PreviewViewport,
+    audio_analysis: FrameAudioAnalysis,
+    expression_cache: &RefCell<TransformExpressionCache>,
+    paint: Option<&PaintTools>,
+) -> Result<Option<PreparedProvider>, String> {
+    let Some(item) = project
+        .video_item(address)
+        .filter(|i| i.owns_preview_target(target))
+    else {
+        return Ok(None);
     };
-    let mut expressions = expression_cache.borrow_mut();
-    let content =
-        shrimply_project_evaluation::resolve_text(&text.text, evaluation, &mut expressions);
-    let font_size =
-        shrimply_project_evaluation::resolve_scalar(&text.font_size, evaluation, &mut expressions)
-            .max(1.0);
-    let font_weight = shrimply_project_evaluation::resolve_scalar(
-        &text.font_weight,
-        evaluation,
-        &mut expressions,
+    let (Some(seq_pos), Some(keyframe_time)) = (
+        project.visual_sequence_sample_position(address.sequence_path(), position),
+        project.keyframe_time(address, position),
+    ) else {
+        return Ok(None);
+    };
+    let geom_timing =
+        shrimply_process_reporting::diagnostics::timing("Selected visual / geometry preparation");
+    let evaluation = VisualEvaluation::for_item_with_audio(
+        project,
+        item,
+        item.playback_sample_time(seq_pos),
+        &audio_analysis,
     );
-    let tracking =
-        shrimply_project_evaluation::resolve_scalar(&text.tracking, evaluation, &mut expressions);
-    let line_height = shrimply_project_evaluation::resolve_scalar(
-        &text.line_height,
-        evaluation,
-        &mut expressions,
+    let mut source_bounds = HashMap::with_capacity(1);
+    update_bounds(
+        project,
+        item,
+        &evaluation,
+        expression_cache,
+        &mut source_bounds,
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    let tracked_camera = item
+        .tracking_camera_source()
+        .filter(|s| {
+            s.track_id != address.track_id()
+                && project
+                    .video_tracks_for_path(address.sequence_path())
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t.id == s.track_id)
+        })
+        .and_then(|s| {
+            shrimply_visual_core::camera_reconstruction::sample(item.id, s, evaluation.local_time())
+        })
+        .map(|c| TrackedCameraPreview {
+            position: c.position,
+            rotation: c.rotation,
+            projection: c.projection,
+            vertical_fov_degrees: c.vertical_fov_degrees,
+        });
+    #[cfg(target_arch = "wasm32")]
+    let tracked_camera = None;
+    let mut context = EvalContext {
+        evaluation: &evaluation,
+        timeline_position: position,
+        expression_cache,
+        viewport,
+        source_bounds: &source_bounds,
+        item_id: item.id,
+        extras: EvalExtras::default(),
+    };
+    let built = item.preview_geometry(&context).and_then(|geometry| {
+        drop(geom_timing);
+        context.extras.geometry = Some(geometry);
+        let _t = shrimply_process_reporting::diagnostics::timing(
+            "Selected visual / provider construction",
+        );
+        item.preview_provider(
+            target,
+            &context,
+            PreviewInputs {
+                paint,
+                tracked_camera,
+            },
+        )
+        .map(|provider| (geometry, provider))
+    });
+    let failures = audio_analysis.failures();
+    if !failures.is_empty() {
+        return Err(failures.join("\n"));
+    }
+    if audio_analysis.pending() {
+        return Ok(None);
+    }
+    Ok(built.map(|(geometry, provider)| PreparedProvider {
+        data: PreparedData {
+            item: address.clone(),
+            target,
+            project_revision,
+            evaluation,
+            keyframe_time,
+            geometry,
+            source_bounds,
+            timeline_position: position,
+            viewport,
+            snap_scene: None,
+            deferred_refresh: PreviewRefresh::NONE,
+            audio_analysis,
+        },
+        provider,
+    }))
+}
+
+fn prepare_snap_scene(
+    project: &Project,
+    data: &mut PreparedData,
+    expression_cache: &RefCell<TransformExpressionCache>,
+    guides_visible: bool,
+    radius_px: f32,
+) -> SnapScene {
+    let mut scene = SnapScene::new(data.viewport, radius_px);
+    if guides_visible {
+        scene.add_guides(
+            &project.preview_guides.vertical,
+            &project.preview_guides.horizontal,
+        );
+    }
+    let (Some(tracks), Some(seq_pos)) = (
+        project.video_tracks_for_path(data.item.sequence_path()),
+        project.visual_sequence_sample_position(data.item.sequence_path(), data.timeline_position),
+    ) else {
+        return scene;
+    };
+    let mut targets = Vec::new();
+    for track in tracks.iter().filter(|t| t.enabled) {
+        for item in &track.items {
+            if (item.id == data.item.item_id() && track.id == data.item.track_id())
+                || seq_pos < item.start
+                || seq_pos >= item.end
+            {
+                continue;
+            }
+            let eval = VisualEvaluation::for_item_with_audio(
+                project,
+                item,
+                item.playback_sample_time(seq_pos),
+                &data.audio_analysis,
+            );
+            if !shrimply_project_evaluation::resolve_bool(
+                &item.visibility,
+                &eval,
+                &mut expression_cache.borrow_mut(),
+            ) {
+                continue;
+            }
+            update_bounds(
+                project,
+                item,
+                &eval,
+                expression_cache,
+                &mut data.source_bounds,
+            );
+            let context = EvalContext {
+                evaluation: &eval,
+                timeline_position: data.timeline_position,
+                expression_cache,
+                viewport: data.viewport,
+                source_bounds: &data.source_bounds,
+                item_id: item.id,
+                extras: EvalExtras::default(),
+            };
+            scene.add_provider_with(item, &context, &mut targets);
+        }
+    }
+    scene
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn live_frame_bounds(item: &VideoItem, display: [u32; 2], rotation: i32) -> Rect {
+    let screen = item.live_item().is_some_and(|clip| clip.source.is_screen());
+    use shrimply_video_recording::live_preview::{bounds_in_clip, oriented_size};
+    bounds_in_clip(
+        (item.source_width, item.source_height),
+        oriented_size(display, rotation),
+        !screen,
     )
-    .max(f32::EPSILON);
-    let size = shrimply_visual_core::text_layout::layout(
-        text,
-        &content,
-        font_size,
-        font_weight,
-        tracking,
-        line_height,
-        evaluation.local_time(),
-    )
-    .size;
+}
+
+pub fn item_source_size(item: &VideoItem, canvas: CanvasSize) -> [u32; 2] {
+    if item.source_width > 0 && item.source_height > 0 {
+        [item.source_width, item.source_height]
+    } else {
+        [canvas.width, canvas.height]
+    }
+}
+
+pub(crate) fn item_source_bounds(project: &Project, item: &VideoItem) -> Rect {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use shrimply_video_recording::live_preview;
+        if item.is_live() && live_preview::is_enabled() {
+            let frame = if item.has_recorded_live_media() {
+                live_preview::recording_frame(
+                    item.id,
+                    item.live_state().is_some_and(|s| s.needs_recording()),
+                )
+            } else {
+                live_preview::item_frame(item.id)
+            };
+            if let Some(frame) = frame {
+                return live_frame_bounds(
+                    item,
+                    [frame.display_width, frame.display_height],
+                    frame.rotation_degrees,
+                );
+            }
+        }
+        if let Some(frame) = item.live_item().and_then(|clip| clip.recorded_frame) {
+            return live_frame_bounds(item, frame.size, frame.rotation_degrees);
+        }
+    }
+    let [w, h] = item_source_size(item, project.canvas_size);
+    Rect::from_min_size(Vec2::ZERO, Vec2::new(w as f32, h as f32).max(Vec2::ONE))
+}
+
+fn resolve_text_layout(
+    text: &shrimply_project_document::project::TextItem,
+    eval: &VisualEvaluation,
+    cache: &RefCell<TransformExpressionCache>,
+    override_text: Option<&str>,
+) -> (
+    String,
+    std::rc::Rc<shrimply_visual_core::text_layout::TextLayout>,
+) {
+    let mut expr = cache.borrow_mut();
+    let resolved = shrimply_project_evaluation::resolve(&text.text, eval, &mut expr);
+    let content = override_text.unwrap_or(&resolved);
+    let layout = shrimply_visual_core::text_layout::layout(text, content, eval, &mut expr);
+    (resolved, layout)
+}
+
+fn text_source_bounds(
+    item: &VideoItem,
+    eval: &VisualEvaluation,
+    cache: &RefCell<TransformExpressionCache>,
+) -> Option<Rect> {
+    let VideoItemContent::Text(text) = &item.content else {
+        return None;
+    };
+    let (_, layout) = resolve_text_layout(text, eval, cache, None);
+    Some(Rect::from_min_size(Vec2::ZERO, layout.size.max(Vec2::ONE)))
+}
+
+pub struct PreviewTextLayout {
+    pub text: String,
+    pub editable: bool,
+    pub paragraph: std::rc::Rc<ika_fonts::portable::ShapedParagraph>,
+    pub paragraph_bounds: Rect,
+    pub paragraph_to_preview: panko::Affine2,
+    pub item_bounds: Rect,
+    pub item_to_preview: panko::Mat3,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn text_item_layout(
+    project: &Project,
+    address: &ItemAddress,
+    position: Time,
+    viewport: PreviewViewport,
+    audio_analysis: &FrameAudioAnalysis,
+    expression_cache: &RefCell<TransformExpressionCache>,
+    override_text: Option<&str>,
+) -> Option<PreviewTextLayout> {
+    let item = project.video_item(address)?;
+    let VideoItemContent::Text(text) = &item.content else {
+        return None;
+    };
+    let seq_pos = project.visual_sequence_sample_position(address.sequence_path(), position)?;
+    let evaluation = VisualEvaluation::for_item_with_audio(
+        project,
+        item,
+        item.playback_sample_time(seq_pos),
+        audio_analysis,
+    );
+    let (resolved, layout) =
+        resolve_text_layout(text, &evaluation, expression_cache, override_text);
+    let mut source_bounds = HashMap::with_capacity(1);
     source_bounds.insert(
         item.id,
-        Rect::from_min_size(Vec2::ZERO, size.max(Vec2::ONE)),
+        Rect::from_min_size(Vec2::ZERO, layout.size.max(Vec2::ONE)),
     );
-}
-
-pub fn sample_camera(
-    id: uuid::Uuid,
-    source: &shrimply_3dgs_core::TrackingCameraSource,
-    time: shrimply_project_document::project::Time,
-) -> Option<shrimply_project_document::project::TrackedCameraPreview> {
-    shrimply_visual_core::camera_reconstruction::sample(id, source, time).map(|camera| {
-        shrimply_project_document::project::TrackedCameraPreview {
-            position: camera.position,
-            rotation: camera.rotation,
-            projection: camera.projection,
-            vertical_fov_degrees: camera.vertical_fov_degrees,
-        }
+    let context = EvalContext {
+        evaluation: &evaluation,
+        timeline_position: position,
+        expression_cache,
+        viewport,
+        source_bounds: &source_bounds,
+        item_id: item.id,
+        extras: EvalExtras::default(),
+    };
+    let geometry = item.preview_geometry(&context)?;
+    let item_to_preview = viewport.canvas_to_screen * geometry.local_to_canvas;
+    let layout_tf = layout.transform();
+    let para_mat = item_to_preview
+        * panko::Mat3::from_translation(-geometry.anchor_offset)
+        * panko::Mat3::from_cols(
+            panko::Vec3::new(layout_tf.matrix2.x_axis.x, layout_tf.matrix2.x_axis.y, 0.0),
+            panko::Vec3::new(layout_tf.matrix2.y_axis.x, layout_tf.matrix2.y_axis.y, 0.0),
+            panko::Vec3::new(layout_tf.translation.x, layout_tf.translation.y, 1.0),
+        );
+    let paragraph_to_preview = panko::Affine2::from_cols_array(&[
+        para_mat.x_axis.x,
+        para_mat.x_axis.y,
+        para_mat.y_axis.x,
+        para_mat.y_axis.y,
+        para_mat.z_axis.x,
+        para_mat.z_axis.y,
+    ]);
+    let inv = layout_tf.inverse();
+    let corners = [
+        Vec2::ZERO,
+        Vec2::new(layout.size.x, 0.0),
+        layout.size,
+        Vec2::new(0.0, layout.size.y),
+    ]
+    .map(|p| inv.transform_point2(p));
+    let min = corners.into_iter().reduce(Vec2::min).unwrap_or(Vec2::ZERO);
+    let max = corners.into_iter().reduce(Vec2::max).unwrap_or(Vec2::ZERO);
+    let editable = !text.text.expression.as_ref().is_some_and(|e| e.enabled);
+    Some(PreviewTextLayout {
+        text: resolved,
+        editable,
+        paragraph: layout.shaped(),
+        paragraph_bounds: Rect::from_min_max(min, max),
+        paragraph_to_preview,
+        item_bounds: geometry.bounds,
+        item_to_preview,
     })
 }

@@ -1,195 +1,84 @@
-import logging
-import multiprocessing
 from collections.abc import Callable
 from dataclasses import dataclass
-from multiprocessing.connection import Connection
-from multiprocessing.process import BaseProcess
+import logging
+from typing import cast
 
-import msgspec
+from fastapi import Request
+from fastapi.responses import Response
+import torch
 
-from api import gpu, resource
-from api.tts import resources as tts_resources
+from api import gpu, handle_msgpack_job, resource
+from api.protocol import encode_event
 from api.tts.protocol import (
-    ErrorEvent,
-    ModelId,
-    Precision,
-    ProgressEvent,
-    ResultEvent,
-    SynthesisRequest,
-    WorkerEvent,
-    WORKER_EVENT_VALIDATOR,
+    ModelId, ProgressEvent, SYNTHESIS_REQUEST_VALIDATOR, SynthesisRequest,
+    WORKER_EVENT_VALIDATOR, WorkerEvent, WorkerState,
 )
-from api.tts.requests import request_precision
+from api.tts.requests import parse_request, request_precision, request_text
 
 logger = logging.getLogger("shrimply.tts")
-spawn_context = multiprocessing.get_context("spawn")
+server_logger = logging.getLogger("shrimply.server")
+GIB = 1024**3
+_QWEN_TOK_PARAMS = 170_557_441
 
 
-def run_worker(
-    connection: Connection, model_id: ModelId, device: str, precision: Precision
-) -> None:
-    from api.tts.worker import run
-
-    run(connection, model_id, device, precision)
-
-
-@dataclass(slots=True)
-class TtsWorker:
-    key: resource.WorkerKey
-    profile: resource.ResourceProfile
-    process: BaseProcess
-    connection: Connection
-    state: resource.WorkerState = "loading"
-    reusable: bool = True
-
-    def healthy(self) -> bool:
-        return self.process.is_alive() and not self.connection.closed
-
-    def force_stop(self) -> None:
-        pid = self.process.pid
-        resource.force_stop_process(self.process, self.connection)
-        self.state = "stopped"
-        logger.info(
-            "Stopped text-to-speech worker pid=%s exit_code=%s",
-            pid,
-            self.process.exitcode,
-        )
+@dataclass(frozen=True, slots=True)
+class ModelResources:
+    parameters: int
+    vram_workspace: int
+    ram_workspace: int = 2 * GIB
+    cuda_ram_parameters: int = 0
+    reduced_precision_parameters: int | None = None
+    cuda_ram_bytes_per_parameter: int | None = None
 
 
-def start_worker(
-    key: resource.WorkerKey,
-    profile: resource.ResourceProfile,
-    model_id: ModelId,
-    precision: Precision,
-) -> TtsWorker:
-    parent_connection, child_connection = spawn_context.Pipe()
-    process = spawn_context.Process(
-        target=run_worker,
-        args=(child_connection, model_id, gpu.device, precision),
-        name=f"tts:{model_id}",
+_MODELS: dict[ModelId, ModelResources] = {
+    "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice": ModelResources(905_788_672 + _QWEN_TOK_PARAMS, GIB),
+    "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice": ModelResources(1_916_676_352 + _QWEN_TOK_PARAMS, 2 * GIB),
+    "Qwen/Qwen3-TTS-12Hz-0.6B-Base": ModelResources(914_643_008 + _QWEN_TOK_PARAMS, GIB),
+    "Qwen/Qwen3-TTS-12Hz-1.7B-Base": ModelResources(1_928_677_440 + _QWEN_TOK_PARAMS, 2 * GIB),
+    "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign": ModelResources(1_916_676_352 + _QWEN_TOK_PARAMS, 2 * GIB),
+    "IndexTeam/IndexTTS-2": ModelResources(2_550_000_000, 2 * GIB, 3 * GIB, 580_493_120),
+    "IndexTeam/IndexTTS-2.5": ModelResources(2_503_000_000, 2 * GIB, 3 * GIB, 580_493_120, 812_289_460 + 596_049_920, 4),
+}
+
+
+def _profile(model_id: ModelId, dtype: torch.dtype, cuda: bool) -> resource.ResourceProfile:
+    m = _MODELS[model_id]
+    bpp = dtype.itemsize
+    reduced = m.reduced_precision_parameters or m.parameters
+    weight_bytes = reduced * bpp + (m.parameters - reduced) * 4
+    ram_bpp = m.cuda_ram_bytes_per_parameter if m.cuda_ram_bytes_per_parameter is not None else bpp
+    return resource.ResourceProfile(
+        resident_ram=m.cuda_ram_parameters * ram_bpp if cuda else 0,
+        resident_vram=weight_bytes, active_ram=m.ram_workspace, active_vram=m.vram_workspace,
     )
-    try:
-        process.start()
-    except Exception:
-        parent_connection.close()
-        child_connection.close()
-        raise
-    child_connection.close()
-    logger.info(
-        "Started text-to-speech worker pid=%s model=%s precision=%s",
-        process.pid,
-        model_id,
-        precision,
-    )
-    return TtsWorker(key, profile, process, parent_connection)
-
-
-def _receive(worker: TtsWorker, job: resource.ManagedJob) -> WorkerEvent:
-    while True:
-        job.check_cancelled()
-        if worker.connection.poll(resource.WORKER_POLL_SECONDS):
-            return WORKER_EVENT_VALIDATOR.validate_python(
-                msgspec.msgpack.decode(worker.connection.recv_bytes())
-            )
-        if not worker.healthy():
-            raise RuntimeError("Text-to-speech worker stopped unexpectedly")
 
 
 def synthesize(
-    request: SynthesisRequest,
-    job: resource.ManagedJob,
+    request: SynthesisRequest, job: resource.ManagedJob,
     send_event: Callable[[WorkerEvent | resource.QueuedEvent], None],
 ) -> None:
     precision = request_precision(request)
-    key = resource.WorkerKey("tts", request.model, (("precision", precision),))
     dtype = gpu.inference_dtype(gpu.device, precision)
-    profile = tts_resources.request(
-        request.model,
-        dtype,
-        gpu.device.startswith("cuda:"),
+    payload = encode_event(request)
+    resource.run_worker_job(
+        job, resource.WorkerKey("tts", request.model, (("precision", precision),)),
+        _profile(request.model, dtype, gpu.device.startswith("cuda:")),
+        "api.tts.worker", (request.model, gpu.device, precision),
+        name=f"tts:{request.model}", label="Text-to-speech", model_id=request.model,
+        payload_fn=lambda: payload, validator=WORKER_EVENT_VALIDATOR,
+        make_progress=lambda msg, state: ProgressEvent(message=msg, model=request.model, state=cast(WorkerState, state)),
+        send_event=send_event, job_logger=logger,
     )
-    payload = msgspec.msgpack.encode(request.model_dump(mode="python"))
-    lease = resource.scheduler.acquire(
-        job,
-        key,
-        profile,
-        lambda: start_worker(key, profile, request.model, precision),
-        send_event,
+
+
+async def handle_request(request: Request) -> Response:
+    return await handle_msgpack_job(
+        request, operation="text-to-speech", max_bytes=65 * 1024 * 1024,
+        label="Speech request", max_label="65 MiB", validator=SYNTHESIS_REQUEST_VALIDATOR,
+        thread_name="tts-request", run_job=synthesize,
+        validate=lambda req: (parse_request(req), None)[1],
+        on_accepted=lambda client, req: server_logger.info(
+            "Accepted text-to-speech request from %s model=%s text_length=%d", client, req.model, len(request_text(req))
+        ),
     )
-    retried_after_oom = False
-    try:
-        while True:
-            worker = lease.worker
-            if not isinstance(worker, TtsWorker):
-                raise TypeError("Scheduler returned an invalid text-to-speech worker")
-            starting = worker.state == "loading"
-            send_event(
-                ProgressEvent(
-                    message="Starting worker..." if starting else "Worker ready",
-                    model=request.model,
-                    state="loading" if starting else "ready",
-                )
-            )
-            sent_request = False
-            if not starting:
-                job.check_cancelled()
-                worker.connection.send_bytes(payload)
-                lease.set_state("running")
-                sent_request = True
-            retry = False
-            while True:
-                event = _receive(worker, job)
-                match event:
-                    case ProgressEvent():
-                        send_event(event)
-                        logger.info(
-                            "Text-to-speech worker pid=%s model=%s: %s",
-                            worker.process.pid,
-                            request.model,
-                            event.message,
-                        )
-                        if event.state == "ready" and not sent_request:
-                            job.check_cancelled()
-                            worker.connection.send_bytes(payload)
-                            lease.set_state("running")
-                            sent_request = True
-                    case ResultEvent():
-                        lease.complete()
-                        send_event(event)
-                        logger.info(
-                            "Text-to-speech worker pid=%s model=%s completed request",
-                            worker.process.pid,
-                            request.model,
-                        )
-                        return
-                    case ErrorEvent():
-                        if (
-                            not retried_after_oom
-                            and gpu.is_out_of_memory(event.message)
-                        ):
-                            retried_after_oom = True
-                            lease = lease.retry_after_oom()
-                            send_event(
-                                ProgressEvent(
-                                    message="Retrying after freeing GPU memory...",
-                                    model=request.model,
-                                    state="loading",
-                                )
-                            )
-                            retry = True
-                            break
-                        send_event(event)
-                        lease.discard()
-                        logger.error(
-                            "Text-to-speech worker pid=%s model=%s failed code=%s",
-                            worker.process.pid,
-                            request.model,
-                            event.code,
-                        )
-                        return
-            if retry:
-                continue
-    except Exception:
-        lease.discard()
-        job.check_cancelled()
-        raise

@@ -1,14 +1,15 @@
 import { createReadStream } from "node:fs";
 import { resolve } from "node:path";
 import { createServer, normalizePath } from "vite";
-import { ebiWeb, renderSite, source } from "./build";
+import { ebiWeb, localesDir, renderSite, source } from "./build";
 
 const ebiStyles = "/@fs/" + normalizePath(ebiWeb).replace(/^\//, "") + "/playground.css";
 const docsSource = normalizePath(source) + "/";
+const docsLocales = normalizePath(localesDir) + "/";
 const htmlAssets = new HTMLRewriter()
   .on("script[src]", {
     element(script) {
-      const entry = script.getAttribute("src")?.match(/(?:^|\/)(browser|install)\.js$/);
+      const entry = script.getAttribute("src")?.match(/(?:^|\/)(browser|install|ebi-studio)\.js$/);
       if (!entry) return;
       script.setAttribute("src", "/" + entry[1] + ".ts");
       script.setAttribute("type", "module");
@@ -19,6 +20,7 @@ const htmlAssets = new HTMLRewriter()
     element(link) {
       const href = link.getAttribute("href");
       if (href?.endsWith("/docs.css")) link.setAttribute("href", "/source/_static/docs.css");
+      if (href?.endsWith("/ebi-studio.css")) link.setAttribute("href", "/source/_static/ebi-studio.css");
       if (href?.endsWith("/playground.css")) link.setAttribute("href", ebiStyles);
     },
   });
@@ -31,19 +33,18 @@ const server = await createServer({
   publicDir: false,
   server: {
     host: "127.0.0.1",
-    strictPort: true,
     fs: { allow: [import.meta.dir, ebiWeb] },
     watch: { ignored: ["**/build/**", "**/.venv/**"] },
   },
   resolve: { alias: { "../_ebi/syntax.css": resolve(ebiWeb, "syntax.css") } },
-  optimizeDeps: { entries: ["browser.ts", "install.ts"] },
+  optimizeDeps: { entries: ["browser.ts", "install.ts", "ebi-studio.ts"] },
   plugins: [{
     name: "shrimply-docs",
     configureServer(vite) {
       vite.watcher.on("all", (event, file) => {
         const path = normalizePath(file);
-        if (!path.startsWith(docsSource) || !["add", "change", "unlink"].includes(event)) return;
-        if (event !== "change" || path.endsWith(".md")) site = undefined;
+        if ((!path.startsWith(docsSource) && !path.startsWith(docsLocales)) || path.endsWith(".toml") || !["add", "change", "unlink"].includes(event)) return;
+        if (event !== "change" || path.endsWith(".md") || path.endsWith(".ebi")) site = undefined;
         if (!path.endsWith(".css")) vite.ws.send({ type: "full-reload" });
       });
       return () => vite.middlewares.use(async (request, response, next) => {
@@ -52,10 +53,9 @@ const server = await createServer({
         response.setHeader("Cache-Control", "no-store");
         try {
           const path = decodeURIComponent(url.pathname);
-          const { documents, staticFiles, redirects } = await (site ??= renderSite());
-          const redirect = redirects.get(path) ?? (documents.has(path + "/index.html") ? path + "/" : undefined);
-          if (redirect) {
-            response.writeHead(302, { Location: redirect + url.search }).end();
+          const { documents, staticFiles } = await (site ??= renderSite());
+          if (documents.has(path + "/index.html")) {
+            response.writeHead(302, { Location: path + "/" + url.search }).end();
             return;
           }
           const key = path.endsWith("/") ? path + "index.html" : path;

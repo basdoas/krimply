@@ -1,5 +1,6 @@
 //! Coordinate transforms and sampling for mathematical plots.
 use super::{LinearScale, calc, plot::MAX_POINTS};
+use crate::args::Args;
 
 pub use panko::math::graph::{clip, contour, paths, polar, streamlines, to_polar};
 pub use panko_interpolation::plot::{derivative, integral};
@@ -24,11 +25,41 @@ impl Domain {
         Ok(Self { ends, step })
     }
 
+    /// Preserve the sample lattice when moving a window through the domain.
+    /// Only the ends need additional samples to track the exact parameter.
+    pub fn trace(self, intervals: usize, progress: f64, span: f64) -> Result<Vec<f64>, String> {
+        let mut values = self.samples(intervals)?;
+        if progress == 1. && span == 1. {
+            return Ok(values);
+        }
+        let [a, b] = self.ends;
+        let at = |t: f64| {
+            if t == 1. {
+                b
+            } else {
+                (a + (b - a) * t).clamp(a, b)
+            }
+        };
+        let start = at((progress - span).max(0.));
+        let end = at(progress);
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        // Keep one slot on each side of the interior lattice points.
+        let i = values.partition_point(|&x| x <= start) - 1;
+        let j = values.partition_point(|&x| x < end);
+        values[i] = start;
+        values[j] = end;
+        values.truncate(j + 1);
+        values.drain(..i);
+        Ok(values)
+    }
+
     pub fn samples(self, intervals: usize) -> Result<Vec<f64>, String> {
         let span = self.ends[1] - self.ends[0];
         let count = self
             .step
-            .map_or(intervals as f64, |step| (span / step).ceil().max(1.));
+            .map_or(intervals as f64, |s| (span / s).ceil().max(1.));
         if !(1. ..(MAX_POINTS as f64)).contains(&count) {
             return Err(format!(
                 "range sampling requires between 2 and {MAX_POINTS} points"
@@ -40,12 +71,12 @@ impl Domain {
                 self.ends[0]
                     + self
                         .step
-                        .map_or(span * (i as f64 / count as f64), |step| step * i as f64)
+                        .map_or(span * (i as f64 / count as f64), |s| s * i as f64)
             })
-            .take_while(|&sample| sample < self.ends[1])
+            .take_while(|&s| s < self.ends[1])
             .chain([self.ends[1]])
             .collect();
-        if samples.windows(2).any(|pair| pair[0] >= pair[1]) {
+        if samples.windows(2).any(|p| p[0] >= p[1]) {
             return Err("range sampling step is too small for its endpoints".into());
         }
         Ok(samples)
@@ -59,11 +90,48 @@ pub struct Axis {
     base: Option<f64>,
 }
 
+pub const SPECS_2D: [(&str, [f64; 2], f64, f64); 2] =
+    [("x", [-5., 5.], 320., 1.), ("y", [-3., 3.], 180., -1.)];
+
+pub const SPECS_3D: [(&str, [f64; 2], f64, f64); 3] = [
+    ("x", [-3., 3.], 220., 1.),
+    ("y", [-3., 3.], 220., 1.),
+    ("z", [-3., 3.], 180., 1.),
+];
+
+pub(super) fn map_linear(v: f64, [a, b]: [f64; 2], [c, d]: [f64; 2]) -> Result<f64, String> {
+    calc(
+        "+",
+        c,
+        calc(
+            "*",
+            calc("/", calc("-", v, a)?, calc("-", b, a)?)?,
+            calc("-", d, c)?,
+        )?,
+    )
+}
+
+pub(super) fn stepped_ticks(
+    [lo, hi]: [f64; 2],
+    step: f64,
+    max_span: f64,
+    err: &str,
+) -> Result<Vec<f64>, String> {
+    let (first, last) = ((lo / step).ceil(), (hi / step).floor());
+    if !first.is_finite() || !last.is_finite() || last - first > max_span {
+        return Err(err.into());
+    }
+    Ok((0..=((last - first).max(-1.) as i64))
+        .map(|i| (first + i as f64) * step)
+        .filter(|t| (lo..=hi).contains(t))
+        .collect())
+}
+
 impl Axis {
     pub fn new(domain: Domain, range: [f64; 2], base: Option<f64>) -> Result<Self, String> {
         let base = match base {
             None | Some(0.) => None,
-            Some(base) if base.is_finite() && base > 1. && domain.ends[0] > 0. => Some(base),
+            Some(b) if b.is_finite() && b > 1. && domain.ends[0] > 0. => Some(b),
             _ => {
                 return Err(
                     "a logarithmic axis requires a base greater than 1 and positive endpoints"
@@ -72,9 +140,7 @@ impl Axis {
             }
         };
         let scale = LinearScale {
-            domain: domain
-                .ends
-                .map(|value| base.map_or(value, |base| value.log(base))),
+            domain: domain.ends.map(|v| base.map_or(v, |b| v.log(b))),
             range,
             clamp: false,
         }
@@ -87,35 +153,18 @@ impl Axis {
     }
 
     pub fn coordinate(self, value: f64) -> Result<f64, String> {
-        let value = self.base.map_or(value, |base| value.log(base));
-        let [a, b] = self.scale.domain;
-        let [c, d] = self.scale.range;
-        calc(
-            "+",
-            c,
-            calc("*", calc("/", calc("-", value, a)?, b - a)?, d - c)?,
-        )
+        let value = self.base.map_or(value, |b| value.log(b));
+        map_linear(value, self.scale.domain, self.scale.range)
     }
 
     pub fn value(self, point: f64) -> Result<f64, String> {
-        let [a, b] = self.scale.domain;
-        let [c, d] = self.scale.range;
-        let transformed = calc(
-            "+",
-            a,
-            calc("*", calc("/", calc("-", point, c)?, d - c)?, b - a)?,
-        )?;
-        calc(
-            "+",
-            0.,
-            self.base.map_or(transformed, |base| base.powf(transformed)),
-        )
+        let t = map_linear(point, self.scale.range, self.scale.domain)?;
+        calc("+", 0., self.base.map_or(t, |b| b.powf(t)))
     }
 
     pub fn baseline(self) -> f64 {
         0f64.clamp(self.domain.ends[0], self.domain.ends[1])
     }
-
     pub fn span(self) -> [f64; 2] {
         self.scale.range
     }
@@ -124,26 +173,24 @@ impl Axis {
         let Some(step) = self.domain.step else {
             let ticks = self.scale.ticks(8)?;
             return Ok(match self.base {
-                Some(base) => ticks.into_iter().map(|value| base.powf(value)).collect(),
+                Some(b) => ticks.into_iter().map(|v| b.powf(v)).collect(),
                 None => ticks,
             });
         };
-        let [low, high] = self.scale.domain;
-        let first = (low / step).ceil();
-        let last = (high / step).floor();
-        if !first.is_finite() || !last.is_finite() || last - first >= 1000. {
-            return Err("plot axes allow at most 1000 ticks; increase the range step".into());
-        }
-        Ok((0..(last - first + 1.).max(0.) as usize)
-            .map(|i| (first + i as f64) * step)
-            .filter(|&tick| tick >= low && tick <= high)
-            .map(|value| self.base.map_or(value, |base| base.powf(value)))
-            .collect())
+        let ticks = stepped_ticks(
+            self.scale.domain,
+            step,
+            999.,
+            "plot axes allow at most 1000 ticks; increase the range step",
+        )?;
+        Ok(match self.base {
+            Some(b) => ticks.into_iter().map(|v| b.powf(v)).collect(),
+            None => ticks,
+        })
     }
 }
 
 /// Plot callbacks use a bounded approximation of an already sampled coordinate.
-/// Keep headroom for products in polynomial functions.
 pub fn sample_fraction(value: f64) -> Result<crate::Fraction, String> {
     crate::math::functions::approximate_to(value, 1_000_000)
 }
@@ -174,7 +221,7 @@ pub fn axes_type(spatial: bool) -> crate::Type {
     }
     if !spatial {
         fields.insert(
-            "plane".to_owned(),
+            "plane".into(),
             Type::string_choices(["cartesian", "grid", "complex", "polar"]),
         );
     }
@@ -188,27 +235,21 @@ pub fn axis(
     length: f64,
     direction: f64,
 ) -> Result<Axis, String> {
+    let a = Args::new(settings);
     let range = format!("{axis}_range");
     let domain = match settings.get(&range) {
-        Some(range) => Domain::new(&range.vector()?.0),
+        Some(r) => Domain::new(&r.vector()?.0),
         None => Domain::new(&ends),
     }
-    .map_err(|error| format!("{range}: {error}"))?;
-    let number = |key: &str, default| {
-        settings
-            .get(key)
-            .map(|v| crate::math::to_f64(v.number()?.value))
-            .transpose()
-            .map(|value| value.unwrap_or(default))
-    };
+    .map_err(|e| format!("{range}: {e}"))?;
     let key = format!("{axis}_length");
-    let half = number(&key, length)? / 2.;
+    let half = a.f64_or(&key, length)? / 2.;
     if half <= 0. {
         return Err(format!("{key} must be positive"));
     }
     Axis::new(
         domain,
         [-half * direction, half * direction],
-        Some(number(&format!("{axis}_log_base"), 0.)?),
+        Some(a.f64_or(&format!("{axis}_log_base"), 0.)?),
     )
 }

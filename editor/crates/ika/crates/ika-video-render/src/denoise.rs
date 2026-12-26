@@ -1,28 +1,23 @@
-use crate::{Buffer, Renderer, Submission};
+use crate::{Buffer, Renderer, Submission, device::checked_pixel_bytes};
 
 impl Renderer {
-    /// Filter HDR float4 color with float4(depth, normal) guides, preserving alpha.
-    /// The input is also used as scratch; the final result is written to output.
-    /// Three GPU passes cover progressively wider neighborhoods without readback.
-    pub fn denoise_atrous(
-        &mut self,
+    pub(crate) fn encode_denoise_atrous(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
         input: &Buffer,
         output: &Buffer,
         depth_normal: &Buffer,
         size: (u32, u32),
-        submissions: &mut Vec<Submission>,
     ) -> Result<(), String> {
-        let length = (size.0 as usize)
-            .checked_mul(size.1 as usize)
-            .and_then(|count| count.checked_mul(size_of::<[f32; 4]>()));
+        let length = checked_pixel_bytes(size.0, size.1, size_of::<[f32; 4]>(), "Denoiser").ok();
         if size.0 == 0
             || size.1 == 0
             || length != Some(input.len())
             || length != Some(output.len())
             || length != Some(depth_normal.len())
-            || input.address() == output.address()
-            || depth_normal.address() == input.address()
-            || depth_normal.address() == output.address()
+            || input.id() == output.id()
+            || depth_normal.id() == input.id()
+            || depth_normal.id() == output.id()
         {
             return Err("Invalid GPU denoiser buffers".into());
         }
@@ -34,21 +29,37 @@ impl Renderer {
                 (output, input)
             };
             let mut args = self.arguments("denoise_atrous")?;
-            args.set("input", &source.address().to_ne_bytes())?
-                .set("output", &target.address().to_ne_bytes())?
-                .set("depth_normal", &depth_normal.address().to_ne_bytes())?
-                .set("width", &size.0.to_ne_bytes())?
-                .set("height", &size.1.to_ne_bytes())?
-                .set("step", &step.to_ne_bytes())?;
+            args.set_buffer("input", source)?
+                .set_buffer("output", target)?
+                .set_buffer("depth_normal", depth_normal)?
+                .set_val("width", size.0)?
+                .set_val("height", size.1)?
+                .set_val("step", step)?;
             stages.push(args);
         }
-        submissions.push(unsafe {
-            self.dispatch_batch(
-                &stages,
-                vec![input.clone(), output.clone(), depth_normal.clone()],
-                [size.0 as usize, size.1 as usize, 1],
-            )
-        }?);
+        let extent = [size.0 as usize, size.1 as usize, 1];
+        self.encode_batch_extents(encoder, stages.iter().map(|args| (args, extent)));
+        Ok(())
+    }
+
+    pub fn denoise_atrous(
+        &mut self,
+        input: &Buffer,
+        output: &Buffer,
+        depth_normal: &Buffer,
+        size: (u32, u32),
+        submissions: &mut Vec<Submission>,
+    ) -> Result<(), String> {
+        let submission = self.with_encoder("Ika denoise atrous", |encoder, keepalive| {
+            self.encode_denoise_atrous(encoder, input, output, depth_normal, size)?;
+            if let Some(keepalive) = keepalive {
+                keepalive.push(input.clone());
+                keepalive.push(output.clone());
+                keepalive.push(depth_normal.clone());
+            }
+            Ok(())
+        })?;
+        submissions.push(submission);
         Ok(())
     }
 }

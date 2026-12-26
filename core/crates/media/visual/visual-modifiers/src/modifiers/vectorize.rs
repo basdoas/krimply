@@ -1,9 +1,4 @@
-use hashbrown::HashSet;
 use serde::{Deserialize, Serialize};
-use strum::{Display, EnumIter};
-use uuid::Uuid;
-
-use super::{KeyframeSpan, ModifierModel};
 
 pub const MAX_SPECKLE_SIZE: u32 = 16;
 pub const MIN_COLOR_PRECISION: u32 = 1;
@@ -16,8 +11,7 @@ pub const MAX_SEGMENT_LENGTH: f32 = 10.0;
 pub const MAX_ITERATIONS: u32 = 32;
 pub const MAX_PATH_PRECISION: u32 = 8;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Display, EnumIter)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_property_model::model_enum(display)]
 pub enum VectorizePreset {
     Custom,
     #[default]
@@ -27,8 +21,7 @@ pub enum VectorizePreset {
     BlackAndWhite,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Display, EnumIter)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_property_model::model_enum(display)]
 pub enum VectorizeColorMode {
     #[default]
     Color,
@@ -36,16 +29,14 @@ pub enum VectorizeColorMode {
     BlackAndWhite,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Display, EnumIter)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_property_model::model_enum(display)]
 pub enum VectorizeHierarchy {
     #[default]
     Stacked,
     Cutout,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Display, EnumIter)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_property_model::model_enum(display)]
 pub enum VectorizePathMode {
     Pixel,
     Polygon,
@@ -113,18 +104,8 @@ impl VectorizeModifier {
     }
 }
 
-impl ModifierModel for VectorizeModifier {
-    fn display_name(&self) -> &'static str {
-        "Vectorize"
-    }
-
-    fn keywords(&self) -> &'static [&'static str] {
-        &["trace", "image", "svg", "path", "bezier"]
-    }
-
-    fn ensure_ids(&mut self, _seen: &mut HashSet<Uuid>) {}
-
-    fn keyframe_span(&self) -> KeyframeSpan {
-        None
-    }
-}
+shrimply_property_model::impl_modifier_model!(
+    VectorizeModifier,
+    "Vectorize",
+    keywords: ["trace", "image", "svg", "path", "bezier"],
+);

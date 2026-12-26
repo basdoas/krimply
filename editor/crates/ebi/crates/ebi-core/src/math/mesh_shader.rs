@@ -1,9 +1,11 @@
 //! Host-side interface for programmable mesh draws.
 use super::texture::Texture;
-use crate::{Fraction, List, Number, Type, Unit, Value};
+use crate::args::Args;
+use crate::{List, Type, Unit, Value};
 use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
 pub const MAX_WORDS: usize = 64 * 1024;
@@ -12,74 +14,75 @@ pub const VERTEX_ADDRESS: u32 = 1 << 30;
 pub const VARYING_COMPONENTS: usize = 8;
 const MAX_TEXTURES: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Stage {
-    Vertex,
-    Fragment,
-    GenerateVertices,
-    GenerateTriangles,
+define_native_ops! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Stage {
+        Vertex => ("mesh.vertex", "Compile a function that moves Mesh3D vertices in object space."),
+        Fragment => ("mesh.fragment", "Compile a function that shades Mesh3D fragments."),
+        GenerateVertices => ("mesh.generate_vertex", "Generate a mesh vertex on the GPU."),
+        GenerateTriangles => ("mesh.generate_triangle", "Generate a mesh triangle on the GPU."),
+    }
+}
+
+fn check_words(n: Option<usize>) -> Result<usize, String> {
+    n.filter(|&w| w <= MAX_WORDS)
+        .ok_or_else(|| "mesh shader arguments exceed the buffer limit".to_owned())
 }
 
 impl Stage {
-    pub const ALL: [Self; 4] = [
-        Self::Vertex,
-        Self::Fragment,
-        Self::GenerateVertices,
-        Self::GenerateTriangles,
-    ];
-
     pub fn parameter(self) -> &'static str {
-        match self {
-            Self::Vertex => "vertex",
-            Self::Fragment => "fragment",
-            Self::GenerateVertices => "generate_vertex",
-            Self::GenerateTriangles => "generate_triangle",
-        }
+        self.name().strip_prefix("mesh.").unwrap()
     }
 
     pub fn generated(self) -> bool {
         matches!(self, Self::GenerateVertices | Self::GenerateTriangles)
     }
 
-    pub fn declaration(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Vertex => (
-                "mesh.vertex",
-                "Compile a function that moves Mesh3D vertices in object space.",
-            ),
-            Self::Fragment => (
-                "mesh.fragment",
-                "Compile a function that shades Mesh3D fragments.",
-            ),
-            Self::GenerateVertices => {
-                ("mesh.generate_vertex", "Generate a mesh vertex on the GPU.")
-            }
-            Self::GenerateTriangles => (
-                "mesh.generate_triangle",
-                "Generate a mesh triangle on the GPU.",
-            ),
-        }
-    }
-
     pub fn ty(self) -> Type {
         self.program_type(true)
     }
 
+    fn program_type_arc(self, textured: bool) -> &'static Arc<Type> {
+        static CACHE: OnceLock<[Arc<Type>; 8]> = OnceLock::new();
+        let types = CACHE.get_or_init(|| {
+            let build = |stage: Stage, with_textures: bool| {
+                let mut fields = vec![
+                    Type::String,
+                    Type::list(Type::number()),
+                    Type::number(),
+                    Type::String,
+                    Type::vec(Type::number(), 2),
+                ];
+                if with_textures {
+                    fields.push(Type::list(Type::Texture));
+                }
+                Arc::new(Type::Enum {
+                    name: stage.name().into(),
+                    variants: [("program".into(), fields)].into(),
+                })
+            };
+            [
+                build(Stage::Vertex, false),
+                build(Stage::Vertex, true),
+                build(Stage::Fragment, false),
+                build(Stage::Fragment, true),
+                build(Stage::GenerateVertices, false),
+                build(Stage::GenerateVertices, true),
+                build(Stage::GenerateTriangles, false),
+                build(Stage::GenerateTriangles, true),
+            ]
+        });
+        let index = match self {
+            Self::Vertex => 0,
+            Self::Fragment => 2,
+            Self::GenerateVertices => 4,
+            Self::GenerateTriangles => 6,
+        } + usize::from(textured);
+        &types[index]
+    }
+
     fn program_type(self, textured: bool) -> Type {
-        let mut fields = vec![
-            Type::String,
-            super::projection::list_type(Type::Numeric(Unit::Number)),
-            Type::Numeric(Unit::Number),
-            Type::String,
-            super::projection::vector_type(Type::Numeric(Unit::Number), 2),
-        ];
-        if textured {
-            fields.push(super::projection::list_type(Type::Texture));
-        }
-        Type::Enum {
-            name: self.declaration().0.into(),
-            variants: [("program".into(), fields)].into(),
-        }
+        (**self.program_type_arc(textured)).clone()
     }
 
     pub fn signature(self) -> (Vec<(&'static str, Type, bool)>, Type) {
@@ -88,8 +91,8 @@ impl Stage {
                 ("wgsl", Type::String, true),
                 ("layout", Type::String, true),
                 ("inputs", Type::Unknown, true),
-                ("work", Type::Numeric(Unit::Number), true),
-                ("text_ops", Type::Numeric(Unit::Number), true),
+                ("work", Type::number(), true),
+                ("text_ops", Type::number(), true),
                 ("literals", Type::String, true),
                 ("varying", Type::String, true),
             ],
@@ -98,24 +101,17 @@ impl Stage {
     }
 
     pub fn compile(self, args: &OrdMap<String, Value>) -> Result<Value, String> {
-        let get = |key| args.get(key).ok_or_else(|| format!("missing shader {key}"));
-        let source = get("wgsl")?;
-        validate_source(source.string()?)?;
-        let layout: Vec<(String, Input)> =
-            serde_json::from_str(get("layout")?.string()?).map_err(|error| error.to_string())?;
-        if self != Self::Fragment && layout.iter().any(|(_, input)| input.has_texture()) {
+        let a = Args::named(args, "shader");
+        let source = a.str("wgsl")?;
+        validate_source(source)?;
+        let layout = parse_layout(a.str("layout")?)?;
+        if self != Self::Fragment && layout.iter().any(|(_, i)| i.has_texture()) {
             return Err("texture inputs require a mesh fragment function".into());
         }
-        let Value::Record(inputs) = get("inputs")? else {
-            return Err("expected a record of shader inputs".into());
-        };
-        let slots = layout.iter().try_fold(1usize, |slots, (_, input)| {
-            slots
-                .checked_add(input.width()?)
-                .filter(|n| *n <= MAX_WORDS)
-                .ok_or_else(|| "mesh shader arguments exceed the buffer limit".to_owned())
-        })?;
-        let literals = get("literals")?.string()?;
+        let inputs = a.fields("inputs")?;
+        let slots = layout
+            .iter()
+            .try_fold(1usize, |s, (_, i)| check_words(s.checked_add(i.width()?)))?;
         let mut buffer = ArgumentBuffer {
             words: vec![0; slots],
             address_tag: if self == Self::Vertex {
@@ -126,63 +122,50 @@ impl Stage {
             text_bytes: 0,
             textures: Vec::new(),
         };
-        let address = buffer.text(literals)?;
-        buffer.words[0] = address;
+        buffer.words[0] = buffer.text(a.str("literals")?)?;
         let mut offset = 1;
-        for (name, input) in layout {
+        for (name, input) in layout.iter() {
             let value = inputs
-                .get(&name)
+                .get(name)
                 .ok_or_else(|| format!("missing shader argument {name}"))?;
             input.pack(value, offset, &mut buffer)?;
             offset += input.width()?;
         }
-        let varying = get("varying")?.string()?;
+        let varying = a.str("varying")?;
         read_varying(varying)?;
         Ok(self.program_value(&Program {
-            source: source.string()?.into(),
+            source: source.into(),
             words: buffer.words.into(),
-            instructions: get("work")?.number()?.usize()?.max(1),
+            instructions: a.usize("work")?.max(1),
             varying: varying.into(),
-            text: [get("text_ops")?.number()?.usize()?, buffer.text_bytes],
+            text: [a.usize("text_ops")?, buffer.text_bytes],
             textures: buffer.textures.into(),
         }))
     }
 
     pub fn value(self, program: Option<&Program>) -> Value {
-        program.map_or(Value::None, |program| {
-            Value::Some(Arc::new(self.program_value(program)))
-        })
+        Value::opt(program.map(|p| self.program_value(p)))
     }
 
-    fn program_value(self, program: &Program) -> Value {
-        let number = |word: u64| {
-            Value::Number(Number {
-                unit: Unit::Number,
-                value: Fraction::from(word),
-            })
-        };
-        let words = program
-            .words
-            .iter()
-            .map(|&word| number(u64::from(word)))
-            .collect();
+    fn program_value(self, p: &Program) -> Value {
         Value::Variant {
-            ty: Arc::new(self.ty()),
+            ty: self.program_type_arc(true).clone(),
             tag: "program".into(),
             fields: vec![
-                Value::String(program.source.clone()),
-                Value::List(List::typed(Type::Numeric(Unit::Number), words)),
-                number(program.instructions as u64),
-                Value::String(program.varying.clone()),
-                Value::List(program.text.map(|n| number(n as u64)).to_vec().into()),
+                Value::String(p.source.clone()),
+                Value::List(List::typed(
+                    Type::number(),
+                    p.words
+                        .iter()
+                        .map(|&w| Value::scalar(u64::from(w)))
+                        .collect(),
+                )),
+                Value::scalar(p.instructions as u64),
+                Value::String(p.varying.clone()),
+                Value::List(p.text.map(|n| Value::scalar(n as u64)).to_vec().into()),
                 Value::List(List::typed(
                     Type::Texture,
-                    program
-                        .textures
-                        .iter()
-                        .cloned()
-                        .map(Value::Texture)
-                        .collect(),
+                    p.textures.iter().cloned().map(Value::Texture).collect(),
                 )),
             ]
             .into(),
@@ -214,13 +197,55 @@ impl Program {
             + self
                 .textures
                 .iter()
-                .map(|texture| texture.retained_bytes())
+                .map(|t| t.retained_bytes())
                 .sum::<usize>()
+    }
+
+    pub(crate) fn validate_reactive_budget(
+        value: &Value,
+        max_bytes: usize,
+        max_items: usize,
+    ) -> Result<(), String> {
+        let Value::Variant { fields, .. } = value else {
+            return Err("expected mesh shader program variant".into());
+        };
+        let [
+            Value::String(source),
+            Value::List(words),
+            _,
+            Value::String(varying),
+            Value::List(text),
+            resources @ ..,
+        ] = fields.as_ref()
+        else {
+            return Err("invalid mesh shader program".into());
+        };
+        let mut items = 1usize
+            .saturating_add(fields.len())
+            .saturating_add(words.len())
+            .saturating_add(text.len());
+        let mut bytes = std::mem::size_of::<Value>()
+            .saturating_mul(items)
+            .saturating_add(source.len())
+            .saturating_add(varying.len());
+        if let [Value::List(textures)] = resources {
+            items = items.saturating_add(textures.len());
+            for texture in textures.iter() {
+                let tex = texture.texture()?;
+                bytes = bytes
+                    .saturating_add(std::mem::size_of_val(tex.as_ref()))
+                    .saturating_add(tex.retained_bytes());
+            }
+        }
+        if items > max_items || bytes > max_bytes {
+            return Err("mesh shader program exceeds the retained value budget".into());
+        }
+        Ok(())
     }
 
     pub fn read(stage: Stage, value: &Value) -> Result<Self, String> {
         let Value::Variant { ty, tag, fields } = value else {
-            return Err(format!("expected {}", stage.declaration().0));
+            return Err(format!("expected {}", stage.name()));
         };
         let [
             Value::String(source),
@@ -235,7 +260,8 @@ impl Program {
         };
         validate_source(source)?;
         read_varying(varying)?;
-        if **ty != stage.program_type(!resources.is_empty())
+        let expected_ty = stage.program_type_arc(!resources.is_empty());
+        if (!Arc::ptr_eq(ty, expected_ty) && **ty != **expected_ty)
             || tag != "program"
             || !(1..=MAX_WORDS).contains(&words.len())
         {
@@ -247,44 +273,75 @@ impl Program {
                 if list.is_empty() || stage == Stage::Fragment && list.len() <= MAX_TEXTURES =>
             {
                 list.iter()
-                    .map(|value| match value {
-                        Value::Texture(texture) => Ok(texture.clone()),
-                        _ => Err("invalid mesh shader texture"),
-                    })
+                    .map(|v| v.texture().cloned())
                     .collect::<Result<Vec<_>, _>>()?
             }
             _ => return Err("invalid mesh shader texture list".into()),
         };
         let words = words
             .iter()
-            .map(|value| {
-                u32::try_from(value.number()?.usize()?)
+            .map(|v| {
+                u32::try_from(v.number()?.usize()?)
                     .map_err(|_| "mesh shader word is outside u32".into())
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let (Some(operations), Some(bytes), 2) = (text.get(0), text.get(1), text.len()) else {
+        let (Some(ops), Some(bytes), 2) = (text.get(0), text.get(1), text.len()) else {
             return Err("invalid mesh shader string work budget".into());
         };
         Ok(Self {
             source: source.clone(),
             words: words.into(),
             instructions: work.number()?.usize()?.max(1),
-            text: [operations.number()?.usize()?, bytes.number()?.usize()?],
+            text: [ops.number()?.usize()?, bytes.number()?.usize()?],
             varying: varying.clone(),
             textures: textures.into(),
         })
     }
 }
 
+type LayoutEntries = Arc<[(String, Input)]>;
+
+fn parse_layout(source: &str) -> Result<LayoutEntries, String> {
+    static CACHE: OnceLock<Mutex<HashMap<String, LayoutEntries>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(parsed) = cache
+        .lock()
+        .expect("mesh layout cache")
+        .get(source)
+        .cloned()
+    {
+        return Ok(parsed);
+    }
+    let parsed: Arc<[(String, Input)]> = serde_json::from_str::<Vec<(String, Input)>>(source)
+        .map_err(|e| e.to_string())?
+        .into();
+    let mut guard = cache.lock().expect("mesh layout cache");
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    guard.insert(source.to_owned(), parsed.clone());
+    Ok(parsed)
+}
+
 fn read_varying(source: &str) -> Result<(), String> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err("mesh shader varying layout exceeds the size limit".into());
     }
+    static CACHE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashSet::new()));
+    if cache.lock().expect("mesh varying cache").contains(source) {
+        return Ok(());
+    }
     let layout = serde_json::from_str::<Option<Input>>(source)
-        .map_err(|error| format!("invalid mesh shader varying layout: {error}"))?;
-    if layout.is_some_and(|input| input.has_texture()) {
+        .map_err(|e| format!("invalid mesh shader varying layout: {e}"))?;
+    if layout.is_some_and(|i| i.has_texture()) {
         return Err("mesh shader varyings cannot carry textures".into());
     }
+    let mut guard = cache.lock().expect("mesh varying cache");
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    guard.insert(source.to_owned());
     Ok(())
 }
 
@@ -320,33 +377,21 @@ impl Input {
             | Self::DynamicList(item)
             | Self::Array(item)
             | Self::Optional(item) => item.has_texture(),
-            Self::Record(fields) => fields.iter().any(|(_, field)| field.has_texture()),
+            Self::Record(fields) => fields.iter().any(|(_, f)| f.has_texture()),
             _ => false,
         }
     }
 
     pub fn width(&self) -> Result<usize, String> {
-        let limit = || "mesh shader argument exceeds the buffer limit".to_owned();
         match self {
             Self::Scalar(_) | Self::Bool | Self::Texture => Ok(1),
-            Self::Color | Self::Array(_) | Self::DynamicList(_) => Ok(4),
-            Self::Record(fields) => fields.iter().try_fold(0usize, |width, (_, field)| {
-                width
-                    .checked_add(field.width()?)
-                    .filter(|width| *width <= MAX_WORDS)
-                    .ok_or_else(limit)
-            }),
-            Self::List(item, count) => item
-                .width()?
-                .checked_mul(*count)
-                .filter(|width| *width <= MAX_WORDS)
-                .ok_or_else(limit),
             Self::String => Ok(3),
-            Self::Optional(inner) => inner
-                .width()?
-                .checked_add(1)
-                .filter(|n| *n <= MAX_WORDS)
-                .ok_or_else(limit),
+            Self::Color | Self::Array(_) | Self::DynamicList(_) => Ok(4),
+            Self::Record(fields) => fields
+                .iter()
+                .try_fold(0usize, |w, (_, f)| check_words(w.checked_add(f.width()?))),
+            Self::List(item, count) => check_words(item.width()?.checked_mul(*count)),
+            Self::Optional(inner) => check_words(inner.width()?.checked_add(1)),
         }
     }
 
@@ -358,11 +403,11 @@ impl Input {
     ) -> Result<(), String> {
         match self {
             Self::Scalar(unit) => {
-                let number = value.number()?;
-                if number.unit != *unit {
+                let n = value.number()?;
+                if n.unit != *unit {
                     return Err(format!("expected {unit:?} shader argument"));
                 }
-                let scalar = super::to_f64(number.value)? as f32;
+                let scalar = super::to_f64(n.value)? as f32;
                 if !scalar.is_finite() {
                     return Err("mesh shader argument is outside the finite f32 range".into());
                 }
@@ -370,45 +415,35 @@ impl Input {
             }
             Self::Bool => buffer.words[offset] = u32::from(value.boolean()?),
             Self::Texture => {
-                let Value::Texture(texture) = value else {
-                    return Err("expected shader Texture".into());
-                };
-                let index = buffer
+                let tex = value.texture()?;
+                let index = match buffer
                     .textures
                     .iter()
-                    .position(|item| item.revision() == texture.revision());
-                let index = if let Some(index) = index {
-                    index
-                } else {
-                    if buffer.textures.len() >= MAX_TEXTURES {
-                        return Err(format!(
-                            "a mesh fragment function accepts up to {MAX_TEXTURES} textures"
-                        ));
+                    .position(|t| t.revision() == tex.revision())
+                {
+                    Some(i) => i,
+                    None => {
+                        if buffer.textures.len() >= MAX_TEXTURES {
+                            return Err(format!(
+                                "a mesh fragment function accepts up to {MAX_TEXTURES} textures"
+                            ));
+                        }
+                        buffer.textures.push(tex.clone());
+                        buffer.textures.len() - 1
                     }
-                    buffer.textures.push(texture.clone());
-                    buffer.textures.len() - 1
                 };
                 buffer.words[offset] = index as u32;
             }
-            Self::Color => {
-                let Value::Color(color) = value else {
-                    return Err("expected shader Color".into());
-                };
-                buffer.words[offset..offset + 4].copy_from_slice(&color.srgba()?.map(f32::to_bits));
-            }
+            Self::Color => buffer.words[offset..offset + 4]
+                .copy_from_slice(&value.color()?.srgba()?.map(f32::to_bits)),
             Self::Record(fields) => {
-                let Value::Record(record) = value else {
-                    return Err("expected shader record".into());
-                };
+                let record = value.fields()?;
                 let mut offset = offset;
                 for (name, field) in fields {
-                    field.pack(
-                        record
-                            .get(name)
-                            .ok_or_else(|| format!("missing shader field {name}"))?,
-                        offset,
-                        buffer,
-                    )?;
+                    let v = record
+                        .get(name)
+                        .ok_or_else(|| format!("missing shader field {name}"))?;
+                    field.pack(v, offset, buffer)?;
                     offset += field.width()?;
                 }
             }
@@ -417,10 +452,7 @@ impl Input {
                 if list.len() != *count {
                     return Err("shader list length does not match its layout".into());
                 }
-                let stride = item.width()?;
-                for (index, value) in list.iter().enumerate() {
-                    item.pack(value, offset + index * stride, buffer)?;
-                }
+                item.pack_seq(list.iter(), offset, buffer)?;
             }
             Self::String => {
                 let text = value.string()?;
@@ -433,9 +465,9 @@ impl Input {
             }
             Self::Optional(item) => match value {
                 Value::None => {}
-                Value::Some(value) => {
+                Value::Some(v) => {
                     buffer.words[offset] = 1;
-                    item.pack(value, offset + 1, buffer)?;
+                    item.pack(v, offset + 1, buffer)?;
                 }
                 _ => return Err("expected shader Option".into()),
             },
@@ -447,24 +479,34 @@ impl Input {
                     (Self::DynamicList(_), Value::List(list)) => (&[][..], &list.values),
                     _ => return Err("expected shader Array or List".into()),
                 };
-                let stride = item.width()?;
-                let dimensions = buffer.append(shape.len())?;
-                for (slot, &size) in buffer.words[dimensions..].iter_mut().zip(shape) {
+                let dims = buffer.append(shape.len())?;
+                for (slot, &size) in buffer.words[dims..].iter_mut().zip(shape) {
                     *slot = (size as f32).to_bits();
                 }
-                let start = buffer.append(values.len().saturating_mul(stride))?;
-                let [start_address, shape_address] =
-                    [buffer.address(start), buffer.address(dimensions)];
+                let start = buffer.append(values.len().saturating_mul(item.width()?))?;
+                let start_addr = buffer.address(start);
+                let dims_addr = buffer.address(dims);
                 buffer.words[offset..offset + 4].copy_from_slice(&[
-                    start_address,
+                    start_addr,
                     u32::try_from(values.len()).map_err(|_| "shader Array length exceeds u32")?,
-                    shape_address,
+                    dims_addr,
                     shape.len() as u32,
                 ]);
-                for (index, value) in values.iter().enumerate() {
-                    item.pack(value, start + index * stride, buffer)?;
-                }
+                item.pack_seq(values.iter(), start, buffer)?;
             }
+        }
+        Ok(())
+    }
+
+    fn pack_seq<'a>(
+        &self,
+        items: impl Iterator<Item = &'a Value>,
+        offset: usize,
+        buffer: &mut ArgumentBuffer,
+    ) -> Result<(), String> {
+        let stride = self.width()?;
+        for (i, v) in items.enumerate() {
+            self.pack(v, offset + i * stride, buffer)?;
         }
         Ok(())
     }
@@ -484,10 +526,7 @@ impl ArgumentBuffer {
 
     fn append(&mut self, count: usize) -> Result<usize, String> {
         let start = self.words.len();
-        let end = start
-            .checked_add(count)
-            .filter(|count| *count <= MAX_WORDS)
-            .ok_or("mesh shader arguments exceed the buffer limit")?;
+        let end = check_words(start.checked_add(count))?;
         self.words.resize(end, 0);
         Ok(start)
     }
@@ -506,8 +545,8 @@ pub type Model = [[f64; 3]; 4];
 pub const IDENTITY: Model = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
 
 pub fn model(values: Option<&Value>) -> Result<Model, String> {
-    values.map_or(Ok(IDENTITY), |values| {
-        super::projection::read_points::<3>(values, Unit::Number)?
+    values.map_or(Ok(IDENTITY), |v| {
+        super::projection::read_points::<3>(v, Unit::Number)?
             .try_into()
             .map_err(|_| "mesh model requires four vectors".to_owned())
     })
@@ -518,14 +557,7 @@ pub fn transform(model: &Model, position: [f64; 3]) -> panko::DVec3 {
     x * position[0] + y * position[1] + z * position[2] + offset
 }
 
-pub struct Mesh {
-    pub vertices: Vec<[f32; 3]>,
-    pub normals: Vec<[f32; 3]>,
-    pub indices: Vec<u32>,
-    pub camera: [[f32; 4]; 3],
-    pub zoom: f32,
-    pub weight_z: f32,
-    pub clip_depth: [f32; 2],
+pub struct Material {
     pub vertex: Option<Arc<Program>>,
     pub fragment: Option<Arc<Program>>,
     pub fill: crate::Paint,
@@ -544,81 +576,54 @@ pub struct Generator {
 
 impl Generator {
     pub const COUNTS: [&str; 2] = ["vertex_count", "triangle_count"];
+    pub const STAGES: [Stage; 2] = [Stage::GenerateVertices, Stage::GenerateTriangles];
     const MAX_VERTICES: usize = u16::MAX as usize + 1;
     const MAX_TRIANGLES: usize = 2 * Self::MAX_VERTICES;
 
     pub fn ty() -> Type {
-        Type::Record(
-            [
-                (Self::COUNTS[0].into(), Type::Numeric(Unit::Number)),
-                (Self::COUNTS[1].into(), Type::Numeric(Unit::Number)),
-                (
-                    Stage::GenerateVertices.parameter().into(),
-                    Stage::GenerateVertices.ty(),
-                ),
-                (
-                    Stage::GenerateTriangles.parameter().into(),
-                    Stage::GenerateTriangles.ty(),
-                ),
-            ]
-            .into(),
+        Type::record(
+            Self::COUNTS
+                .map(|k| (k, Type::number()))
+                .into_iter()
+                .chain(Self::STAGES.map(|s| (s.parameter(), s.ty()))),
         )
     }
 
     pub fn read(value: &Value) -> Result<Self, String> {
-        let Value::Record(fields) = value else {
-            return Err(
-                "mesh generator requires output counts and both generation functions".into(),
-            );
-        };
-        let get = |name| {
-            fields
-                .get(name)
-                .ok_or_else(|| format!("mesh generator missing {name}"))
-        };
-        let count = |name, minimum, maximum| {
-            let count = get(name)?.number()?.usize()?;
-            if (minimum..=maximum).contains(&count) {
-                Ok(count as u32)
-            } else {
-                Err(format!(
-                    "mesh generator {name} must be between {minimum} and {maximum}"
-                ))
-            }
+        let fields = value.fields().map_err(|_| {
+            "mesh generator requires output counts and both generation functions".to_owned()
+        })?;
+        let a = Args::named(fields, "mesh generator");
+        let count = |name, min, max| {
+            let n = a.usize(name)?;
+            (min..=max)
+                .contains(&n)
+                .then_some(n as u32)
+                .ok_or_else(|| format!("mesh generator {name} must be between {min} and {max}"))
         };
         Ok(Self {
             vertex_count: count(Self::COUNTS[0], 3, Self::MAX_VERTICES)?,
             triangle_count: count(Self::COUNTS[1], 1, Self::MAX_TRIANGLES)?,
-            vertices: Program::read(
-                Stage::GenerateVertices,
-                get(Stage::GenerateVertices.parameter())?,
-            )?,
-            triangles: Program::read(
-                Stage::GenerateTriangles,
-                get(Stage::GenerateTriangles.parameter())?,
-            )?,
+            vertices: Program::read(Self::STAGES[0], a.req(Self::STAGES[0].parameter())?)?,
+            triangles: Program::read(Self::STAGES[1], a.req(Self::STAGES[1].parameter())?)?,
         })
     }
 
     pub fn value(&self) -> Value {
-        let size = |n| {
-            Value::Number(Number {
-                unit: Unit::Number,
-                value: Fraction::from(u64::from(n)),
-            })
-        };
-        let program = |stage: Stage, program: &Program| {
-            (stage.parameter().to_owned(), stage.program_value(program))
-        };
-        Value::Record(
-            [
-                (Self::COUNTS[0].into(), size(self.vertex_count)),
-                (Self::COUNTS[1].into(), size(self.triangle_count)),
-                program(Stage::GenerateVertices, &self.vertices),
-                program(Stage::GenerateTriangles, &self.triangles),
-            ]
-            .into_iter()
-            .collect(),
-        )
+        Value::record([
+            (Self::COUNTS[0], Value::scalar(u64::from(self.vertex_count))),
+            (
+                Self::COUNTS[1],
+                Value::scalar(u64::from(self.triangle_count)),
+            ),
+            (
+                Self::STAGES[0].parameter(),
+                Self::STAGES[0].program_value(&self.vertices),
+            ),
+            (
+                Self::STAGES[1].parameter(),
+                Self::STAGES[1].program_value(&self.triangles),
+            ),
+        ])
     }
 }

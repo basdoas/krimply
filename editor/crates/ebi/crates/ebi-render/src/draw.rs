@@ -1,6 +1,6 @@
 use crate::{
     Recording, Renderer,
-    geometry::{self, Mesh, Rect, corners, rect},
+    geometry::{self, Mesh, Rect, corners, rect, rect_size},
 };
 use ebi_core::{
     math::to_f64,
@@ -8,7 +8,7 @@ use ebi_core::{
     *,
 };
 use ebi_data::media::Prepared;
-use ika::draw::{self, Corners, StrokeOptions};
+use ika::draw::{self, Corners, FillRule, Path, StrokeOptions};
 use panko::{Affine2, Vec2 as Point};
 use std::sync::Arc;
 
@@ -18,16 +18,11 @@ use ika::gpu::{
     scene::{self as render, Clip, Region},
 };
 
-pub(crate) fn brush_for_paint(
-    paint: &Paint,
-    bounds: Rect,
-    to_paint: Affine2,
-) -> Result<Brush, String> {
-    let mut axis = [0.; 3];
-    let stops = match paint {
-        Paint::Solid(color) => vec![paint_stop(0.into(), color)?],
+fn brush_for_paint(paint: &Paint, bounds: Rect) -> Result<Brush, String> {
+    match paint {
+        Paint::Solid(color) => Ok(Brush::solid(panko::Color::from(color.srgba()?))),
         Paint::LinearGradient { angle, stops } => {
-            let endpoints = math::paint::gradient_endpoints(
+            let [start, end] = math::paint::gradient_endpoints(
                 [
                     bounds.min.x.into(),
                     bounds.min.y.into(),
@@ -35,21 +30,54 @@ pub(crate) fn brush_for_paint(
                     bounds.max.y.into(),
                 ],
                 *angle,
-            )?;
-            let [start, end] = endpoints.map(|p| Point::new(p[0] as f32, p[1] as f32));
-            axis = Brush::linear_axis(start, end, to_paint);
-            stops
+            )?
+            .map(|p| Point::new(p[0] as f32, p[1] as f32));
+            let stops = stops
                 .iter()
-                .map(|stop| paint_stop(stop.offset, &stop.color))
-                .collect::<Result<_, _>>()?
+                .map(|s| {
+                    let [r, g, b, a] = s.color.srgba()?;
+                    Ok([r, g, b, a, to_f64(s.offset)? as f32])
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(Brush::linear(
+                stops,
+                Brush::linear_axis(start, end, Affine2::IDENTITY),
+                render::Spread::Pad,
+            ))
         }
-    };
-    Ok(Brush::linear(stops, axis, render::Spread::Pad))
+    }
 }
 
-fn paint_stop(offset: Fraction, color: &Color) -> Result<[f32; 5], String> {
-    let [r, g, b, a] = color.srgba()?;
-    Ok([r, g, b, a, to_f64(offset)? as f32])
+fn brush_transparent(brush: &Brush) -> bool {
+    brush.stops.iter().all(|stop| stop[3] <= 0.)
+}
+
+fn stroke_opts(width: f32, style: StrokeStyle) -> StrokeOptions {
+    let cap = match style.cap {
+        LineCap::Butt => draw::LineCap::Butt,
+        LineCap::Round => draw::LineCap::Round,
+        LineCap::Square => draw::LineCap::Square,
+    };
+    let join = match style.join {
+        LineJoin::Round => draw::LineJoin::Round,
+        LineJoin::Bevel => draw::LineJoin::Bevel,
+        LineJoin::Miter => draw::LineJoin::Miter,
+    };
+    draw::stroke_options(width)
+        .with_line_cap(cap)
+        .with_line_join(join)
+}
+
+fn bounds_of(points: impl IntoIterator<Item = Point>) -> Rect {
+    Rect::from_points(points.into_iter().map(|p| draw::Point::new(p.x, p.y)))
+}
+
+fn transformed_rect(transform: Affine2, bounds: Rect) -> Rect {
+    bounds_of(
+        corners(bounds)
+            .into_iter()
+            .map(|p| transform.transform_point2(Point::from_array(p))),
+    )
 }
 
 #[derive(Clone)]
@@ -57,14 +85,51 @@ pub(crate) enum Image {
     Bitmap(Arc<ebi_core::math::texture::Texture>),
     Shader(Arc<ebi_core::math::texture::shader::Image>),
     #[cfg(target_arch = "wasm32")]
-    WebVideo(std::rc::Rc<ika::video::BrowserFrame>),
+    WebVideo {
+        frame: std::rc::Rc<ika::video::BrowserFrame>,
+        depth: bool,
+    },
     #[cfg(not(target_arch = "wasm32"))]
     NativeVideo(crate::video::Frame),
+}
+
+enum SvgStyle<'a> {
+    Original(Option<&'a media::SvgPart>),
+    Tint(&'a Paint),
+}
+
+struct AsciinemaFrame {
+    recording: Arc<ika::asciinema::Recording>,
+    time_seconds: f64,
+    style: ika::asciinema::Style,
 }
 
 enum MediaImage {
     Raster(Image),
     Svg(Arc<ika::svg::Svg>),
+    Asciinema(AsciinemaFrame),
+}
+
+fn cached_asciinema(
+    fingerprint: &str,
+    bytes: &[u8],
+) -> Result<Arc<ika::asciinema::Recording>, String> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, Arc<ika::asciinema::Recording>>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with_borrow_mut(|cache| {
+        if let Some(hit) = cache.get(fingerprint) {
+            return Ok(hit.clone());
+        }
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let rec = Arc::new(ika::asciinema::Recording::parse(bytes)?);
+        cache.insert(fingerprint.to_owned(), rec.clone());
+        Ok(rec)
+    })
 }
 
 pub(crate) enum Surface {
@@ -84,47 +149,27 @@ impl Surface {
         transform: Affine2,
     ) -> Result<Option<Self>, String> {
         use render::materials::{Eggshell, Glass, Hatches, Marble, Paper};
-        let scale = transform
-            .matrix2
-            .x_axis
-            .length()
-            .min(transform.matrix2.y_axis.length());
+        let m = transform.matrix2;
+        let scale = m.x_axis.length().min(m.y_axis.length());
         let color = |value: &Color| value.srgba().map(panko::Color::from);
-        Ok(Some(match material {
+        let zero = Fraction::from(0);
+        let built = match material {
             Material::Glass {
                 blur,
                 refraction,
                 tint,
-            } if *blur == 0. && *refraction == 0. && tint.0.a == 0.into() => return Ok(None),
-            Material::Paper { color, .. } | Material::Eggshell { color, .. }
-                if color.0.a == 0.into() =>
-            {
-                return Ok(None);
-            }
-            Material::Hatches { color, width, .. } if color.0.a == 0.into() || *width == 0. => {
-                return Ok(None);
-            }
-            Material::Marble {
-                color,
-                vein,
-                contrast,
-                ..
-            } if color.0.a == 0.into() && (vein.0.a == 0.into() || *contrast == 0.) => {
-                return Ok(None);
-            }
-            Material::Glass {
-                blur,
-                refraction,
-                tint,
-            } => Self::BuiltIn(
+            } => {
+                if *blur == 0. && *refraction == 0. && tint.0.a == zero {
+                    return Ok(None);
+                }
                 Glass {
                     tint: color(tint)?,
                     blur: (blur * scale).min(128.),
                     refraction: (refraction * scale).min(128.),
                     corners: geometry::box_corners(element)?,
                 }
-                .material(),
-            ),
+                .material()
+            }
             Material::Paper {
                 color: base,
                 grain,
@@ -136,35 +181,42 @@ impl Surface {
                 grain,
                 scale,
             } => {
+                if base.0.a == zero {
+                    return Ok(None);
+                }
+                let seed = match material {
+                    Material::Paper { seed, .. } => *seed,
+                    _ => 0.,
+                };
                 let surface = Paper {
                     color: color(base)?,
                     grain: *grain,
                     scale: *scale,
-                    seed: match material {
-                        Material::Paper { seed, .. } => *seed,
-                        _ => 0.,
-                    },
+                    seed,
                 };
-                Self::BuiltIn(if matches!(material, Material::Paper { .. }) {
+                if matches!(material, Material::Paper { .. }) {
                     surface.material()
                 } else {
                     Eggshell(surface).material()
-                })
+                }
             }
             Material::Marble {
                 color: base,
                 vein,
                 contrast,
                 scale,
-            } => Self::BuiltIn(
+            } => {
+                if base.0.a == zero && (vein.0.a == zero || *contrast == 0.) {
+                    return Ok(None);
+                }
                 Marble {
                     color: color(base)?,
                     vein: color(vein)?,
                     contrast: *contrast,
                     scale: *scale,
                 }
-                .material(),
-            ),
+                .material()
+            }
             Material::Hatches {
                 color: ink,
                 density,
@@ -173,7 +225,10 @@ impl Surface {
                 crosshatch,
                 length,
                 roughness,
-            } => Self::BuiltIn(
+            } => {
+                if ink.0.a == zero || *width == 0. {
+                    return Ok(None);
+                }
                 Hatches {
                     color: color(ink)?,
                     density: *density,
@@ -183,20 +238,42 @@ impl Surface {
                     length: *length,
                     roughness: *roughness,
                 }
-                .material(),
-            ),
+                .material()
+            }
             Material::Shader {
                 source,
                 inputs,
                 backdrop,
                 work,
-            } => Self::Shader {
-                source: source.clone(),
-                inputs: *inputs,
-                backdrop: *backdrop,
-                work: *work,
-            },
-        }))
+            } => {
+                return Ok(Some(Self::Shader {
+                    source: source.clone(),
+                    inputs: *inputs,
+                    backdrop: *backdrop,
+                    work: *work,
+                }));
+            }
+        };
+        Ok(Some(Self::BuiltIn(built)))
+    }
+
+    fn ripple(ripple: &ebi_core::ripple::Ripple) -> Result<Option<Self>, String> {
+        if ripple.tint.0.a == 0.into() {
+            return Ok(None);
+        }
+        Ok(Some(Self::BuiltIn(
+            render::materials::Ripple {
+                tint: panko::Color::from(ripple.tint.srgba()?),
+                origin: [
+                    geometry::f32_frac(ripple.origin[0])?,
+                    geometry::f32_frac(ripple.origin[1])?,
+                ],
+                progress: geometry::f32_frac(ripple.phase)?,
+                elapsed_ms: (to_f64(ripple.elapsed)? * 1000.) as f32,
+                grain: geometry::f32_frac(ripple.grain)?,
+            }
+            .material(),
+        )))
     }
 
     fn material(&self) -> render::Material<'_> {
@@ -223,12 +300,66 @@ impl Surface {
     }
 }
 
+impl Image {
+    fn render_image(&self) -> render::Image<'_> {
+        match self {
+            Self::Bitmap(image) => render::Image::Bitmap {
+                revision: image.revision(),
+                size: [image.width(), image.height()],
+                pixels: image.pixels(),
+                sampling: render::ImageSampling::Nearest,
+                premultiplied: false,
+            },
+            #[cfg(target_arch = "wasm32")]
+            Self::WebVideo {
+                frame,
+                depth: false,
+            } if let Some(texture) = frame.external_texture() => {
+                render::Image::ExternalVideo(texture, render::ImageSampling::Linear)
+            }
+            #[cfg(target_arch = "wasm32")]
+            Self::WebVideo { frame, .. } => match frame.data() {
+                ika::video::BrowserVideo::External(video) => render::Image::WebVideo {
+                    frame: video,
+                    id: frame.id(),
+                    sampling: render::ImageSampling::Linear,
+                },
+                ika::video::BrowserVideo::Texture {
+                    view,
+                    premultiplied,
+                } => render::Image::Texture {
+                    view,
+                    sampling: render::ImageSampling::Linear,
+                    premultiplied: *premultiplied,
+                },
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NativeVideo(video) => render::Image::Input(video.frame.id()),
+            Self::Shader(image) => render::Image::Shader {
+                identity: Arc::as_ptr(image) as usize,
+                shader: render::Shader {
+                    wgsl: &image.kernel.wgsl,
+                    inputs: &image.kernel.inputs,
+                    size: image.size,
+                    groups: math::texture::shader::workgroups(image.size),
+                },
+            },
+        }
+    }
+}
+
+pub(crate) enum Payload {
+    Discs(Arc<[draw::Disc]>),
+    Plain,
+    Face(Arc<math::spatial::Face>),
+    Stroke(Arc<math::spatial::Stroke>, f32),
+    Image(Image),
+    Surface(Surface),
+}
+
 pub(crate) struct Primitive {
     pub geometry: render::Geometry,
-    pub face: Option<Arc<math::spatial::Face>>,
-    pub stroke: Option<(Arc<math::spatial::Stroke>, f32)>,
-    pub image: Option<Image>,
-    surface: Option<Surface>,
+    pub payload: Payload,
     pub stroke_hit: bool,
     pub hit: Option<Arc<crate::Hit>>,
 }
@@ -240,7 +371,11 @@ pub(crate) enum Command {
     },
     Draw(Box<Primitive>),
     Mesh(
-        Box<(render::Geometry, math::mesh_shader::Mesh)>,
+        Box<(
+            render::Geometry,
+            ika::scene_3d::Projection,
+            ika::scene_3d::Mesh<math::mesh_shader::Material>,
+        )>,
         Rect,
         Arc<crate::Hit>,
     ),
@@ -255,71 +390,58 @@ pub(crate) enum Command {
     Replay(Arc<Recording>),
 }
 
+impl Command {
+    pub(crate) fn preserves_opaque_alpha(&self) -> bool {
+        match self {
+            Self::Draw(draw) => !matches!(&draw.payload, Payload::Surface(_)),
+            Self::Canvas { .. } | Self::Mesh(..) | Self::Layer { .. } => true,
+            Self::Replay(recording) => recording.preserves_opaque_alpha,
+        }
+    }
+}
+
 impl render::DrawCommand for Command {
     fn draw_command(&self) -> render::Command<'_, Self> {
-        if let Self::Draw(draw) = self
-            && let Some(surface) = &draw.surface
-        {
-            return render::Command::Material {
-                geometry: &draw.geometry,
-                material: surface.material(),
-            };
-        }
         match self {
-            Self::Draw(draw) if let Some((stroke, width)) = &draw.stroke => {
-                render::Command::Stroke {
+            Self::Draw(draw) => match &draw.payload {
+                Payload::Surface(surface) => render::Command::Material {
+                    geometry: &draw.geometry,
+                    material: surface.material(),
+                    values: None,
+                },
+                Payload::Stroke(stroke, width) => render::Command::Stroke {
                     geometry: &draw.geometry,
                     stroke: render::Stroke {
                         points: &stroke.points,
                         camera: stroke.camera,
                         width: *width,
                     },
-                }
-            }
-            Self::Draw(draw) => render::Command::Draw {
-                geometry: &draw.geometry,
-                projection: draw.face.as_ref().map(|face| render::Projection {
-                    positions: &face.positions,
-                    normals: &face.normals,
-                    zoom: face.zoom,
-                    weight_z: face.weight_z,
-                    clip_depth: face.clip_depth,
-                }),
-                image: draw.image.as_ref().map(|image| match image {
-                    Image::Bitmap(image) => render::Image::Bitmap {
-                        revision: image.revision(),
-                        size: [image.width(), image.height()],
-                        pixels: image.pixels(),
-                        sampling: render::ImageSampling::Nearest,
-                        premultiplied: false,
-                    },
-                    #[cfg(target_arch = "wasm32")]
-                    Image::WebVideo(frame) => match frame.data() {
-                        ika::video::BrowserVideo::External(video) => render::Image::WebVideo {
-                            frame: video,
-                            id: frame.id(),
-                        },
-                        ika::video::BrowserVideo::Texture {
-                            view,
-                            premultiplied,
-                        } => render::Image::Texture {
-                            view,
-                            sampling: render::ImageSampling::Linear,
-                            premultiplied: *premultiplied,
-                        },
-                    },
-                    #[cfg(not(target_arch = "wasm32"))]
-                    Image::NativeVideo(video) => render::Image::Input(video.frame.id()),
-                    Image::Shader(image) => render::Image::Shader {
-                        identity: Arc::as_ptr(image) as usize,
-                        shader: render::Shader {
-                            wgsl: &image.kernel.wgsl,
-                            inputs: &image.kernel.inputs,
-                            size: image.size,
-                            groups: math::texture::shader::workgroups(image.size),
-                        },
-                    },
-                }),
+                },
+                Payload::Discs(discs) => render::Command::Discs {
+                    geometry: &draw.geometry,
+                    discs,
+                },
+                Payload::Plain => render::Command::Draw {
+                    geometry: &draw.geometry,
+                    projection: None,
+                    image: None,
+                },
+                Payload::Face(f) => render::Command::Draw {
+                    geometry: &draw.geometry,
+                    projection: Some(render::Projection {
+                        positions: &f.positions,
+                        normals: &f.normals,
+                        zoom: f.zoom,
+                        weight: [f.weight_z, 1.],
+                        clip_depth: f.clip_depth,
+                    }),
+                    image: None,
+                },
+                Payload::Image(image) => render::Command::Draw {
+                    geometry: &draw.geometry,
+                    projection: None,
+                    image: Some(image.render_image()),
+                },
             },
             Self::Layer {
                 depth,
@@ -336,42 +458,41 @@ impl render::DrawCommand for Command {
                 effect: filter.map_or(render::LayerEffect::Normal, render::LayerEffect::Pixel),
             },
             Self::Mesh(draw, ..) => {
-                let (geometry, mesh) = draw.as_ref();
+                let (geometry, projection, mesh) = draw.as_ref();
+                let material = &mesh.material;
+                fn program(p: &math::mesh_shader::Program) -> render::MeshShader<'_> {
+                    render::MeshShader {
+                        source: &p.source,
+                        words: &p.words,
+                    }
+                }
                 render::Command::Mesh {
                     geometry,
                     mesh: render::ProgrammableMesh {
-                        projection: render::Projection {
-                            positions: &mesh.vertices,
-                            normals: &mesh.normals,
-                            zoom: mesh.zoom,
-                            weight_z: mesh.weight_z,
-                            clip_depth: mesh.clip_depth,
-                        },
-                        indices: &mesh.indices,
-                        camera: mesh.camera,
-                        opaque: mesh.opaque,
-                        vertex: mesh.vertex.as_deref().map(mesh_program),
-                        fragment: mesh.fragment.as_deref().map(mesh_program),
-                        textures: mesh
+                        vertex: material.vertex.as_deref().map(program),
+                        fragment: material.fragment.as_deref().map(program),
+                        textures: material
                             .fragment
                             .iter()
-                            .flat_map(|shader| shader.textures.iter())
-                            .map(|texture| render::MeshTexture {
-                                revision: texture.revision(),
-                                size: [texture.width(), texture.height()],
-                                pixels: texture.linear_pixels().map_or(
-                                    render::MeshPixels::Srgb8(texture.pixels()),
+                            .flat_map(|s| s.textures.iter())
+                            .map(|t| render::MeshTexture {
+                                revision: t.revision(),
+                                size: [t.width(), t.height()],
+                                pixels: t.linear_pixels().map_or(
+                                    render::MeshPixels::Srgb8(t.pixels()),
                                     render::MeshPixels::Linear16,
                                 ),
                             })
                             .collect(),
-                        generator: mesh.generator.as_deref().map(|generator| {
-                            render::MeshGenerator {
-                                counts: [generator.vertex_count, generator.triangle_count],
-                                vertices: mesh_program(&generator.vertices),
-                                triangles: mesh_program(&generator.triangles),
-                            }
-                        }),
+                        generator: material
+                            .generator
+                            .as_deref()
+                            .map(|g| render::MeshGenerator {
+                                counts: [g.vertex_count, g.triangle_count],
+                                vertices: program(&g.vertices),
+                                triangles: program(&g.triangles),
+                            }),
+                        ..mesh.draw(*projection, material.opaque)
                     },
                 }
             }
@@ -382,22 +503,14 @@ impl render::DrawCommand for Command {
 
     fn reads_backdrop(&self) -> bool {
         match self {
-            Self::Draw(draw) => draw
-                .surface
-                .as_ref()
-                .is_some_and(|surface| surface.material().backdrop.is_some()),
+            Self::Draw(draw) => {
+                matches!(&draw.payload, Payload::Surface(s) if s.material().backdrop.is_some())
+            }
             Self::Layer { backdrop, .. } => *backdrop,
             Self::Replay(recording) => recording.backdrop,
             Self::Mesh(..) => false,
             Self::Canvas { list, .. } => list.reads_backdrop(),
         }
-    }
-}
-
-fn mesh_program(program: &math::mesh_shader::Program) -> render::MeshShader<'_> {
-    render::MeshShader {
-        source: &program.source,
-        words: &program.words,
     }
 }
 
@@ -408,118 +521,139 @@ fn raster_extent(bounds: Rect) -> [usize; 2] {
 }
 
 fn raster_area(bounds: Rect) -> usize {
-    let [width, height] = raster_extent(bounds);
-    width.saturating_mul(height)
+    let [w, h] = raster_extent(bounds);
+    w.saturating_mul(h)
 }
 
 fn mesh_fragment_work(viewport: Rect, instructions: usize) -> usize {
-    // Charge raster coverage separately from parallel fragment work.
     let group = math::texture::shader::WORKGROUP as usize;
-    let [width, height] = raster_extent(viewport);
-    let pixels = width.saturating_mul(height);
-    let groups = width
-        .div_ceil(2 * group)
-        .saturating_mul(height.div_ceil(group));
-    pixels.saturating_add(groups.saturating_mul(instructions))
+    let [w, h] = raster_extent(viewport);
+    w.saturating_mul(h).saturating_add(
+        w.div_ceil(2 * group)
+            .saturating_mul(h.div_ceil(group))
+            .saturating_mul(instructions),
+    )
 }
 
 fn mesh_compute_work(items: usize, instructions: usize) -> usize {
-    // Charge shader work per parallel group and still count each output item.
     let group = math::texture::shader::WORKGROUP.pow(2) as usize;
     items.saturating_add(items.div_ceil(group).saturating_mul(instructions))
 }
 
+fn region_rect(region: Region) -> Rect {
+    let [x, y] = region.origin.map(|s| s as f32);
+    let [w, h] = region.size.map(|s| s as f32);
+    rect([x, y, x + w, y + h])
+}
+
 impl Command {
-    fn pixel_bounds(&self) -> Rect {
-        let (min, max) = match self {
-            Self::Mesh(_, bounds, _) => return *bounds,
-            Self::Draw(draw) => {
-                let bounds;
-                let vertices = if draw.stroke.is_some() {
-                    bounds = corners(draw.geometry.bounds).map(|point| point.to_array());
-                    bounds.as_slice()
-                } else {
-                    &draw.geometry.mesh.vertices
-                };
-                let mut vertices = vertices.iter().map(|&point| {
-                    draw.geometry
-                        .transform
-                        .transform_point2(Point::from_array(point))
-                });
-                let first = vertices.next().expect("nonempty triangle mesh");
-                vertices.fold((first, first), |(min, max), vertex| {
-                    (min.min(vertex), max.max(vertex))
-                })
+    pub(crate) fn visit<'a>(
+        commands: &'a [Self],
+        recurse_replay: &impl Fn(&Recording) -> bool,
+        emit: &mut impl FnMut(&'a Self),
+    ) {
+        for command in commands {
+            emit(command);
+            match command {
+                Self::Layer { commands, .. } => Self::visit(commands, recurse_replay, emit),
+                Self::Replay(rec) if recurse_replay(rec) => {
+                    Self::visit(&rec.commands, recurse_replay, emit)
+                }
+                _ => {}
             }
-            Self::Layer { region, .. } => region_rect_corners(*region),
-            Self::Canvas { list, .. } => {
-                region_rect_corners(list.bounds().expect("visible canvas"))
-            }
-            Self::Replay(recording) => (
-                Point::ZERO,
-                Point::new(recording.width as f32, recording.height as f32),
-            ),
-        };
-        rect([min.x, min.y, max.x, max.y])
+        }
     }
 
-    pub fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+    fn pixel_bounds(&self) -> Rect {
+        match self {
+            Self::Mesh(_, bounds, _) => *bounds,
+            Self::Draw(draw) if let Some(outline) = &draw.geometry.outline => {
+                transformed_rect(draw.geometry.transform, outline.bounds()).inflate(1., 1.)
+            }
+            Self::Draw(draw) if matches!(draw.payload, Payload::Discs(_)) => {
+                transformed_rect(draw.geometry.transform, draw.geometry.bounds).inflate(1., 1.)
+            }
+            Self::Draw(draw) if matches!(draw.payload, Payload::Stroke(..)) => {
+                transformed_rect(draw.geometry.transform, draw.geometry.bounds)
+            }
+            Self::Draw(draw) => bounds_of(draw.geometry.mesh.vertices.iter().map(|&p| {
+                draw.geometry
+                    .transform
+                    .transform_point2(Point::from_array(p))
+            })),
+            Self::Layer { region, .. } => region_rect(*region),
+            Self::Canvas { list, .. } => region_rect(list.bounds().expect("visible canvas")),
+            Self::Replay(rec) => rect_size([rec.width as f32, rec.height as f32]),
+        }
+    }
+
+    pub fn bytes_dedup(&self, seen_textures: &mut Vec<usize>) -> usize {
+        use std::mem::{size_of, size_of_val};
+        let mut charge_texture = |texture: &Arc<math::texture::Texture>| -> usize {
+            let ptr = Arc::as_ptr(texture) as usize;
+            if seen_textures.contains(&ptr) {
+                0
+            } else {
+                seen_textures.push(ptr);
+                texture.retained_bytes()
+            }
+        };
+        size_of::<Self>()
             + match self {
                 Self::Draw(draw) => {
-                    std::mem::size_of::<Primitive>()
+                    size_of::<Primitive>()
                         + draw.geometry.retained_bytes()
-                        + draw.face.as_ref().map_or(0, |face| {
-                            std::mem::size_of_val(face.positions.as_slice())
-                                + std::mem::size_of_val(face.normals.as_slice())
-                        })
-                        + draw.stroke.as_ref().map_or(0, |(stroke, _)| {
-                            std::mem::size_of_val(stroke.as_ref())
-                                + std::mem::size_of_val(stroke.points.as_slice())
-                        })
-                        + draw.image.as_ref().map_or(0, |image| match image {
-                            Image::Bitmap(image) => image.retained_bytes(),
-                            Image::Shader(image) => image.kernel.bytes(),
-                            #[cfg(target_arch = "wasm32")]
-                            Image::WebVideo(_) => 0,
-                            #[cfg(not(target_arch = "wasm32"))]
-                            Image::NativeVideo(_) => 0,
-                        })
-                        + match &draw.surface {
-                            Some(Surface::Shader { source, .. }) => source.len(),
-                            _ => 0,
+                        + match &draw.payload {
+                            Payload::Plain => 0,
+                            Payload::Discs(discs) => size_of_val(discs.as_ref()),
+                            Payload::Face(f) => {
+                                size_of_val(f.positions.as_slice())
+                                    + size_of_val(f.normals.as_slice())
+                            }
+                            Payload::Stroke(s, _) => {
+                                size_of_val(s.as_ref()) + size_of_val(s.points.as_slice())
+                            }
+                            Payload::Image(Image::Bitmap(b)) => charge_texture(b),
+                            Payload::Image(Image::Shader(s)) => s.kernel.bytes(),
+                            Payload::Image(_) => 0,
+                            Payload::Surface(Surface::Shader { source, .. }) => source.len(),
+                            Payload::Surface(Surface::BuiltIn(_)) => 0,
                         }
-                        + draw.hit.as_ref().map_or(0, |hit| hit.bytes())
+                        + draw.hit.as_ref().map_or(0, |h| h.bytes())
                 }
                 Self::Mesh(draw, _, hit) => {
-                    let (geometry, mesh) = draw.as_ref();
+                    let (geometry, _, mesh) = draw.as_ref();
                     hit.bytes()
                         + geometry.retained_bytes()
-                        + std::mem::size_of_val(mesh.vertices.as_slice())
-                        + std::mem::size_of_val(mesh.normals.as_slice())
-                        + std::mem::size_of_val(mesh.indices.as_slice())
-                        + [mesh.vertex.as_deref(), mesh.fragment.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .map(math::mesh_shader::Program::bytes)
-                            .sum::<usize>()
-                        + mesh.generator.as_ref().map_or(0, |generator| {
-                            generator.vertices.bytes() + generator.triangles.bytes()
+                        + size_of_val(mesh.vertices.as_slice())
+                        + size_of_val(mesh.normals.as_slice())
+                        + size_of_val(mesh.indices.as_slice())
+                        + [
+                            mesh.material.vertex.as_deref(),
+                            mesh.material.fragment.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .map(|p| {
+                            p.source.len()
+                                + p.varying.len()
+                                + size_of_val(p.words.as_ref())
+                                + p.textures.iter().map(&mut charge_texture).sum::<usize>()
                         })
+                        .sum::<usize>()
+                        + mesh
+                            .material
+                            .generator
+                            .as_ref()
+                            .map_or(0, |g| g.vertices.bytes() + g.triangles.bytes())
                 }
                 Self::Canvas { list, hit } => list.bytes() + hit.bytes(),
-                Self::Layer { commands, .. } => commands.iter().map(Self::bytes).sum(),
+                Self::Layer { commands, .. } => {
+                    commands.iter().map(|c| c.bytes_dedup(seen_textures)).sum()
+                }
                 Self::Replay(recording) => recording.bytes(),
             }
     }
-}
-
-fn region_rect_corners(region: Region) -> (Point, Point) {
-    let min = Point::from_array(region.origin.map(|side| side as f32));
-    (
-        min,
-        min + Point::from_array(region.size.map(|side| side as f32)),
-    )
 }
 
 #[derive(Clone)]
@@ -534,19 +668,16 @@ pub(crate) struct Context {
 }
 
 impl Context {
-    pub(crate) fn new(
-        width: u32,
-        height: u32,
-        logical_width: Fraction,
-        logical_height: Fraction,
-    ) -> Result<Self, String> {
-        let logical_width = to_f64(logical_width)? as f32;
-        let logical_height = to_f64(logical_height)? as f32;
+    pub(crate) fn new(options: &crate::Options) -> Result<Self, String> {
+        let (lw, lh) = (
+            to_f64(options.logical_width)? as f32,
+            to_f64(options.logical_height)? as f32,
+        );
         let transform = Affine2::from_scale(Point::new(
-            width as f32 / logical_width,
-            height as f32 / logical_height,
+            options.width as f32 / lw,
+            options.height as f32 / lh,
         ));
-        if !transform.is_finite() || logical_width <= 0. || logical_height <= 0. {
+        if !transform.is_finite() || lw <= 0. || lh <= 0. {
             return Err("logical viewport must have positive finite dimensions".into());
         }
         Ok(Self {
@@ -556,17 +687,18 @@ impl Context {
             normal: None,
             clips: Arc::default(),
             ancestors: Vec::new(),
-            viewport: rect([0., 0., width as f32, height as f32]),
+            viewport: rect_size([options.width as f32, options.height as f32]),
         })
     }
 
     pub(crate) fn clipped(&self, bounds: Rect) -> Self {
-        self.clipped_box(bounds, Corners::Round(0.))
+        self.clipped_box(bounds, Corners::SQUARE)
     }
 
     fn clipped_box(&self, bounds: Rect, corners: Corners) -> Self {
         let mut context = self.clone();
         Arc::make_mut(&mut context.clips).push(Clip {
+            exclude: false,
             inverse: self.transform.inverse(),
             bounds,
             corners,
@@ -575,29 +707,30 @@ impl Context {
     }
 
     pub(crate) fn visible(&self, bounds: Rect) -> bool {
-        let visible = |transform: Affine2, clip: Rect| {
-            let points = corners(bounds)
-                .map(|p| transform.transform_point2(Point::from_array(p.to_array())));
-            let min = points.iter().copied().reduce(Point::min).unwrap();
-            let max = points.iter().copied().reduce(Point::max).unwrap();
-            max.x >= clip.min.x && max.y >= clip.min.y && min.x <= clip.max.x && min.y <= clip.max.y
+        let overlaps = |transform: Affine2, clip: Rect| {
+            let b = transformed_rect(transform, bounds);
+            b.max.x >= clip.min.x
+                && b.max.y >= clip.min.y
+                && b.min.x <= clip.max.x
+                && b.min.y <= clip.max.y
         };
-        visible(self.transform, self.viewport)
+        overlaps(self.transform, self.viewport)
             && self
                 .clips
                 .iter()
-                .all(|clip| visible(clip.inverse * self.transform, clip.bounds))
+                .all(|c| overlaps(c.inverse * self.transform, c.bounds))
     }
 
-    fn tolerance(&self) -> f32 {
-        // A quarter pixel at the current scale, with a floor to bound curve subdivision.
-        let scale = self
-            .transform
+    fn scale(&self) -> f32 {
+        self.transform
             .matrix2
             .x_axis
             .length()
-            .max(self.transform.matrix2.y_axis.length());
-        (0.25 / scale).clamp(0.001, 0.25)
+            .max(self.transform.matrix2.y_axis.length())
+    }
+
+    fn tolerance(&self) -> f32 {
+        (0.25 / self.scale()).clamp(0.001, 0.25)
     }
 
     fn hit(&self, element: &Element, bounds: Rect) -> Arc<crate::Hit> {
@@ -610,34 +743,54 @@ impl Context {
             Geometry::Text { .. } => "Text",
             Geometry::Outline { .. } => "Outline",
             Geometry::Box { .. } => "Box",
+            Geometry::Code { .. } => "Code",
             Geometry::Media { asset, .. } => match (asset.kind, asset.source()) {
                 (_, media::Source::Icon(_)) => "Icon",
                 (media::Kind::Bitmap, _) => "Image",
                 (media::Kind::Svg, _) => "SVG",
                 (media::Kind::Video, _) => "Video",
+                (media::Kind::Asciinema, _) => "Asciinema",
             },
-            Geometry::Code { .. } => "Code",
+        };
+        let text = match element.geometry.as_ref() {
+            Geometry::Text { text, .. } if !text.is_empty() => Some(Arc::clone(text)),
+            _ => None,
         };
         Arc::new(crate::Hit {
             id: element.id.clone(),
             kind,
+            text,
+            opacity: to_f64(element.opacity).expect("validated element opacity") as f32,
             ancestors: self.ancestors.clone(),
             quad: corners(bounds).map(|p| {
                 self.transform
-                    .transform_point2(Point::from_array(p.to_array()))
+                    .transform_point2(Point::from_array(p))
                     .to_array()
             }),
         })
     }
 }
 
-/// Keep the last chart marker tessellation across frames and markers. Both the
-/// retained mesh and the per-draw rendering work are bounded.
+enum BoxKind<'a> {
+    Fill(&'a Paint),
+    Surface(Surface),
+}
+
+enum PathKind<'a> {
+    Fill(&'a Paint),
+    Stroke(&'a Paint, StrokeOptions),
+    Surface(Surface),
+}
+
+#[derive(Clone, Copy)]
+enum PathSource<'a> {
+    Prepared(&'a geometry::PreparedPath),
+    Transient(&'a Path),
+}
+
 pub(crate) struct MarkerMesh {
-    radius: Fraction,
-    tolerance: f32,
-    mesh: Mesh,
-    work: usize,
+    quad: [u32; 4],
+    mesh: Arc<Mesh>,
 }
 
 pub(crate) struct Drawing<'a> {
@@ -647,53 +800,17 @@ pub(crate) struct Drawing<'a> {
     pub video: Option<crate::video::SampleTime>,
 }
 
-struct Shape<'a> {
-    path: &'a lyon_path::Path,
-    bounds: Rect,
-    paint: &'a Paint,
-    stroke: Option<StrokeOptions>,
-    opacity: f32,
-    marker_radius: Option<Fraction>,
-}
-
-impl<'a> Shape<'a> {
-    fn new(
-        bounds: Rect,
-        path: &'a lyon_path::Path,
-        paint: &'a Paint,
-        stroke: Option<f32>,
-        opacity: f32,
-    ) -> Self {
+impl<'a> Drawing<'a> {
+    pub(crate) fn new(renderer: &'a mut Renderer, max_work: usize) -> Self {
         Self {
-            bounds,
-            path,
-            paint,
-            stroke: stroke.map(draw::stroke_options),
-            opacity,
-            marker_radius: None,
+            renderer,
+            work: max_work,
+            commands: Vec::new(),
+            video: None,
         }
     }
 
-    fn with_stroke_style(mut self, style: StrokeStyle) -> Self {
-        if let Some(stroke) = self.stroke {
-            let cap = match style.cap {
-                LineCap::Butt => draw::LineCap::Butt,
-                LineCap::Round => draw::LineCap::Round,
-                LineCap::Square => draw::LineCap::Square,
-            };
-            let join = match style.join {
-                LineJoin::Round => draw::LineJoin::Round,
-                LineJoin::Bevel => draw::LineJoin::Bevel,
-                LineJoin::Miter => draw::LineJoin::Miter,
-            };
-            self.stroke = Some(stroke.with_line_cap(cap).with_line_join(join));
-        }
-        self
-    }
-}
-
-impl Drawing<'_> {
-    fn charge(&mut self, work: usize) -> Result<(), String> {
+    pub(crate) fn charge(&mut self, work: usize) -> Result<(), String> {
         self.work = self
             .work
             .checked_sub(work)
@@ -701,25 +818,7 @@ impl Drawing<'_> {
         Ok(())
     }
 
-    fn path(
-        &mut self,
-        context: &Context,
-        shape: Shape<'_>,
-        hit: Option<Arc<crate::Hit>>,
-    ) -> Result<(), String> {
-        let brush = brush_for_paint(shape.paint, shape.bounds, Affine2::IDENTITY)?;
-        let draw = self.path_primitive(context, shape.bounds, brush, shape.opacity, hit);
-        self.paint_path(
-            context,
-            shape.path,
-            shape.stroke,
-            lyon_path::FillRule::NonZero,
-            draw,
-            shape.marker_radius,
-        )
-    }
-
-    fn path_primitive(
+    fn primitive(
         &self,
         context: &Context,
         bounds: Rect,
@@ -730,6 +829,7 @@ impl Drawing<'_> {
         Primitive {
             geometry: render::Geometry {
                 mesh: Arc::default(),
+                outline: None,
                 depth: context.depth,
                 normal: context.normal,
                 transform: context.transform,
@@ -738,100 +838,238 @@ impl Drawing<'_> {
                 opacity,
                 bounds,
             },
-            face: None,
-            stroke: None,
-            image: None,
-            surface: None,
+            payload: Payload::Plain,
             stroke_hit: false,
             hit,
         }
     }
 
-    fn paint_path(
+    fn emit_fill(
         &mut self,
         context: &Context,
-        path: &lyon_path::Path,
-        stroke: Option<StrokeOptions>,
-        fill: lyon_path::FillRule,
-        mut draw: Primitive,
-        marker_radius: Option<Fraction>,
+        element: &Element,
+        bounds: Rect,
+        opacity: f32,
+        build: impl FnOnce(&mut Self, &mut Primitive) -> Result<bool, String>,
     ) -> Result<(), String> {
-        if draw.geometry.opacity <= 0. || draw.geometry.brush.stops.iter().all(|stop| stop[3] <= 0.)
-        {
+        let brush = brush_for_paint(&element.fill, bounds)?;
+        if brush_transparent(&brush) {
             return Ok(());
         }
-        draw.stroke_hit = stroke.is_some();
-        let tolerance = context.tolerance();
-        let mesh = if let Some(cached) = self.renderer.marker_mesh.as_ref().filter(|cached| {
-            marker_radius == Some(cached.radius)
-                && cached.tolerance.to_bits() == tolerance.to_bits()
-        }) {
-            self.work = self
-                .work
-                .checked_sub(cached.work)
-                .ok_or("path rendering exceeds render work budget")?;
-            cached.mesh.clone()
-        } else {
-            let before = self.work;
-            let mesh = draw::tessellate_path(path, stroke, fill, tolerance, &mut self.work)?;
-            if let Some(radius) = marker_radius {
-                let bytes = mesh.vertices.capacity() * std::mem::size_of::<[f32; 2]>()
-                    + mesh.indices.capacity() * std::mem::size_of::<u32>();
-                if bytes <= 64 * 1024 {
-                    self.renderer.marker_mesh = Some(MarkerMesh {
-                        radius,
-                        tolerance,
-                        mesh: mesh.clone(),
-                        work: before - self.work,
-                    });
-                }
-            }
-            mesh
-        };
-        draw.geometry.mesh = mesh.into();
-        if !draw.geometry.mesh.indices.is_empty() {
-            let work = draw
-                .surface
-                .as_ref()
-                .map(|surface| (surface.work(), surface.material().backdrop.is_some()));
-            let command = Command::Draw(Box::new(draw));
-            if let Some((work, backdrop)) = work
-                && let Some(bounds) = command.pixel_bounds().intersection(&context.viewport)
-            {
-                let resolve = if backdrop {
-                    raster_area(context.viewport)
-                } else {
-                    0
-                };
-                self.charge(
-                    raster_area(bounds)
-                        .saturating_mul(work)
-                        .saturating_add(resolve),
-                )?;
-            }
-            self.commands.push(command);
+        let mut draw = self.primitive(
+            context,
+            bounds,
+            brush,
+            opacity,
+            Some(context.hit(element, bounds)),
+        );
+        if build(self, &mut draw)? {
+            self.commands.push(Command::Draw(Box::new(draw)));
         }
         Ok(())
     }
 
-    fn paint_surface(
+    fn quad_mesh(&mut self, quad: Rect) -> Arc<Mesh> {
+        let key = [
+            quad.min.x.to_bits(),
+            quad.min.y.to_bits(),
+            quad.max.x.to_bits(),
+            quad.max.y.to_bits(),
+        ];
+        if let Some(cached) = &self.renderer.marker_mesh
+            && cached.quad == key
+        {
+            return Arc::clone(&cached.mesh);
+        }
+        let mesh = Arc::new(Mesh {
+            vertices: corners(quad).to_vec(),
+            indices: vec![0, 1, 2, 2, 3, 0],
+        });
+        self.renderer.marker_mesh = Some(MarkerMesh {
+            quad: key,
+            mesh: Arc::clone(&mesh),
+        });
+        mesh
+    }
+
+    fn finish_draw(&mut self, context: &Context, draw: Primitive) -> Result<(), String> {
+        let work = match &draw.payload {
+            Payload::Surface(s) => Some((s.work(), s.material().backdrop.is_some())),
+            _ => None,
+        };
+        let command = Command::Draw(Box::new(draw));
+        if let Some((work, backdrop)) = work
+            && let Some(bounds) = command.pixel_bounds().intersection(&context.viewport)
+        {
+            let resolve = if backdrop {
+                raster_area(context.viewport)
+            } else {
+                0
+            };
+            self.charge(
+                raster_area(bounds)
+                    .saturating_mul(work)
+                    .saturating_add(resolve),
+            )?;
+        }
+        self.commands.push(command);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_box(
         &mut self,
         context: &Context,
-        shape: &Shape<'_>,
-        surface: Surface,
-        hit: Arc<crate::Hit>,
+        bounds: Rect,
+        corners: Corners,
+        opacity: f32,
+        hit: Option<Arc<crate::Hit>>,
+        kind: BoxKind<'_>,
+        aa: bool,
     ) -> Result<(), String> {
-        let brush = Brush::solid(panko::Color::BLACK);
-        let mut draw = self.path_primitive(context, shape.bounds, brush, shape.opacity, Some(hit));
-        draw.surface = Some(surface);
-        self.paint_path(
-            context,
-            shape.path,
-            None,
-            lyon_path::FillRule::NonZero,
-            draw,
-            None,
-        )
+        if bounds.is_empty() {
+            return Ok(());
+        }
+        let (brush, payload) = match kind {
+            BoxKind::Fill(paint) => (brush_for_paint(paint, bounds)?, Payload::Plain),
+            BoxKind::Surface(surface) => {
+                (Brush::solid(panko::Color::BLACK), Payload::Surface(surface))
+            }
+        };
+        if opacity <= 0. || brush_transparent(&brush) {
+            return Ok(());
+        }
+        let mut draw = self.primitive(context, bounds, brush, opacity, hit);
+        draw.payload = payload;
+        let radius = corners.fitted_radius(bounds);
+        let quad = if aa || radius > 0. {
+            let inverse = context.transform.inverse();
+            let local_pixel = inverse.matrix2.x_axis.abs() + inverse.matrix2.y_axis.abs();
+            let clip_corners = if radius > 0. {
+                corners.with_radius(radius)
+            } else {
+                Corners::Round(f32::EPSILON)
+            };
+            Arc::make_mut(&mut draw.geometry.clips).push(Clip {
+                exclude: false,
+                inverse,
+                bounds,
+                corners: clip_corners,
+            });
+            bounds.inflate(local_pixel.x, local_pixel.y)
+        } else {
+            bounds
+        };
+        self.charge(6)?;
+        draw.geometry.mesh = self.quad_mesh(quad);
+        self.finish_draw(context, draw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_paint_box_border(
+        &mut self,
+        context: &Context,
+        bounds: Rect,
+        corners: Corners,
+        width: f32,
+        style: StrokeStyle,
+        paint: &Paint,
+        opacity: f32,
+        hit: Option<Arc<crate::Hit>>,
+    ) -> Result<bool, String> {
+        if !width.is_finite() || width <= 0. {
+            return Ok(true);
+        }
+        let radius = corners.fitted_radius(bounds);
+        let half = width * 0.5;
+        let outer_corners = match (corners, radius > 0., style.join) {
+            (Corners::Round(_), true, _) => Corners::Round(radius + half),
+            (_, false, LineJoin::Round) => Corners::Round(half),
+            (_, false, LineJoin::Miter) => Corners::Round(f32::EPSILON),
+            _ => return Ok(false),
+        };
+        let brush = brush_for_paint(paint, bounds)?;
+        if opacity <= 0. || brush_transparent(&brush) {
+            return Ok(true);
+        }
+        let outer = bounds.inflate(half, half);
+        if outer.is_empty() {
+            return Ok(true);
+        }
+        let inner = bounds.inflate(-half, -half);
+        let inverse = context.transform.inverse();
+        let local_pixel = inverse.matrix2.x_axis.abs() + inverse.matrix2.y_axis.abs();
+        let mut draw = self.primitive(context, bounds, brush, opacity, hit);
+        draw.stroke_hit = true;
+        let clips = Arc::make_mut(&mut draw.geometry.clips);
+        clips.push(Clip {
+            exclude: false,
+            inverse,
+            bounds: outer,
+            corners: outer_corners,
+        });
+        if !inner.is_empty() {
+            clips.push(Clip {
+                exclude: true,
+                inverse,
+                bounds: inner,
+                corners: Corners::Round((radius - half).max(f32::EPSILON)),
+            });
+        }
+        self.charge(6)?;
+        draw.geometry.mesh = self.quad_mesh(outer.inflate(local_pixel.x, local_pixel.y));
+        self.finish_draw(context, draw)?;
+        Ok(true)
+    }
+
+    fn paint_path(
+        &mut self,
+        context: &Context,
+        bounds: Rect,
+        source: PathSource<'_>,
+        opacity: f32,
+        hit: Option<Arc<crate::Hit>>,
+        kind: PathKind<'_>,
+    ) -> Result<(), String> {
+        let (brush, stroke, payload) = match kind {
+            PathKind::Fill(paint) => (brush_for_paint(paint, bounds)?, None, Payload::Plain),
+            PathKind::Stroke(paint, opts) => {
+                (brush_for_paint(paint, bounds)?, Some(opts), Payload::Plain)
+            }
+            PathKind::Surface(surface) => (
+                Brush::solid(panko::Color::BLACK),
+                None,
+                Payload::Surface(surface),
+            ),
+        };
+        let mut draw = self.primitive(context, bounds, brush, opacity, hit);
+        draw.payload = payload;
+        if draw.geometry.opacity <= 0. || brush_transparent(&draw.geometry.brush) {
+            return Ok(());
+        }
+        let scale = context.scale();
+        if scale <= 0. {
+            return Ok(());
+        }
+        draw.stroke_hit = stroke.is_some();
+        let fill = match (source, stroke) {
+            (PathSource::Prepared(prepared), None) => prepared.prepared_fill(scale)?,
+            (PathSource::Prepared(prepared), Some(opts)) => {
+                prepared.prepared_stroke(opts, scale)?
+            }
+            (PathSource::Transient(path), None) => {
+                ika::gpu::canvas::PreparedFill::new(path, FillRule::NonZero, scale)?
+            }
+            (PathSource::Transient(path), Some(opts)) => {
+                ika::gpu::canvas::PreparedFill::stroke(path, opts, scale)?
+            }
+        };
+        if fill.work() == 0 {
+            return Ok(());
+        }
+        self.charge(fill.work())?;
+        draw.geometry.outline = Some(Box::new(fill));
+        self.finish_draw(context, draw)
     }
 
     pub(crate) fn background(
@@ -840,17 +1078,15 @@ impl Drawing<'_> {
         bounds: Rect,
         color: &Color,
     ) -> Result<(), String> {
-        self.path(
+        let paint = Paint::Solid(color.clone());
+        self.paint_box(
             context,
-            Shape {
-                path: &geometry::rounded_rect(bounds, 0.),
-                bounds,
-                paint: &Paint::Solid(color.clone()),
-                stroke: None,
-                opacity: 1.,
-                marker_radius: None,
-            },
+            bounds,
+            Corners::SQUARE,
+            1.,
             None,
+            BoxKind::Fill(&paint),
+            false,
         )
     }
 
@@ -886,37 +1122,38 @@ impl Drawing<'_> {
         depth: bool,
         filter: Option<ika::compositing::PixelEffect>,
     ) -> Result<(), String> {
-        if let Some(bounds) = self.commands[start..]
+        let Some(bounds) = self.commands[start..]
             .iter()
             .map(Command::pixel_bounds)
             .reduce(|a, b| a.union(&b))
-        {
-            let Some(bounds) = bounds.intersection(&context.viewport) else {
-                self.commands.truncate(start);
-                return Ok(());
-            };
-            let origin = bounds.min.to_array().map(|value| value.floor() as u32);
-            let end = bounds.max.to_array().map(|value| value.ceil() as u32);
-            let size = std::array::from_fn(|axis| end[axis] - origin[axis]);
-            let backdrop = self.commands[start..]
-                .iter()
-                .any(render::DrawCommand::reads_backdrop);
-            let work = if backdrop {
-                raster_area(context.viewport).saturating_mul(2)
-            } else {
-                raster_area(bounds).saturating_mul(if depth { 3 } else { 1 })
-            };
-            self.charge(work.saturating_mul(if filter.is_some() { 2 } else { 1 }))?;
-            let commands = self.commands.split_off(start);
-            self.commands.push(Command::Layer {
-                depth,
-                commands,
-                opacity,
-                region: Region { origin, size },
-                backdrop,
-                filter,
-            });
-        }
+        else {
+            return Ok(());
+        };
+        let Some(bounds) = bounds.intersection(&context.viewport) else {
+            self.commands.truncate(start);
+            return Ok(());
+        };
+        let origin = bounds.min.to_array().map(|v| v.floor() as u32);
+        let end = bounds.max.to_array().map(|v| v.ceil() as u32);
+        let size = std::array::from_fn(|axis| end[axis] - origin[axis]);
+        let backdrop = self.commands[start..]
+            .iter()
+            .any(render::DrawCommand::reads_backdrop);
+        let work = if backdrop {
+            raster_area(context.viewport).saturating_mul(2)
+        } else {
+            raster_area(bounds).saturating_mul(if depth { 3 } else { 1 })
+        };
+        self.charge(work.saturating_mul(if filter.is_some() { 2 } else { 1 }))?;
+        let commands = self.commands.split_off(start);
+        self.commands.push(Command::Layer {
+            depth,
+            commands,
+            opacity,
+            region: Region { origin, size },
+            backdrop,
+            filter,
+        });
         Ok(())
     }
 
@@ -926,52 +1163,40 @@ impl Drawing<'_> {
         element: &Element,
         scene: &math::projection::Scene,
     ) -> Result<(), String> {
-        let viewport = context.viewport;
-        let viewport = context.clips.iter().try_fold(viewport, |bounds, clip| {
-            let inverse = clip.inverse.inverse();
-            let corners = corners(clip.bounds)
-                .map(|point| inverse.transform_point2(Point::from_array(point.to_array())));
-            let min = corners
-                .into_iter()
-                .reduce(Point::min)
-                .expect("four corners");
-            let max = corners
-                .into_iter()
-                .reduce(Point::max)
-                .expect("four corners");
-            bounds.intersection(&rect([min.x, min.y, max.x, max.y]))
-        });
-        let Some(viewport) = viewport else {
+        let Some(viewport) = context
+            .clips
+            .iter()
+            .try_fold(context.viewport, |bounds, clip| {
+                bounds.intersection(&transformed_rect(clip.inverse.inverse(), clip.bounds))
+            })
+        else {
             return Ok(());
         };
         let [x, y, width, height] = ebi_core::scrolling::viewport(element)?;
         let mut context = context.clone();
         context.ancestors.pop();
-        let hit = context.hit(
-            element,
-            rect([x, y, width, height].map(|value| value as f32)),
-        );
+        let hit = context.hit(element, rect([x, y, width, height].map(|v| v as f32)));
         context.transform *=
             Affine2::from_translation(Point::new(width as f32 * 0.5, height as f32 * 0.5));
-        for mesh in scene.shader_meshes()? {
-            let vertex_work = mesh.vertex.as_ref().map_or(1, |shader| shader.work(0));
-            let varying_text = mesh.vertex.as_ref().map_or(0, |shader| shader.text[1]);
-            let fragment_work = mesh
+        let Some(scene) = scene.shader_meshes()? else {
+            return Ok(());
+        };
+        for mesh in scene.meshes {
+            let material = &mesh.material;
+            let vertex_work = material.vertex.as_ref().map_or(1, |s| s.work(0));
+            let varying_text = material.vertex.as_ref().map_or(0, |s| s.text[1]);
+            let fragment_work = material
                 .fragment
                 .as_ref()
-                .map_or(1, |shader| shader.work(varying_text));
-            let vertices = mesh
+                .map_or(1, |s| s.work(varying_text));
+            let vertices = material
                 .generator
                 .as_ref()
-                .map_or(mesh.vertices.len(), |generator| {
-                    generator.vertex_count as usize
-                });
-            let generation = mesh.generator.as_ref().map_or(0, |generator| {
-                mesh_compute_work(generator.vertex_count as usize, generator.vertices.work(0))
-                    .saturating_add(mesh_compute_work(
-                        generator.triangle_count as usize,
-                        generator.triangles.work(0),
-                    ))
+                .map_or(mesh.vertices.len(), |g| g.vertex_count as usize);
+            let generation = material.generator.as_ref().map_or(0, |g| {
+                mesh_compute_work(g.vertex_count as usize, g.vertices.work(0)).saturating_add(
+                    mesh_compute_work(g.triangle_count as usize, g.triangles.work(0)),
+                )
             });
             let work = mesh_compute_work(vertices, vertex_work)
                 .saturating_add(mesh_fragment_work(viewport, fragment_work))
@@ -980,19 +1205,17 @@ impl Drawing<'_> {
             self.charge(work).map_err(|error| {
                 format!("{error} (mesh needs {work} units with {remaining} remaining)")
             })?;
-            if mesh.fragment.is_none() && !matches!(mesh.fill, Paint::Solid(_)) {
+            if material.fragment.is_none() && !matches!(material.fill, Paint::Solid(_)) {
                 return Err(
                     "a programmable mesh requires a solid fill or a fragment function".into(),
                 );
             }
-            let bounds = rect([0., 0., 1., 1.]);
-            let brush = brush_for_paint(&mesh.fill, bounds, Affine2::IDENTITY)?;
-            let mut geometry = self
-                .path_primitive(&context, bounds, brush, 1., None)
-                .geometry;
-            geometry.normal = mesh.lit.then_some([0.; 3]);
+            let bounds = rect_size([1., 1.]);
+            let brush = brush_for_paint(&material.fill, bounds)?;
+            let mut geometry = self.primitive(&context, bounds, brush, 1., None).geometry;
+            geometry.normal = material.lit.then_some([0.; 3]);
             self.commands.push(Command::Mesh(
-                Box::new((geometry, mesh)),
+                Box::new((geometry, scene.projection, mesh)),
                 viewport,
                 hit.clone(),
             ));
@@ -1000,118 +1223,99 @@ impl Drawing<'_> {
         Ok(())
     }
 
-    fn shape(
+    fn spatial_fast_path(
         &mut self,
         context: &Context,
         element: &Element,
         reveal: Reveal,
         opacity: f32,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        let point_bounds = |points: &[ebi_core::Vec2]| {
+            bounds_of(
+                points
+                    .iter()
+                    .map(|p| Point::new(p.values[0] as f32, p.values[1] as f32)),
+            )
+        };
         if let Some(depths) = &element.layout.spatial_path
             && let Geometry::Polyline { points, width } = element.geometry.as_ref()
         {
             let width = to_f64(*width)? as f32;
-            let bounds = Rect::from_points(points.iter().map(|point| {
-                lyon_path::math::point(point.values[0] as f32, point.values[1] as f32)
-            }))
-            .inflate(width / 2., width / 2.);
+            let bounds = point_bounds(points).inflate(width / 2., width / 2.);
             if context.visible(bounds) {
-                let brush = brush_for_paint(&element.fill, bounds, Affine2::IDENTITY)?;
-                if brush.stops.iter().any(|stop| stop[3] > 0.) {
-                    let mut draw = self.path_primitive(
-                        context,
-                        bounds,
-                        brush,
-                        opacity,
-                        Some(context.hit(element, bounds)),
-                    );
+                self.emit_fill(context, element, bounds, opacity, |drawing, draw| {
                     if let Some(stroke) = &element.layout.spatial_stroke
                         && reveal.progress == 1.into()
                         && width.is_finite()
                         && width > 0.
                         && draw.geometry.supports_retained_stroke()
                     {
-                        self.charge(
+                        drawing.charge(
                             stroke
                                 .points
                                 .len()
                                 .saturating_mul(render::Stroke::VERTICES_PER_POINT as usize),
                         )?;
-                        draw.stroke = Some((stroke.clone(), width));
-                        self.commands.push(Command::Draw(Box::new(draw)));
-                        return Ok(());
+                        draw.payload = Payload::Stroke(stroke.clone(), width);
+                        return Ok(true);
                     }
-                    let points: Vec<_> = points
+                    let pts: Vec<_> = points
                         .iter()
                         .zip(depths.iter())
-                        .map(|(point, &z)| [point.values[0] as f32, point.values[1] as f32, z])
+                        .map(|(p, &z)| [p.values[0] as f32, p.values[1] as f32, z])
                         .collect();
                     let mesh = ika::draw::depth_stroke(
-                        &points,
+                        &pts,
                         width,
                         to_f64(reveal.progress)? as f32,
                         context.tolerance(),
-                        &mut self.work,
+                        &mut drawing.work,
                     )?;
-                    if !mesh.indices.is_empty() {
-                        draw.geometry.mesh = Arc::new(Mesh {
-                            vertices: mesh.vertices.iter().map(|&[x, y, _]| [x, y]).collect(),
-                            indices: mesh.indices,
-                        });
-                        draw.stroke_hit = true;
-                        draw.face = Some(Arc::new(math::spatial::Face {
-                            positions: mesh
-                                .vertices
-                                .into_iter()
-                                .map(|[x, y, z]| [x, -y, z])
-                                .collect(),
-                            normals: Vec::new(),
-                            zoom: 1.,
-                            weight_z: 0.,
-                            clip_depth: [1., 0.],
-                        }));
-                        self.commands.push(Command::Draw(Box::new(draw)));
+                    if mesh.indices.is_empty() {
+                        return Ok(false);
                     }
-                }
+                    draw.geometry.mesh = Arc::new(Mesh {
+                        vertices: mesh.vertices.iter().map(|&[x, y, _]| [x, y]).collect(),
+                        indices: mesh.indices,
+                    });
+                    draw.stroke_hit = true;
+                    draw.payload = Payload::Face(Arc::new(math::spatial::Face {
+                        positions: mesh
+                            .vertices
+                            .into_iter()
+                            .map(|[x, y, z]| [x, -y, z])
+                            .collect(),
+                        normals: Vec::new(),
+                        zoom: 1.,
+                        weight_z: 0.,
+                        clip_depth: [1., 0.],
+                    }));
+                    Ok(true)
+                })?;
             }
-            return Ok(());
+            return Ok(true);
         }
         if reveal.progress == 1.into()
             && element.stroke.is_none()
             && let Some(face) = &element.layout.spatial_face
             && let Geometry::Polygon { points } = element.geometry.as_ref()
         {
-            let bounds = Rect::from_points(points.iter().map(|point| {
-                lyon_path::math::point(point.values[0] as f32, point.values[1] as f32)
-            }));
+            let bounds = point_bounds(points);
             if context.visible(bounds) {
-                let brush = brush_for_paint(&element.fill, bounds, Affine2::IDENTITY)?;
-                if brush.stops.iter().any(|stop| stop[3] > 0.) {
-                    let mut draw = self.path_primitive(
-                        context,
-                        bounds,
-                        brush,
-                        opacity,
-                        Some(context.hit(element, bounds)),
-                    );
+                self.emit_fill(context, element, bounds, opacity, |drawing, draw| {
                     draw.geometry.mesh = Arc::new(Mesh {
-                        vertices: points
-                            .iter()
-                            .map(|point| point.values.map(|p| p as f32))
-                            .collect(),
+                        vertices: points.iter().map(|p| p.values.map(|v| v as f32)).collect(),
                         indices: (1..points.len() as u32 - 1)
                             .flat_map(|i| [0, i, i + 1])
                             .collect(),
                     });
-                    self.charge(draw.geometry.mesh.indices.len())?;
-                    draw.face = Some(face.clone());
-                    self.commands.push(Command::Draw(Box::new(draw)));
-                }
+                    drawing.charge(draw.geometry.mesh.indices.len())?;
+                    draw.payload = Payload::Face(face.clone());
+                    Ok(true)
+                })?;
             }
-            return Ok(());
+            return Ok(true);
         }
-        // Camera motion changes these shafts every frame. Their exact mesh is
-        // a rectangle, so there is no path cache key or tessellation to build.
         if context.depth.is_some()
             && element.layout.projected_anchor
             && element.layout.material.is_none()
@@ -1122,46 +1326,92 @@ impl Drawing<'_> {
             && let [a, b] = points.as_slice()
         {
             let [a, b] = [a, b].map(|p| Point::from_array(p.values.map(|v| v as f32)));
-            let bounds = Rect::from_points([a, b].map(|p| lyon_path::math::point(p.x, p.y)));
+            let bounds = bounds_of([a, b]);
             let width = to_f64(*width)? as f32;
-            if let Some(mesh) = ika::draw::segment_stroke(a, b, width) {
+            let delta = b - a;
+            let length = delta.length();
+            if length > 0. && width > 0. && length.is_finite() && width.is_finite() {
                 if opacity > 0. && context.visible(bounds.inflate(width * 0.5, width * 0.5)) {
-                    let brush = brush_for_paint(&element.fill, bounds, Affine2::IDENTITY)?;
-                    if brush.stops.iter().any(|stop| stop[3] > 0.) {
-                        self.charge(mesh.indices.len().saturating_add(2))?;
-                        let mut draw = self.path_primitive(
-                            context,
-                            bounds,
-                            brush,
-                            opacity,
-                            Some(context.hit(element, bounds)),
-                        );
-                        draw.geometry.mesh = mesh.into();
-                        draw.stroke_hit = true;
-                        self.commands.push(Command::Draw(Box::new(draw)));
+                    let u = delta / length;
+                    let v = u.perp();
+                    let seg_xform = Affine2::from_cols_array(&[u.x, u.y, v.x, v.y, a.x, a.y]);
+                    let clip_inverse = (context.transform * seg_xform).inverse();
+                    if clip_inverse.is_finite() {
+                        let half = width * 0.5;
+                        let seg_rect = rect([0., -half, length, half]);
+                        let local_pixel =
+                            clip_inverse.matrix2.x_axis.abs() + clip_inverse.matrix2.y_axis.abs();
+                        let vertices = corners(seg_rect.inflate(local_pixel.x, local_pixel.y))
+                            .map(|p| seg_xform.transform_point2(Point::from_array(p)).to_array());
+                        self.emit_fill(context, element, bounds, opacity, |drawing, draw| {
+                            drawing.charge(6)?;
+                            Arc::make_mut(&mut draw.geometry.clips).push(Clip {
+                                exclude: false,
+                                inverse: clip_inverse,
+                                bounds: seg_rect,
+                                corners: Corners::Round(f32::EPSILON),
+                            });
+                            draw.geometry.mesh = Arc::new(Mesh {
+                                vertices: vertices.to_vec(),
+                                indices: vec![0, 1, 2, 2, 3, 0],
+                            });
+                            draw.stroke_hit = true;
+                            Ok(true)
+                        })?;
                     }
                 }
-                return Ok(());
+                return Ok(true);
             }
+        }
+        Ok(false)
+    }
+
+    fn shape(
+        &mut self,
+        context: &Context,
+        element: &Element,
+        reveal: Reveal,
+        opacity: f32,
+    ) -> Result<(), String> {
+        if self.spatial_fast_path(context, element, reveal, opacity)? {
+            return Ok(());
         }
         let prepared = geometry::prepared_path(element, self.renderer)?;
         let bounds = prepared.bounds;
         let hit = context.hit(element, bounds);
         let progress = to_f64(reveal.progress)? as f32;
-        let tolerance = context.tolerance();
-        let contours = if progress < 1. {
-            Some(geometry::Contours::new(
-                &prepared.path,
-                tolerance,
-                &mut self.work,
-            )?)
+        let sdf_box = if progress >= 1. {
+            match element.geometry.as_ref() {
+                Geometry::Box { .. } => Some((
+                    rect(ebi_core::scrolling::viewport(element)?.map(|v| v as f32)),
+                    geometry::box_corners(element)?,
+                )),
+                Geometry::Circle { radius } => {
+                    let r = to_f64(*radius)? as f32;
+                    if r <= 0. {
+                        return Ok(());
+                    }
+                    Some((rect([-r, -r, r, r]), Corners::Round(r)))
+                }
+                _ => None,
+            }
         } else {
             None
         };
-        let partial = contours
+        let start = match element.reveal.span {
+            Some(span) => (progress - geometry::f32_frac(span)?).max(0.),
+            None => 0.,
+        };
+        if start >= progress {
+            return Ok(());
+        }
+        let contours = (progress < 1. || start > 0.)
+            .then(|| geometry::Contours::new(&prepared.path, context.tolerance(), &mut self.work))
+            .transpose()?;
+        let partial = contours.as_ref().and_then(|c| c.partial(start, progress));
+        let source = partial
             .as_ref()
-            .and_then(|contours| contours.partial(progress));
-        let path = partial.as_ref().unwrap_or(&prepared.path);
+            .map_or(PathSource::Prepared(&prepared), PathSource::Transient);
         let (background, foreground) = match element.layout.material.as_deref() {
             Some(material) => match Surface::new(material, element, context.transform)? {
                 Some(surface) if surface.material().backdrop.is_some() => (Some(surface), None),
@@ -1169,39 +1419,52 @@ impl Drawing<'_> {
             },
             None => (None, None),
         };
-        let surface_shape = Shape::new(bounds, path, &element.fill, None, opacity);
+        let paint = |drawing: &mut Self, kind| {
+            drawing.paint_path(context, bounds, source, opacity, Some(hit.clone()), kind)
+        };
+        let paint_surface = |drawing: &mut Self, surface| {
+            if let Some((box_bounds, box_corners)) = sdf_box {
+                drawing.paint_box(
+                    context,
+                    box_bounds,
+                    box_corners,
+                    opacity,
+                    Some(hit.clone()),
+                    BoxKind::Surface(surface),
+                    true,
+                )
+            } else {
+                paint(drawing, PathKind::Surface(surface))
+            }
+        };
         if let Some(surface) = background {
-            self.paint_surface(context, &surface_shape, surface, hit.clone())?;
+            paint_surface(self, surface)?;
         }
         match element.geometry.stroke_width() {
             Some(width) => {
-                self.path(
-                    context,
-                    Shape::new(
-                        bounds,
-                        path,
-                        &element.fill,
-                        Some(to_f64(width)? as f32),
-                        opacity,
-                    )
-                    .with_stroke_style(element.layout.stroke_style),
-                    Some(hit.clone()),
-                )?;
+                let stroke = stroke_opts(geometry::f32_frac(width)?, element.layout.stroke_style);
+                paint(self, PathKind::Stroke(&element.fill, stroke))?;
             }
             None if progress >= 1. => {
-                let mut shape = Shape::new(bounds, path, &element.fill, None, opacity);
-                if element.layout.projected_anchor
-                    && let Geometry::Circle { radius } = element.geometry.as_ref()
-                {
-                    shape.marker_radius = Some(*radius);
+                if let Some((box_bounds, box_corners)) = sdf_box {
+                    self.paint_box(
+                        context,
+                        box_bounds,
+                        box_corners,
+                        opacity,
+                        Some(hit.clone()),
+                        BoxKind::Fill(&element.fill),
+                        true,
+                    )?;
+                } else {
+                    paint(self, PathKind::Fill(&element.fill))?;
                 }
-                self.path(context, shape, Some(hit.clone()))?;
             }
             _ => {
                 let clipped = context.clipped(bounds);
                 let mut fill = element.fill.clone();
                 let layer_opacity = if let Paint::Solid(color) = &mut fill {
-                    let alpha = to_f64(color.0.a)? as f32;
+                    let alpha = geometry::f32_frac(color.0.a)?;
                     color.0.a = 1.into();
                     alpha * opacity
                 } else {
@@ -1209,35 +1472,39 @@ impl Drawing<'_> {
                 };
                 if layer_opacity > 0. {
                     let draw = |drawing: &mut Self, alpha| {
-                        let (fill_path, trace_path, fill_opacity) = match reveal.kind {
-                            RevealKind::Create => (path, None, 1.),
-                            RevealKind::Write => (
-                                &prepared.path,
-                                contours
-                                    .as_ref()
-                                    .and_then(|contours| contours.partial(progress * 2.)),
-                                (progress * 2. - 1.).clamp(0., 1.),
+                        let (fill_source, fill_alpha, trace_path, trace_alpha) = match reveal.kind {
+                            RevealKind::Create => (source, 1., None, 1.),
+                            RevealKind::Write => {
+                                let fill_alpha = (progress * 2. - 1.).clamp(0., 1.);
+                                (
+                                    PathSource::Prepared(&prepared),
+                                    fill_alpha,
+                                    contours.as_ref().and_then(|c| c.partial(0., progress * 2.)),
+                                    1. - fill_alpha,
+                                )
+                            }
+                        };
+                        let trace_source = trace_path
+                            .as_ref()
+                            .map_or(fill_source, PathSource::Transient);
+                        for (src, a, kind) in [
+                            (fill_source, alpha * fill_alpha, PathKind::Fill(&fill)),
+                            (
+                                trace_source,
+                                alpha * trace_alpha,
+                                PathKind::Stroke(&fill, draw::stroke_options(1.)),
                             ),
-                        };
-                        drawing.path(
-                            &clipped,
-                            Shape::new(bounds, fill_path, &fill, None, alpha * fill_opacity),
-                            Some(hit.clone()),
-                        )?;
-                        let trace = trace_path.as_ref().unwrap_or(match reveal.kind {
-                            RevealKind::Create => path,
-                            RevealKind::Write => &prepared.path,
-                        });
-                        let opacity = if reveal.kind == RevealKind::Create {
-                            1.
-                        } else {
-                            1. - fill_opacity
-                        };
-                        drawing.path(
-                            &clipped,
-                            Shape::new(bounds, trace, &fill, Some(1.), alpha * opacity),
-                            Some(hit.clone()),
-                        )
+                        ] {
+                            drawing.paint_path(
+                                &clipped,
+                                bounds,
+                                src,
+                                a,
+                                Some(hit.clone()),
+                                kind,
+                            )?;
+                        }
+                        Ok(())
                     };
                     if context.depth.is_some() {
                         draw(self, layer_opacity)?;
@@ -1247,43 +1514,35 @@ impl Drawing<'_> {
                 }
             }
         }
-        if let Some(surface) = foreground {
-            self.paint_surface(context, &surface_shape, surface, hit.clone())?;
-        }
-        if let Some(ripple) = &element.layout.ripple
-            && ripple.tint.0.a != 0.into()
-        {
-            let surface = render::materials::Ripple {
-                tint: panko::Color::from(ripple.tint.srgba()?),
-                origin: [
-                    to_f64(ripple.origin[0])? as f32,
-                    to_f64(ripple.origin[1])? as f32,
-                ],
-                progress: to_f64(ripple.phase)? as f32,
-                elapsed_ms: (to_f64(ripple.elapsed)? * 1000.) as f32,
-                grain: to_f64(ripple.grain)? as f32,
-            }
-            .material();
-            self.paint_surface(
-                context,
-                &surface_shape,
-                Surface::BuiltIn(surface),
-                hit.clone(),
-            )?;
+        let ripple = element
+            .layout
+            .ripple
+            .as_deref()
+            .and_then(|r| Surface::ripple(r).transpose())
+            .transpose()?;
+        for surface in [foreground, ripple].into_iter().flatten() {
+            paint_surface(self, surface)?;
         }
         if let Some(stroke) = &element.stroke {
-            self.path(
-                context,
-                Shape::new(
-                    bounds,
-                    path,
+            let width = geometry::f32_frac(stroke.width)?;
+            let drawn = if let Some((box_bounds, box_corners)) = sdf_box {
+                self.try_paint_box_border(
+                    context,
+                    box_bounds,
+                    box_corners,
+                    width,
+                    element.layout.stroke_style,
                     &stroke.paint,
-                    Some(to_f64(stroke.width)? as f32),
                     opacity,
-                )
-                .with_stroke_style(element.layout.stroke_style),
-                Some(hit),
-            )?;
+                    Some(hit.clone()),
+                )?
+            } else {
+                false
+            };
+            if !drawn {
+                let opts = stroke_opts(width, element.layout.stroke_style);
+                paint(self, PathKind::Stroke(&stroke.paint, opts))?;
+            }
         }
         Ok(())
     }
@@ -1294,32 +1553,37 @@ impl Drawing<'_> {
         element: &Element,
         viewport: [f64; 4],
     ) -> Result<(), String> {
-        for bar in math::scroll::bars(
-            viewport,
-            element.layout.scroll_range,
-            element
-                .layout
-                .scroll
-                .map_or([0.; 2], |offset| offset.values),
-            [element.layout.overflow_x, element.layout.overflow_y],
-        ) {
-            let bounds = rect(bar.thumb.map(|value| value as f32));
-            let path = geometry::rounded_rect(bounds, math::scroll::THICKNESS as f32 / 2.);
-            let hit = context.hit(element, rect(viewport.map(|value| value as f32)));
-            for (color, stroke, opacity) in [
-                (
-                    "black",
-                    Some(math::scroll::OUTLINE as f32),
-                    math::scroll::OUTLINE_ALPHA,
-                ),
-                ("light1", None, math::scroll::THUMB_ALPHA),
-            ] {
-                self.path(
-                    context,
-                    Shape::new(bounds, &path, &Color::parse(color)?.into(), stroke, opacity),
-                    Some(hit.clone()),
-                )?;
-            }
+        let scroll = element.layout.scroll.map_or([0.; 2], |o| o.values);
+        let overflow = [element.layout.overflow_x, element.layout.overflow_y];
+        let hit = context.hit(element, rect(viewport.map(|v| v as f32)));
+        let bars = math::scroll::bars(viewport, element.layout.scroll_range, scroll, overflow);
+        if bars.is_empty() {
+            return Ok(());
+        }
+        let outline = Paint::from(Color::parse("black")?);
+        let thumb = Paint::from(Color::parse("light1")?);
+        let thumb_corners = Corners::Round(math::scroll::THICKNESS as f32 / 2.);
+        for bar in bars {
+            let bounds = rect(bar.thumb.map(|v| v as f32));
+            self.try_paint_box_border(
+                context,
+                bounds,
+                thumb_corners,
+                math::scroll::OUTLINE as f32,
+                StrokeStyle::default(),
+                &outline,
+                math::scroll::OUTLINE_ALPHA,
+                Some(hit.clone()),
+            )?;
+            self.paint_box(
+                context,
+                bounds,
+                thumb_corners,
+                math::scroll::THUMB_ALPHA,
+                Some(hit.clone()),
+                BoxKind::Fill(&thumb),
+                true,
+            )?;
         }
         Ok(())
     }
@@ -1336,14 +1600,14 @@ impl Drawing<'_> {
             width,
             height,
             fit,
+            part,
         } = element.geometry.as_ref()
         else {
             unreachable!("image geometry")
         };
-        let half_width = to_f64(*width)? as f32 / 2.;
-        let half_height = to_f64(*height)? as f32 / 2.;
-        let bounds = rect([-half_width, -half_height, half_width, half_height]);
-        if half_width <= 0. || half_height <= 0. || !context.visible(bounds) {
+        let (hw, hh) = (to_f64(*width)? as f32 / 2., to_f64(*height)? as f32 / 2.);
+        let bounds = rect([-hw, -hh, hw, hh]);
+        if hw <= 0. || hh <= 0. || !context.visible(bounds) {
             return Ok(());
         }
         let mut visible = bounds;
@@ -1360,18 +1624,37 @@ impl Drawing<'_> {
             _ => None,
         };
         let image = if let Some(kernel) = kernel {
-            let transform = context.transform.matrix2;
+            let m = context.transform.matrix2;
             let size = [
-                bounds.width() * transform.x_axis.length(),
-                bounds.height() * transform.y_axis.length(),
+                bounds.width() * m.x_axis.length(),
+                bounds.height() * m.y_axis.length(),
             ]
-            .map(|length| length.round().max(1.) as u32);
+            .map(|len| len.round().max(1.) as u32);
             let image = kernel.image(size)?;
             self.charge(image.work())?;
             MediaImage::Raster(Image::Shader(Arc::new(image)))
+        } else if let media::Source::Asciinema(ac) = asset.source() {
+            let elapsed = self
+                .video
+                .map_or(Fraction::from(0), |sample| sample.elapsed);
+            let time = math::media::asciinema_time(elapsed, ac)?;
+            let time_seconds = to_f64(time)?.max(0.0);
+            let recording = cached_asciinema(&ac.content_fingerprint(), &ac.bytes)?;
+            MediaImage::Asciinema(AsciinemaFrame {
+                recording,
+                time_seconds,
+                style: ac.style.clone(),
+            })
         } else if let media::Source::Video(video) = asset.source() {
             let time = self.video.ok_or("Video requires an Ebi timeline")?;
-            let Some(image) = self.renderer.video.sample(&element.id, video, time)? else {
+            let Some(image) = self.renderer.video.sample(
+                &element.id,
+                video,
+                time,
+                #[cfg(target_arch = "wasm32")]
+                context.in_depth_group,
+            )?
+            else {
                 return Ok(());
             };
             MediaImage::Raster(image)
@@ -1385,15 +1668,18 @@ impl Drawing<'_> {
         let fitted = if *fit != media::Fit::Fill && kernel.is_none() {
             let source = match &image {
                 MediaImage::Svg(tree) => tree.size(),
+                MediaImage::Asciinema(ac) => ika::asciinema::natural_size(&ac.recording, &ac.style),
                 _ => [asset.width as f32, asset.height as f32],
             };
-            let [width, height] =
-                math::media::fit_size(*fit, source, [bounds.width(), bounds.height()]);
-            rect([-width / 2., -height / 2., width / 2., height / 2.])
+            let [w, h] = math::media::fit_size(*fit, source, [bounds.width(), bounds.height()]);
+            rect([-w / 2., -h / 2., w / 2., h / 2.])
         } else {
             bounds
         };
-        let content = if radius > 0. || fitted != bounds || matches!(&image, MediaImage::Svg(_)) {
+        let content = if radius > 0.
+            || fitted != bounds
+            || matches!(&image, MediaImage::Svg(_) | MediaImage::Asciinema(_))
+        {
             context.clipped_box(bounds, Corners::Round(radius))
         } else {
             context.clone()
@@ -1408,25 +1694,30 @@ impl Drawing<'_> {
                 fitted,
                 opacity,
                 hit,
-                matches!(asset.source(), media::Source::Icon(_)).then_some(&element.fill),
+                if matches!(asset.source(), media::Source::Icon(_)) {
+                    SvgStyle::Tint(&element.fill)
+                } else {
+                    SvgStyle::Original(part.as_deref())
+                },
             ),
+            MediaImage::Asciinema(ac) => drawing.asciinema(&content, ac, fitted, opacity, hit),
         };
         let Some(stroke) = &element.stroke else {
             return draw(self, opacity, hit);
         };
         self.layer(&context, opacity, |drawing| {
             draw(drawing, 1., hit.clone())?;
-            drawing.path(
+            drawing.try_paint_box_border(
                 &context,
-                Shape::new(
-                    bounds,
-                    &geometry::rounded_rect(bounds, radius),
-                    &stroke.paint,
-                    Some(to_f64(stroke.width)? as f32),
-                    1.,
-                ),
+                bounds,
+                Corners::Round(radius),
+                to_f64(stroke.width)? as f32,
+                StrokeStyle::default(),
+                &stroke.paint,
+                1.,
                 Some(hit),
-            )
+            )?;
+            Ok(())
         })
     }
 
@@ -1437,34 +1728,70 @@ impl Drawing<'_> {
         bounds: Rect,
         mut opacity: f32,
         hit: Arc<crate::Hit>,
-        fill: Option<&Paint>,
+        style: SvgStyle<'_>,
     ) -> Result<(), String> {
-        let brush = match fill {
-            Some(Paint::Solid(color)) => {
+        let mut selection = ika::svg::Selection::default();
+        let brush = match style {
+            SvgStyle::Tint(Paint::Solid(color)) => {
                 let [r, g, b, a] = color.srgba()?;
                 opacity *= a;
                 Some(Brush::solid(panko::Color::from_rgb(r, g, b)))
             }
-            Some(fill) => {
-                let [width, height] = svg.size();
-                Some(brush_for_paint(
-                    fill,
-                    rect([0., 0., width, height]),
-                    Affine2::IDENTITY,
-                )?)
+            SvgStyle::Tint(fill) => Some(brush_for_paint(fill, rect_size(svg.size()))?),
+            SvgStyle::Original(part) => {
+                if let Some(part) = part {
+                    selection = ika::svg::Selection {
+                        path: &part.path,
+                        exclude: part.exclude,
+                    };
+                }
+                None
             }
-            None => None,
         };
         if opacity <= 0. {
             return Ok(());
         }
+        self.draw_canvas(context, hit, |canvas| {
+            svg.draw_selected(canvas, bounds, opacity, brush.as_ref(), selection)
+        })
+    }
+
+    fn asciinema(
+        &mut self,
+        context: &Context,
+        ac: &AsciinemaFrame,
+        bounds: Rect,
+        opacity: f32,
+        hit: Arc<crate::Hit>,
+    ) -> Result<(), String> {
+        if opacity <= 0. {
+            return Ok(());
+        }
+        self.draw_canvas(context, hit, |canvas| {
+            ika::asciinema::draw(
+                canvas,
+                &ac.recording,
+                ac.time_seconds,
+                &ac.style,
+                bounds,
+                opacity,
+            )
+        })
+    }
+
+    fn draw_canvas(
+        &mut self,
+        context: &Context,
+        hit: Arc<crate::Hit>,
+        paint: impl FnOnce(&Canvas) -> Result<(), String>,
+    ) -> Result<(), String> {
         let size = [
             context.viewport.max.x.ceil() as u32,
             context.viewport.max.y.ceil() as u32,
         ];
         let canvas = Canvas::for_scene(size, context.transform, context.clips.clone(), self.work);
         canvas.set_depth_plane(context.depth, context.normal);
-        svg.draw_with_brush(&canvas, bounds, opacity, brush.as_ref())?;
+        paint(&canvas)?;
         let (list, remaining) = canvas.into_display_list()?;
         self.work = remaining;
         if list.bounds().is_some() {
@@ -1489,62 +1816,47 @@ impl Drawing<'_> {
             #[cfg(not(target_arch = "wasm32"))]
             Image::NativeVideo(frame) => frame.rotation,
             #[cfg(target_arch = "wasm32")]
-            Image::WebVideo(frame) => frame.rotation(),
+            Image::WebVideo { frame, .. } => frame.rotation(),
             _ => 0,
         };
         let (bounds, visible, transform) = if rotation.rem_euclid(360) == 0 {
             (bounds, visible, context.transform)
         } else {
             let center = Point::new(bounds.min.x + bounds.max.x, bounds.min.y + bounds.max.y) * 0.5;
-            let size = Point::new(bounds.width(), bounds.height());
-            let (orientation, size) = math::media::orient_video(rotation, size)?;
+            let (orientation, size) =
+                math::media::orient_video(rotation, Point::new(bounds.width(), bounds.height()))?;
             let half = size * 0.5;
             let placement = Affine2::from_translation(center) * orientation;
-            let inverse = placement.inverse();
-            let a = inverse.transform_point2(Point::from_array(visible.min.to_array()));
-            let b = inverse.transform_point2(Point::from_array(visible.max.to_array()));
-            let min = a.min(b);
-            let max = a.max(b);
             (
                 rect([-half.x, -half.y, half.x, half.y]),
-                rect([min.x, min.y, max.x, max.y]),
+                transformed_rect(placement.inverse(), visible),
                 context.transform * placement,
             )
         };
         let quad = if visible.contains_box(&bounds) {
             bounds
         } else {
-            // Leave room for sample coverage at the shader-clipped edge.
-            let inverse = transform.inverse().matrix2;
-            let padding = (inverse.x_axis.abs() + inverse.y_axis.abs()) * 0.5;
-            let Some(quad) = bounds.intersection(&visible.inflate(padding.x, padding.y)) else {
+            let inv = transform.inverse().matrix2;
+            let pad = (inv.x_axis.abs() + inv.y_axis.abs()) * 0.5;
+            let Some(quad) = bounds.intersection(&visible.inflate(pad.x, pad.y)) else {
                 return Ok(());
             };
             quad
         };
         self.charge(6)?;
-        self.commands.push(Command::Draw(Box::new(Primitive {
-            geometry: render::Geometry {
-                mesh: Arc::new(Mesh {
-                    // Keep the fitted bounds for UVs, but rasterize only the visible quad.
-                    vertices: corners(quad).map(|p| p.to_array()).to_vec(),
-                    indices: vec![0, 1, 2, 2, 3, 0],
-                }),
-                depth: None,
-                normal: None,
-                transform,
-                clips: context.clips.clone(),
-                brush: Brush::solid(panko::Color::WHITE),
-                opacity,
-                bounds,
-            },
-            face: None,
-            stroke: None,
-            image: Some(image),
-            surface: None,
-            stroke_hit: false,
-            hit: Some(hit),
-        })));
+        let mut draw = self.primitive(
+            context,
+            bounds,
+            Brush::solid(panko::Color::WHITE),
+            opacity,
+            Some(hit),
+        );
+        draw.geometry.mesh = self.quad_mesh(quad);
+        draw.geometry.depth = None;
+        draw.geometry.normal = None;
+        draw.geometry.transform = transform;
+        draw.payload = Payload::Image(image);
+        self.commands.push(Command::Draw(Box::new(draw)));
         Ok(())
     }
 
@@ -1570,6 +1882,48 @@ impl Drawing<'_> {
             self.finish_group(context, start, 1.0, false, Some(effect))?;
         }
         Ok(())
+    }
+
+    fn discs(
+        &mut self,
+        context: &Context,
+        root: &Element,
+        plane: &math::projection::Plane,
+        batch: &math::projection::DiscBatch,
+        reveal: Reveal,
+    ) -> Result<(), String> {
+        let Some(bounds) = batch.bounds.map(rect) else {
+            return Ok(());
+        };
+        // Projected children use the center of their resolved Box as origin.
+        let [_, _, w, h] = ebi_core::scrolling::viewport(root)?;
+        let mut local = context.clone();
+        local.transform *=
+            Affine2::from_translation(Point::new((w * 0.5) as f32, (h * 0.5) as f32));
+        if !local.visible(bounds) {
+            return Ok(());
+        }
+        if reveal.progress < 1.into() {
+            // Partial create/write needs the actual vector outline. Materialize
+            // only the circle being drawn, not an entire retained element tree.
+            for disc in batch.points.iter() {
+                let marker = plane.marker(root, disc.index, disc.center.map(f64::from));
+                self.element(&local, &marker, reveal)?;
+            }
+            return Ok(());
+        }
+        // Match the work charged by element() and the six indices of paint_box.
+        self.charge(batch.points.len() * 7)?;
+        local.ancestors.pop();
+        let mut primitive = self.primitive(
+            &local,
+            bounds,
+            Brush::solid(panko::Color::WHITE),
+            1.,
+            Some(local.hit(root, bounds)),
+        );
+        primitive.payload = Payload::Discs(batch.points.clone());
+        self.finish_draw(&local, primitive)
     }
 
     fn element_body(
@@ -1618,17 +1972,18 @@ impl Drawing<'_> {
                         let border = element
                             .stroke
                             .as_ref()
-                            .map(|stroke| to_f64(stroke.width))
+                            .map(|s| to_f64(s.width))
                             .transpose()?
                             .unwrap_or(0.) as f32
                             / 2.
                             + 1.;
                         let bounds = rect([
-                            bounds.min.values[0] as f32 - border,
-                            bounds.min.values[1] as f32 - border,
-                            bounds.max.values[0] as f32 + border,
-                            bounds.max.values[1] as f32 + border,
-                        ]);
+                            bounds.min.values[0] as f32,
+                            bounds.min.values[1] as f32,
+                            bounds.max.values[0] as f32,
+                            bounds.max.values[1] as f32,
+                        ])
+                        .inflate(border, border);
                         if local.visible(bounds) {
                             drawing.shape(&local, element, reveal, text_opacity)?;
                         }
@@ -1660,8 +2015,10 @@ impl Drawing<'_> {
                         && !element.corner_radius().is_zero();
                     let viewport = if element.layout.clips() || round_code {
                         let viewport = ebi_core::scrolling::viewport(element)?;
-                        let bounds = rect(viewport.map(|value| value as f32));
-                        content = content.clipped_box(bounds, geometry::box_corners(element)?);
+                        content = content.clipped_box(
+                            rect(viewport.map(|v| v as f32)),
+                            geometry::box_corners(element)?,
+                        );
                         element.layout.clips().then_some(viewport)
                     } else {
                         None
@@ -1683,6 +2040,12 @@ impl Drawing<'_> {
                     drawing.group(&content, 1., spatial, |drawing| {
                         for child in children {
                             drawing.element(&content, child, reveal)?;
+                        }
+                        if let Some(math::projection::Plot::Plane(plane)) =
+                            element.layout.plot.as_deref()
+                            && let Some(discs) = &plane.discs
+                        {
+                            drawing.discs(&content, element, plane, discs, reveal)?;
                         }
                         if let Some(scene) = scene {
                             drawing.programmable_meshes(&content, element, scene)?;

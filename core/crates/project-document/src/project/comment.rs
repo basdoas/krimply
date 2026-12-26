@@ -1,17 +1,17 @@
-use super::Time;
+use super::{Time, TrackItems};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommentColor {
-    Red,
-    Orange,
-    #[default]
-    Yellow,
-    Green,
-    Blue,
-    Purple,
+snake_enum! {
+    pub enum CommentColor {
+        Red,
+        Orange,
+        #[default]
+        Yellow,
+        Green,
+        Blue,
+        Purple,
+    }
 }
 
 impl CommentColor {
@@ -60,21 +60,37 @@ impl CommentItem {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CommentTrack {
-    #[serde(default = "Uuid::new_v4")]
-    pub id: Uuid,
-    #[serde(default = "super::default_true")]
-    pub enabled: bool,
-    pub items: Vec<CommentItem>,
+default_struct! {
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct CommentTrack {
+        pub id: Uuid = Uuid::new_v4(),
+        pub enabled: bool = true,
+        pub items: TrackItems<CommentItem>,
+    }
 }
 
-impl Default for CommentTrack {
-    fn default() -> Self {
+/// Marker anchored in a clip's source-media time so it follows moves, trims, splits, and speed changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipMarker {
+    #[serde(default = "Uuid::new_v4")]
+    pub id: Uuid,
+    pub at: Time,
+    #[serde(default)]
+    pub duration: Time,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub color: CommentColor,
+}
+
+impl ClipMarker {
+    pub fn new(at: Time, text: String) -> Self {
         Self {
             id: Uuid::new_v4(),
-            enabled: true,
-            items: Vec::new(),
+            at,
+            duration: Time::ZERO,
+            text,
+            color: CommentColor::default(),
         }
     }
 }

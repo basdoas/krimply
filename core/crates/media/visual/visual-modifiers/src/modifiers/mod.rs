@@ -1,75 +1,84 @@
-use hashbrown::HashSet;
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+};
 
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "preview")]
 use std::any::Any;
-use uuid::Uuid;
 
 #[cfg(feature = "preview")]
 use shrimply_preview_provider_nori::{PreviewBuilder, PreviewProvider, PreviewTarget};
 
 pub use shrimply_property_model::modifier_model::*;
-use shrimply_property_model::timeline_value::*;
+use shrimply_property_model::{define_modifier_enum, impl_modifier_model_enum};
 
-pub mod alpha_outline;
-pub mod bulge_pinch;
+macro_rules! step_enum {
+    (
+        pub enum $name:ident {
+            $($(#[$vmeta:meta])* $var:ident => ($key:literal, $label:literal)),+ $(,)?
+        }
+    ) => {
+        #[shrimply_property_model::model_enum]
+        pub enum $name {
+            $($(#[$vmeta])* $var,)+
+        }
+
+        shrimply_property_model::timeline_value::timeline_step_type!(
+            $name,
+            $name::default(),
+            &[$(
+                shrimply_property_model::timeline_value::TimelineStepVariant {
+                    value: $name::$var,
+                    key: $key,
+                    label: $label,
+                    icon: None,
+                },
+            )+]
+        );
+    };
+}
+
 pub mod cache;
-pub mod channel_mixer;
-pub mod chroma_key;
+mod catalog;
 pub mod chromatic_aberration;
-pub mod color_correction;
+pub mod color_curves;
 pub mod color_grading;
-pub mod colorize_duotone;
 pub mod corner_pin;
 pub mod crop;
-pub mod directional_blur;
-pub mod displacement_map;
 pub mod dithering;
-pub mod drop_shadow;
-pub mod edge_detection;
-pub mod emboss;
-pub mod erode_dilate;
-pub mod film_grain;
-pub mod fisheye;
-pub mod gaussian_blur;
-pub mod glow_bloom;
-pub mod halftone;
-pub mod hsv;
-pub mod invert;
-pub mod kaleidoscope;
-pub mod kuwahara;
-pub mod lens_distortion;
-pub mod luma_key;
 pub mod mask;
-pub mod mirror;
-pub mod opacity;
-pub mod path_offset;
-pub mod pixelate_mosaic;
-pub mod posterize;
 #[cfg(feature = "preview")]
 mod preview;
-pub mod radial_blur;
-pub mod rasterize;
 pub mod repeat;
 pub mod sam2;
-pub mod sampling;
-pub mod scanlines_crt;
 pub use shrimply_scene_3d_modifiers as scene_3d;
-pub mod shaky_path;
-pub mod sharpen;
-pub mod text_mask;
 pub mod texture_bounds;
-pub mod threshold;
 pub mod transform;
 pub mod transparent_fill;
-pub mod twirl;
 pub mod vectorize;
-pub mod vignette;
-pub mod wave_ripple;
-pub mod zoom_blur;
+
+pub use catalog::{
+    alpha_outline, anamorphic_streaks, bokeh_blur, bulge_pinch, camera_shake, channel_mixer,
+    chroma_key, color_correction, colorize_duotone, directional_blur, displacement_map,
+    drop_shadow, echo, edge_detection, emboss, erode_dilate, film_grain, fisheye, gaussian_blur,
+    glitch, glow_bloom, halation, halftone, hsv, invert, kaleidoscope, kuwahara, lens_distortion,
+    lens_flare, light_leaks, light_rays, light_sweep, luma_key, mirror, opacity, path_offset,
+    pixelate_mosaic, posterize, radial_blur, rasterize, sampling, scanlines_crt, shaky_path,
+    sharpen, starburst, text_mask, threshold, tilt_shift, time_displacement,
+    turbulent_displacement, twirl, video_denoise, vignette, wave_ripple, zoom_blur,
+};
 
 #[cfg(feature = "preview")]
 pub use preview::MODIFIER_PREVIEW_FACET;
+
+pub(crate) fn prompt_hash(value: &impl Serialize) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_string(value)
+        .expect("serialize modifier prompts")
+        .hash(&mut hasher);
+    hasher.finish()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VisualKind {
@@ -116,25 +125,24 @@ pub struct ModifierContract {
 }
 
 impl ModifierContract {
-    pub const SCENE_3D: Self = Self {
-        scene_3d: true,
-        vector: false,
-        manim: false,
-        background: false,
-        raster: false,
-        source: Some(ModifierSource::Obj),
-        output: ModifierOutput::Preserve,
-        requires_pristine: false,
-    };
-    pub const VECTOR: Self = Self {
+    const EMPTY: Self = Self {
         scene_3d: false,
-        vector: true,
+        vector: false,
         manim: false,
         background: false,
         raster: false,
         source: None,
         output: ModifierOutput::Preserve,
         requires_pristine: false,
+    };
+    pub const SCENE_3D: Self = Self {
+        scene_3d: true,
+        source: Some(ModifierSource::Obj),
+        ..Self::EMPTY
+    };
+    pub const VECTOR: Self = Self {
+        vector: true,
+        ..Self::EMPTY
     };
     pub const PAINT: Self = Self {
         source: Some(ModifierSource::Paint),
@@ -144,35 +152,27 @@ impl ModifierContract {
         source: Some(ModifierSource::Text),
         ..Self::VECTOR
     };
-    pub const RASTER: Self = Self {
-        scene_3d: false,
-        vector: false,
-        manim: false,
-        background: false,
+    pub const SHARED: Self = Self {
+        vector: true,
         raster: true,
-        source: None,
-        output: ModifierOutput::Preserve,
-        requires_pristine: false,
+        ..Self::EMPTY
+    };
+    pub const RASTER: Self = Self {
+        output: ModifierOutput::Raster,
+        ..Self::SHARED
     };
     pub const RASTERIZE: Self = Self {
         scene_3d: true,
-        vector: true,
         manim: true,
         background: true,
-        raster: false,
-        source: None,
-        output: ModifierOutput::Raster,
-        requires_pristine: false,
+        ..Self::RASTER
     };
     pub const VECTORIZE: Self = Self {
-        scene_3d: false,
-        vector: false,
-        manim: false,
-        background: false,
         raster: true,
         source: Some(ModifierSource::Image),
         output: ModifierOutput::Vector,
         requires_pristine: true,
+        ..Self::EMPTY
     };
 
     pub fn accepts(self, state: ModifierState) -> bool {
@@ -208,257 +208,91 @@ pub enum ModifierEffect {
     Raster(Box<RasterModifierEffect>),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "config", rename_all = "snake_case")]
-pub enum VectorModifierEffect {
-    Transform(Box<transform::TransformModifier>),
-    Repeat(Box<repeat::RepeatModifier>),
-    ShakyPath(Box<shaky_path::ShakyPathModifier>),
-    PathOffset(Box<path_offset::PathOffsetModifier>),
-    Opacity(opacity::OpacityModifier),
-    Hsv(hsv::HsvModifier),
-    TextMask(text_mask::TextMaskModifier),
+define_modifier_enum! {
+    #[serde(tag = "kind", content = "config", rename_all = "snake_case")]
+    pub enum VectorModifierEffect {
+        Transform(Box<transform::TransformModifier>),
+        Opacity(opacity::OpacityModifier),
+        Repeat(Box<repeat::RepeatModifier>),
+        ShakyPath(Box<shaky_path::ShakyPathModifier>),
+        PathOffset(Box<path_offset::PathOffsetModifier>),
+        Hsv(hsv::HsvModifier),
+        TextMask(text_mask::TextMaskModifier),
+    }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "config", rename_all = "snake_case")]
-pub enum RasterModifierEffect {
-    Cache(cache::CacheModifier),
-    Transform(Box<transform::TransformModifier>),
-    TextureBounds(texture_bounds::TextureBoundsModifier),
-    Sampling(sampling::SamplingModifier),
-    Crop(crop::CropModifier),
-    CornerPin(corner_pin::CornerPinModifier),
-    Opacity(opacity::OpacityModifier),
-    ChromaKey(chroma_key::ChromaKeyModifier),
-    Kuwahara(kuwahara::KuwaharaModifier),
-    GaussianBlur(gaussian_blur::GaussianBlurModifier),
-    Fisheye(fisheye::FisheyeModifier),
-    Sharpen(sharpen::SharpenModifier),
-    Vignette(vignette::VignetteModifier),
-    PixelateMosaic(pixelate_mosaic::PixelateMosaicModifier),
-    Posterize(posterize::PosterizeModifier),
-    Threshold(threshold::ThresholdModifier),
-    FilmGrain(film_grain::FilmGrainModifier),
-    ChromaticAberration(chromatic_aberration::ChromaticAberrationModifier),
-    EdgeDetection(edge_detection::EdgeDetectionModifier),
-    Emboss(emboss::EmbossModifier),
-    DirectionalBlur(directional_blur::DirectionalBlurModifier),
-    Dithering(dithering::DitheringModifier),
-    GlowBloom(glow_bloom::GlowBloomModifier),
-    Twirl(twirl::TwirlModifier),
-    BulgePinch(bulge_pinch::BulgePinchModifier),
-    WaveRipple(wave_ripple::WaveRippleModifier),
-    Mirror(mirror::MirrorModifier),
-    Kaleidoscope(kaleidoscope::KaleidoscopeModifier),
-    ColorizeDuotone(colorize_duotone::ColorizeDuotoneModifier),
-    Invert(invert::InvertModifier),
-    ChannelMixer(Box<channel_mixer::ChannelMixerModifier>),
-    AlphaOutline(alpha_outline::AlphaOutlineModifier),
-    DropShadow(drop_shadow::DropShadowModifier),
-    Halftone(halftone::HalftoneModifier),
-    ScanlinesCrt(scanlines_crt::ScanlinesCrtModifier),
-    LensDistortion(lens_distortion::LensDistortionModifier),
-    DisplacementMap(displacement_map::DisplacementMapModifier),
-    LumaKey(luma_key::LumaKeyModifier),
-    Mask(mask::MaskModifier),
-    Sam2(sam2::Sam2Modifier),
-    TransparentFill(transparent_fill::TransparentFillModifier),
-    RadialBlur(radial_blur::RadialBlurModifier),
-    ZoomBlur(zoom_blur::ZoomBlurModifier),
-    ErodeDilate(erode_dilate::ErodeDilateModifier),
-    ColorCorrection(Box<color_correction::ColorCorrectionModifier>),
-    ColorGrading(Box<color_grading::ColorGradingModifier>),
+define_modifier_enum! {
+    #[serde(tag = "kind", content = "config", rename_all = "snake_case")]
+    pub enum RasterModifierEffect {
+        Cache(cache::CacheModifier),
+        #[no_catalog]
+        Transform(Box<transform::TransformModifier>),
+        TextureBounds(texture_bounds::TextureBoundsModifier),
+        Sampling(sampling::SamplingModifier),
+        Crop(crop::CropModifier),
+        CornerPin(corner_pin::CornerPinModifier),
+        #[no_catalog]
+        Opacity(opacity::OpacityModifier),
+        CameraShake(camera_shake::CameraShakeModifier),
+        ColorCurves(Box<color_curves::ColorCurvesModifier>),
+        Glitch(glitch::GlitchModifier),
+        TurbulentDisplacement(turbulent_displacement::TurbulentDisplacementModifier),
+        ChromaKey(chroma_key::ChromaKeyModifier),
+        Kuwahara(kuwahara::KuwaharaModifier),
+        GaussianBlur(gaussian_blur::GaussianBlurModifier),
+        Fisheye(fisheye::FisheyeModifier),
+        Sharpen(sharpen::SharpenModifier),
+        Vignette(vignette::VignetteModifier),
+        PixelateMosaic(pixelate_mosaic::PixelateMosaicModifier),
+        Posterize(posterize::PosterizeModifier),
+        Threshold(threshold::ThresholdModifier),
+        FilmGrain(film_grain::FilmGrainModifier),
+        ChromaticAberration(chromatic_aberration::ChromaticAberrationModifier),
+        EdgeDetection(edge_detection::EdgeDetectionModifier),
+        Emboss(emboss::EmbossModifier),
+        DirectionalBlur(directional_blur::DirectionalBlurModifier),
+        Dithering(dithering::DitheringModifier),
+        GlowBloom(glow_bloom::GlowBloomModifier),
+        Twirl(twirl::TwirlModifier),
+        BulgePinch(bulge_pinch::BulgePinchModifier),
+        WaveRipple(wave_ripple::WaveRippleModifier),
+        Mirror(mirror::MirrorModifier),
+        Kaleidoscope(kaleidoscope::KaleidoscopeModifier),
+        ColorizeDuotone(colorize_duotone::ColorizeDuotoneModifier),
+        Invert(invert::InvertModifier),
+        ChannelMixer(Box<channel_mixer::ChannelMixerModifier>),
+        AlphaOutline(alpha_outline::AlphaOutlineModifier),
+        DropShadow(drop_shadow::DropShadowModifier),
+        Halftone(halftone::HalftoneModifier),
+        ScanlinesCrt(scanlines_crt::ScanlinesCrtModifier),
+        LensDistortion(lens_distortion::LensDistortionModifier),
+        DisplacementMap(displacement_map::DisplacementMapModifier),
+        Echo(echo::EchoModifier),
+        TimeDisplacement(time_displacement::TimeDisplacementModifier),
+        VideoDenoise(video_denoise::VideoDenoiseModifier),
+        LumaKey(luma_key::LumaKeyModifier),
+        Mask(mask::MaskModifier),
+        Sam2(sam2::Sam2Modifier),
+        TransparentFill(transparent_fill::TransparentFillModifier),
+        RadialBlur(radial_blur::RadialBlurModifier),
+        ZoomBlur(zoom_blur::ZoomBlurModifier),
+        LensFlare(lens_flare::LensFlareModifier),
+        AnamorphicStreaks(anamorphic_streaks::AnamorphicStreaksModifier),
+        Starburst(starburst::StarburstModifier),
+        Halation(halation::HalationModifier),
+        LightRays(light_rays::LightRaysModifier),
+        LightLeaks(light_leaks::LightLeaksModifier),
+        LightSweep(light_sweep::LightSweepModifier),
+        BokehBlur(bokeh_blur::BokehBlurModifier),
+        TiltShift(tilt_shift::TiltShiftModifier),
+        ErodeDilate(erode_dilate::ErodeDilateModifier),
+        ColorCorrection(Box<color_correction::ColorCorrectionModifier>),
+        ColorGrading(Box<color_grading::ColorGradingModifier>),
+        ColorSpaceTransform(color_grading::ColorSpaceTransformModifier),
+        Lut(color_grading::LutModifier),
+    }
 }
 
-impl VectorModifierEffect {
-    pub const CATALOG: &[fn() -> Self] = &[
-        || Self::Transform(Default::default()),
-        || Self::Opacity(Default::default()),
-        || Self::Repeat(Default::default()),
-        || Self::ShakyPath(Default::default()),
-        || Self::PathOffset(Default::default()),
-        || Self::Hsv(Default::default()),
-        || Self::TextMask(Default::default()),
-    ];
-}
-
-impl RasterModifierEffect {
-    pub const CATALOG: &[fn() -> Self] = &[
-        || Self::Cache(Default::default()),
-        || Self::TextureBounds(Default::default()),
-        || Self::Sampling(Default::default()),
-        || Self::Crop(Default::default()),
-        || Self::CornerPin(Default::default()),
-        || Self::ChromaKey(Default::default()),
-        || Self::Kuwahara(Default::default()),
-        || Self::GaussianBlur(Default::default()),
-        || Self::Fisheye(Default::default()),
-        || Self::Sharpen(Default::default()),
-        || Self::Vignette(Default::default()),
-        || Self::PixelateMosaic(Default::default()),
-        || Self::Posterize(Default::default()),
-        || Self::Threshold(Default::default()),
-        || Self::FilmGrain(Default::default()),
-        || Self::ChromaticAberration(Default::default()),
-        || Self::EdgeDetection(Default::default()),
-        || Self::Emboss(Default::default()),
-        || Self::DirectionalBlur(Default::default()),
-        || Self::Dithering(Default::default()),
-        || Self::GlowBloom(Default::default()),
-        || Self::Twirl(Default::default()),
-        || Self::BulgePinch(Default::default()),
-        || Self::WaveRipple(Default::default()),
-        || Self::Mirror(Default::default()),
-        || Self::Kaleidoscope(Default::default()),
-        || Self::ColorizeDuotone(Default::default()),
-        || Self::Invert(Default::default()),
-        || Self::ChannelMixer(Default::default()),
-        || Self::AlphaOutline(Default::default()),
-        || Self::DropShadow(Default::default()),
-        || Self::Halftone(Default::default()),
-        || Self::ScanlinesCrt(Default::default()),
-        || Self::LensDistortion(Default::default()),
-        || Self::DisplacementMap(Default::default()),
-        || Self::LumaKey(Default::default()),
-        || Self::Mask(Default::default()),
-        || Self::Sam2(Default::default()),
-        || Self::TransparentFill(Default::default()),
-        || Self::RadialBlur(Default::default()),
-        || Self::ZoomBlur(Default::default()),
-        || Self::ErodeDilate(Default::default()),
-        || Self::ColorCorrection(Default::default()),
-        || Self::ColorGrading(Default::default()),
-    ];
-}
-
-macro_rules! impl_modifier_model_enum {
-    ($name:ty, $($variant:ident),+ $(,)?) => {
-        impl $name {
-            fn model(&self) -> &dyn ModifierModel {
-                match self { $(Self::$variant(value) => value),+ }
-            }
-
-            fn model_mut(&mut self) -> &mut dyn ModifierModel {
-                match self { $(Self::$variant(value) => value),+ }
-            }
-        }
-
-        impl ModifierModel for $name {
-            fn display_name(&self) -> &'static str {
-                self.model().display_name()
-            }
-            fn keywords(&self) -> &'static [&'static str] {
-                self.model().keywords()
-            }
-            fn ensure_ids(&mut self, seen: &mut HashSet<Uuid>) {
-                self.model_mut().ensure_ids(seen)
-            }
-            fn keyframe_span(&self) -> KeyframeSpan {
-                self.model().keyframe_span()
-            }
-            fn number(&self, id: Uuid) -> Option<&TimelineValue<f32>> {
-                self.model().number(id)
-            }
-            fn number_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<f32>> {
-                self.model_mut().number_mut(id)
-            }
-            fn number2(&self, id: Uuid) -> Option<&TimelineValue<panko::Vec2>> {
-                self.model().number2(id)
-            }
-            fn number2_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<panko::Vec2>> {
-                self.model_mut().number2_mut(id)
-            }
-            fn number3(&self, id: Uuid) -> Option<&TimelineValue<panko::Vec3>> {
-                self.model().number3(id)
-            }
-            fn number3_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<panko::Vec3>> {
-                self.model_mut().number3_mut(id)
-            }
-            fn color_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<shrimply_property_model::Color<u8>>> {
-                self.model_mut().color_mut(id)
-            }
-            fn text(&self, id: Uuid) -> Option<&TimelineValue<String>> {
-                self.model().text(id)
-            }
-            fn text_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<String>> {
-                self.model_mut().text_mut(id)
-            }
-            fn integer(&self, id: Uuid) -> Option<&TimelineValue<u32>> {
-                self.model().integer(id)
-            }
-            fn integer_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<u32>> {
-                self.model_mut().integer_mut(id)
-            }
-            fn sample_method(&self, id: Uuid) -> Option<&TimelineValue<shrimply_property_model::VideoSampleMethod>> {
-                self.model().sample_method(id)
-            }
-            fn sample_method_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<shrimply_property_model::VideoSampleMethod>> {
-                self.model_mut().sample_method_mut(id)
-            }
-        }
-    };
-}
-
-impl_modifier_model_enum!(
-    VectorModifierEffect,
-    Transform,
-    Repeat,
-    ShakyPath,
-    PathOffset,
-    Opacity,
-    Hsv,
-    TextMask,
-);
-impl_modifier_model_enum!(
-    RasterModifierEffect,
-    Cache,
-    Transform,
-    TextureBounds,
-    Sampling,
-    Crop,
-    CornerPin,
-    Opacity,
-    ChromaKey,
-    Kuwahara,
-    GaussianBlur,
-    Fisheye,
-    Sharpen,
-    Vignette,
-    PixelateMosaic,
-    Posterize,
-    Threshold,
-    FilmGrain,
-    ChromaticAberration,
-    EdgeDetection,
-    Emboss,
-    DirectionalBlur,
-    Dithering,
-    GlowBloom,
-    Twirl,
-    BulgePinch,
-    WaveRipple,
-    Mirror,
-    Kaleidoscope,
-    ColorizeDuotone,
-    Invert,
-    ChannelMixer,
-    AlphaOutline,
-    DropShadow,
-    Halftone,
-    ScanlinesCrt,
-    LensDistortion,
-    DisplacementMap,
-    LumaKey,
-    Mask,
-    Sam2,
-    TransparentFill,
-    RadialBlur,
-    ZoomBlur,
-    ErodeDilate,
-    ColorCorrection,
-    ColorGrading,
-);
 impl_modifier_model_enum!(
     ModifierEffect,
     Scene3d,
@@ -468,7 +302,98 @@ impl_modifier_model_enum!(
     Raster
 );
 
+#[cfg(feature = "preview")]
+macro_rules! impl_preview_dispatch {
+    (
+        $ty:ty,
+        boxed: [$($bvar:ident),* $(,)?],
+        inline: [$($ivar:ident),* $(,)?],
+        provider_only: [$($pvar:ident),* $(,)?] $(,)?
+    ) => {
+        impl $ty {
+            fn preview_provider(
+                &self,
+                target: PreviewTarget,
+                builder: &impl PreviewBuilder,
+            ) -> Option<Box<dyn PreviewProvider>> {
+                match self {
+                    $(Self::$bvar(e) => e.preview_provider(target, builder),)*
+                    $(Self::$ivar(e) => e.preview_provider(target, builder),)*
+                    $(Self::$pvar(e) => e.preview_provider(target, builder),)*
+                    _ => None,
+                }
+            }
+
+            fn preview_target_mut(&mut self) -> Option<&mut dyn Any> {
+                match self {
+                    $(Self::$bvar(e) => Some(e.as_mut()),)*
+                    $(Self::$ivar(e) => Some(e),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+#[cfg(feature = "preview")]
+impl_preview_dispatch!(
+    VectorModifierEffect,
+    boxed: [Transform, Repeat],
+    inline: [],
+    provider_only: [],
+);
+
+#[cfg(feature = "preview")]
+impl_preview_dispatch!(
+    RasterModifierEffect,
+    boxed: [Transform],
+    inline: [
+        TextureBounds, Crop, CornerPin, Fisheye, Twirl, BulgePinch, Kaleidoscope,
+        LensDistortion, RadialBlur, ZoomBlur, DirectionalBlur, Emboss, WaveRipple,
+        LensFlare, AnamorphicStreaks, Starburst, LightRays, LightLeaks, LightSweep, BokehBlur, TiltShift,
+        Sam2, TransparentFill, ChromaticAberration, PixelateMosaic, Vignette,
+        ScanlinesCrt, ErodeDilate, DisplacementMap,
+    ],
+    provider_only: [Mask],
+);
+
+/// Both historical storage tags describe the same editable operation.
+pub enum SharedEffect<'a> {
+    Transform(&'a transform::TransformModifier),
+    Opacity(&'a opacity::OpacityModifier),
+}
+
 impl ModifierEffect {
+    pub fn shared(&self) -> Option<SharedEffect<'_>> {
+        match self {
+            Self::Vector(v) => match &**v {
+                VectorModifierEffect::Transform(t) => Some(SharedEffect::Transform(t)),
+                VectorModifierEffect::Opacity(o) => Some(SharedEffect::Opacity(o)),
+                _ => None,
+            },
+            Self::Raster(r) => match &**r {
+                RasterModifierEffect::Transform(t) => Some(SharedEffect::Transform(t)),
+                RasterModifierEffect::Opacity(o) => Some(SharedEffect::Opacity(o)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn transform_mut(&mut self) -> Option<&mut transform::TransformModifier> {
+        match self {
+            Self::Vector(v) => match &mut **v {
+                VectorModifierEffect::Transform(t) => Some(t),
+                _ => None,
+            },
+            Self::Raster(r) => match &mut **r {
+                RasterModifierEffect::Transform(t) => Some(t),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn scene_3d(effect: scene_3d::Scene3dModifierEffect) -> Self {
         Self::Scene3d(Box::new(effect))
     }
@@ -504,38 +429,53 @@ impl ModifierEffect {
             Self::Scene3d(_) => ModifierContract::SCENE_3D,
             Self::Vectorize(_) => ModifierContract::VECTORIZE,
             Self::Vector(effect) => match &**effect {
+                VectorModifierEffect::Transform(_) | VectorModifierEffect::Opacity(_) => {
+                    ModifierContract::SHARED
+                }
                 VectorModifierEffect::PathOffset(_) => ModifierContract::PAINT,
                 VectorModifierEffect::TextMask(_) => ModifierContract::TEXT,
                 _ => ModifierContract::VECTOR,
             },
             Self::Rasterize(_) => ModifierContract::RASTERIZE,
+            Self::Raster(_) if self.shared().is_some() => ModifierContract::SHARED,
             Self::Raster(_) => ModifierContract::RASTER,
         }
     }
 
     pub fn adapted_for(&self, input: ModifierState) -> Option<Self> {
-        if self.contract().accepts(input) {
-            return Some(self.clone());
+        if !self.contract().accepts(input) {
+            return None;
         }
-        MODIFIER_ADAPTERS
-            .iter()
-            .find_map(|adapter| adapter(self, input))
+        // Keep saved modifier tags compatible with existing projects.
+        Some(match (self.shared(), input.kind) {
+            (Some(SharedEffect::Transform(t)), VisualKind::Raster) => {
+                Self::raster(RasterModifierEffect::Transform(Box::new(t.clone())))
+            }
+            (Some(SharedEffect::Opacity(o)), VisualKind::Raster) => {
+                Self::raster(RasterModifierEffect::Opacity(o.clone()))
+            }
+            (Some(SharedEffect::Transform(t)), VisualKind::Vector) => {
+                Self::vector(VectorModifierEffect::Transform(Box::new(t.clone())))
+            }
+            (Some(SharedEffect::Opacity(o)), VisualKind::Vector) => {
+                Self::vector(VectorModifierEffect::Opacity(o.clone()))
+            }
+            _ => self.clone(),
+        })
     }
 
     #[cfg(feature = "preview")]
     pub fn preview_target_mut(&mut self, target: PreviewTarget) -> Option<&mut dyn Any> {
-        if target.facet() != MODIFIER_PREVIEW_FACET {
+        if !preview::is_target(target) {
             return None;
         }
         match self {
-            Self::Vector(effect) => effect.preview_target_mut(target),
-            Self::Raster(effect) => effect.preview_target_mut(target),
+            Self::Vector(effect) => effect.preview_target_mut(),
+            Self::Raster(effect) => effect.preview_target_mut(),
             Self::Scene3d(_) | Self::Vectorize(_) | Self::Rasterize(_) => None,
         }
     }
-}
 
-impl ModifierEffect {
     #[cfg(feature = "preview")]
     pub fn preview_provider(
         &self,
@@ -547,158 +487,6 @@ impl ModifierEffect {
             Self::Raster(effect) => effect.preview_provider(target, builder),
             Self::Scene3d(_) | Self::Vectorize(_) | Self::Rasterize(_) => None,
         }
-    }
-}
-
-impl VectorModifierEffect {
-    #[cfg(feature = "preview")]
-    fn preview_provider(
-        &self,
-        target: PreviewTarget,
-        builder: &impl PreviewBuilder,
-    ) -> Option<Box<dyn PreviewProvider>> {
-        match self {
-            Self::Transform(effect) => effect.preview_provider(target, builder),
-            Self::Repeat(effect) => effect.preview_provider(target, builder),
-            Self::ShakyPath(_)
-            | Self::PathOffset(_)
-            | Self::Opacity(_)
-            | Self::Hsv(_)
-            | Self::TextMask(_) => None,
-        }
-    }
-}
-
-impl VectorModifierEffect {
-    #[cfg(feature = "preview")]
-    fn preview_target_mut(&mut self, target: PreviewTarget) -> Option<&mut dyn Any> {
-        match self {
-            Self::Transform(effect) if preview::is_target(target) => Some(effect.as_mut()),
-            Self::Repeat(effect) if preview::is_target(target) => Some(effect.as_mut()),
-            _ => None,
-        }
-    }
-}
-
-impl RasterModifierEffect {
-    #[cfg(feature = "preview")]
-    fn preview_provider(
-        &self,
-        target: PreviewTarget,
-        builder: &impl PreviewBuilder,
-    ) -> Option<Box<dyn PreviewProvider>> {
-        match self {
-            Self::Cache(_) => None,
-            Self::Transform(effect) => effect.preview_provider(target, builder),
-            Self::TextureBounds(effect) => effect.preview_provider(target, builder),
-            Self::Crop(effect) => effect.preview_provider(target, builder),
-            Self::CornerPin(effect) => effect.preview_provider(target, builder),
-            Self::Fisheye(effect) => effect.preview_provider(target, builder),
-            Self::Twirl(effect) => effect.preview_provider(target, builder),
-            Self::BulgePinch(effect) => effect.preview_provider(target, builder),
-            Self::Kaleidoscope(effect) => effect.preview_provider(target, builder),
-            Self::LensDistortion(effect) => effect.preview_provider(target, builder),
-            Self::RadialBlur(effect) => effect.preview_provider(target, builder),
-            Self::ZoomBlur(effect) => effect.preview_provider(target, builder),
-            Self::DirectionalBlur(effect) => effect.preview_provider(target, builder),
-            Self::Emboss(effect) => effect.preview_provider(target, builder),
-            Self::WaveRipple(effect) => effect.preview_provider(target, builder),
-            Self::Mask(effect) => effect.preview_provider(target, builder),
-            Self::Sam2(effect) => effect.preview_provider(target, builder),
-            Self::TransparentFill(effect) => effect.preview_provider(target, builder),
-            Self::ChromaticAberration(effect) => effect.preview_provider(target, builder),
-            Self::PixelateMosaic(effect) => effect.preview_provider(target, builder),
-            Self::Vignette(effect) => effect.preview_provider(target, builder),
-            Self::ScanlinesCrt(effect) => effect.preview_provider(target, builder),
-            Self::ErodeDilate(effect) => effect.preview_provider(target, builder),
-            Self::DisplacementMap(effect) => effect.preview_provider(target, builder),
-            _ => None,
-        }
-    }
-}
-
-impl RasterModifierEffect {
-    #[cfg(feature = "preview")]
-    fn preview_target_mut(&mut self, target: PreviewTarget) -> Option<&mut dyn Any> {
-        match self {
-            Self::Transform(effect) if preview::is_target(target) => Some(effect.as_mut()),
-            Self::TextureBounds(effect) if preview::is_target(target) => Some(effect),
-            Self::Crop(effect) if preview::is_target(target) => Some(effect),
-            Self::CornerPin(effect) if preview::is_target(target) => Some(effect),
-            Self::Fisheye(effect) if preview::is_target(target) => Some(effect),
-            Self::Twirl(effect) if preview::is_target(target) => Some(effect),
-            Self::BulgePinch(effect) if preview::is_target(target) => Some(effect),
-            Self::Kaleidoscope(effect) if preview::is_target(target) => Some(effect),
-            Self::LensDistortion(effect) if preview::is_target(target) => Some(effect),
-            Self::RadialBlur(effect) if preview::is_target(target) => Some(effect),
-            Self::ZoomBlur(effect) if preview::is_target(target) => Some(effect),
-            Self::DirectionalBlur(effect) if preview::is_target(target) => Some(effect),
-            Self::Emboss(effect) if preview::is_target(target) => Some(effect),
-            Self::WaveRipple(effect) if preview::is_target(target) => Some(effect),
-            Self::Sam2(effect) if preview::is_target(target) => Some(effect),
-            Self::TransparentFill(effect) if preview::is_target(target) => Some(effect),
-            Self::ChromaticAberration(effect) if preview::is_target(target) => Some(effect),
-            Self::PixelateMosaic(effect) if preview::is_target(target) => Some(effect),
-            Self::Vignette(effect) if preview::is_target(target) => Some(effect),
-            Self::ScanlinesCrt(effect) if preview::is_target(target) => Some(effect),
-            Self::ErodeDilate(effect) if preview::is_target(target) => Some(effect),
-            Self::DisplacementMap(effect) if preview::is_target(target) => Some(effect),
-            _ => None,
-        }
-    }
-}
-
-type ModifierAdapter = fn(&ModifierEffect, ModifierState) -> Option<ModifierEffect>;
-
-const MODIFIER_ADAPTERS: &[ModifierAdapter] = &[adapt_transform, adapt_opacity];
-
-fn adapt_transform(effect: &ModifierEffect, input: ModifierState) -> Option<ModifierEffect> {
-    let value = match effect {
-        ModifierEffect::Vector(effect) => match &**effect {
-            VectorModifierEffect::Transform(value) => value.as_ref(),
-            _ => return None,
-        },
-        ModifierEffect::Raster(effect) => match &**effect {
-            RasterModifierEffect::Transform(value) => value.as_ref(),
-            _ => return None,
-        },
-        ModifierEffect::Scene3d(_)
-        | ModifierEffect::Vectorize(_)
-        | ModifierEffect::Rasterize(_) => return None,
-    };
-    match input.kind {
-        VisualKind::Vector => Some(ModifierEffect::vector(VectorModifierEffect::Transform(
-            Box::new(value.clone()),
-        ))),
-        VisualKind::Raster => Some(ModifierEffect::raster(RasterModifierEffect::Transform(
-            Box::new(value.clone()),
-        ))),
-        VisualKind::Scene3d | VisualKind::Manim | VisualKind::Background => None,
-    }
-}
-
-fn adapt_opacity(effect: &ModifierEffect, input: ModifierState) -> Option<ModifierEffect> {
-    let value = match effect {
-        ModifierEffect::Vector(effect) => match &**effect {
-            VectorModifierEffect::Opacity(value) => value,
-            _ => return None,
-        },
-        ModifierEffect::Raster(effect) => match &**effect {
-            RasterModifierEffect::Opacity(value) => value,
-            _ => return None,
-        },
-        ModifierEffect::Scene3d(_)
-        | ModifierEffect::Vectorize(_)
-        | ModifierEffect::Rasterize(_) => return None,
-    };
-    match input.kind {
-        VisualKind::Vector => Some(ModifierEffect::vector(VectorModifierEffect::Opacity(
-            value.clone(),
-        ))),
-        VisualKind::Raster => Some(ModifierEffect::raster(RasterModifierEffect::Opacity(
-            value.clone(),
-        ))),
-        VisualKind::Scene3d | VisualKind::Manim | VisualKind::Background => None,
     }
 }
 
@@ -716,16 +504,7 @@ impl ModifierLifecycle {
         self.state
     }
 
-    pub fn apply(
-        &mut self,
-        index: usize,
-        enabled: bool,
-        effect: &ModifierEffect,
-    ) -> Result<(), String> {
-        if !enabled {
-            return Ok(());
-        }
-        let contract = effect.contract();
+    pub fn apply(&mut self, index: usize, contract: ModifierContract) -> Result<(), String> {
         if !contract.accepts(self.state) {
             if contract.requires_pristine {
                 return Err(format!(
@@ -733,41 +512,23 @@ impl ModifierLifecycle {
                     index + 1,
                 ));
             }
+            let expected = match contract.source {
+                Some(ModifierSource::Paint) => "Paint",
+                Some(ModifierSource::Text) => "text",
+                Some(ModifierSource::Obj) => "OBJ scene",
+                _ if contract.vector && contract.raster => "vector or raster",
+                _ if contract.scene_3d => "scene 3D",
+                _ if contract.vector => "vector",
+                _ if contract.manim => "Manim",
+                _ => "raster",
+            };
             return Err(format!(
-                "modifier {} requires {} input after {:?}",
+                "modifier {} requires {expected} input after {:?}",
                 index + 1,
-                if contract.source == Some(ModifierSource::Paint) {
-                    "Paint"
-                } else if contract.source == Some(ModifierSource::Text) {
-                    "text"
-                } else if contract.source == Some(ModifierSource::Obj) {
-                    "OBJ scene"
-                } else if contract.scene_3d && contract.vector && contract.manim {
-                    "scene 3D, vector, or Manim"
-                } else if contract.scene_3d {
-                    "scene 3D"
-                } else if contract.vector {
-                    "vector"
-                } else if contract.manim {
-                    "Manim"
-                } else {
-                    "raster"
-                },
                 self.state.kind,
             ));
         }
         self.state = contract.output(self.state);
         Ok(())
     }
-}
-
-pub fn chain_output<'a>(
-    initial: ModifierState,
-    modifiers: impl IntoIterator<Item = (bool, &'a ModifierEffect)>,
-) -> Result<ModifierState, String> {
-    let mut lifecycle = ModifierLifecycle::new(initial);
-    for (index, (enabled, effect)) in modifiers.into_iter().enumerate() {
-        lifecycle.apply(index, enabled, effect)?;
-    }
-    Ok(lifecycle.state())
 }

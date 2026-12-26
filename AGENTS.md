@@ -20,15 +20,16 @@
 - You are not allowed to use `#[allow(deprecated)]`.
 - Put math logic into the `math` module and use `num_traits` when it fits.
 - Use fractions instead of `f64` when dealing with time.
+- Borrow `&str` or `&[T]`. Use `String` or `Vec<T>` to grow, `Box<str>` or `Box<[T]>` for fixed-size owned data.
+- Share immutable data with `Rc` locally or `Arc` across threads. Prefer sharing the parent.
+- Share history snapshots via `imbl` or copy-on-write. Find items before borrowing them mutably.
 
 ## UI & Platform Guidelines
 
-- Try to put as much logic into the shared Rust backend as possible.
+- Nori is the sole canonical UI across all platforms; use Ika and pure `wgpu` for rendering.
+- Write all GPU shaders in Slang compiled through the build pipeline; never write raw inline WGSL.
 - Avoid platform-specific code unless absolutely necessary.
-- When porting to a new UI framework, use the GTK UI as the reference.
-- Use Ika for shared 2D rendering.
-- Do not use WebKit unless it is literally for rendering a webpage. Avoid using JS.
-- Avoid platform specific translation.
+- Avoid WebKit and JS unless literally rendering a webpage.
 
 ## Dependencies
 
@@ -44,12 +45,14 @@
 - Avoid writing tests unless requested.
 - Use `git mv` to move tracked files.
 - Only bump the project version when needed.
+- Read [editor-qa](.agents/skills/editor-qa/SKILL.md) only when the user explicitly requests the skill.
 - Avoid editing `.shrimp` project files directly; use the Shrimply binary editing API:
   - Start with `shrimply cli search "describe the task"`, inspect command help or `shrimply schema`, and use `--dry-run` to preview edits.
   - Inform the user when the binary API is missing needed features.
 
 ## Agent Workflow & Coordination
 
+- Push active development to `dev` (Dev channel); promote to `main` (Tumbleweed) via PR.
 - Focus on your task. Never revert changes made by other agents or users unless explicitly requested.
 - Use the ignored root `LOCAL.md` for agent coordination:
   - Create it locally if absent and keep it uncommitted.

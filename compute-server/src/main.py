@@ -1,46 +1,34 @@
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from http import HTTPStatus
 import logging
+from pathlib import Path
 import subprocess
 import tomllib
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-from http import HTTPStatus
-from pathlib import Path
 
 import env
+import mdns
 from fastapi import Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from gradio import Server
 
-from api import (
-    gpu,
-    log_request,
-    resource,
-    respond,
-    respond_error,
-)
+from api import gpu, log_request, resource, respond, respond_error
 from api.ocr import handle_request as handle_ocr_request
-from api.pneuma.catalog import models as pneuma_models
-from api.pneuma.http import handle_request as handle_pneuma_request
-from api.pneuma.protocol import ModelsResponse as PneumaModelsResponse
-from api.sam2.http import handle_request as handle_sam2_request
+from api.pneuma import handle_request as handle_pneuma_request, models as pneuma_models
+from api.protocol import ModelsResponse
+from api.sam2 import handle_request as handle_sam2_request
 from api.status import server_status
-from api.stt.http import handle_request as handle_stt_request
-from api.tracking_3d.http import handle_request as handle_tracking_3d_request
-from api.tts.catalog import MODELS
-from api.tts.http import handle_request as handle_tts_request
-from api.tts.protocol import ModelsResponse
+from api.stt import handle_request as handle_stt_request
+from api.tracking_3d import handle_request as handle_tracking_3d_request
+from api.tts import handle_request as handle_tts_request
+from api.tts.catalog import MODELS as TTS_MODELS
+from api.video_generation import handle_request as handle_video_generation_request
 from api.video_generation.catalog import MODELS as VIDEO_GENERATION_MODELS
-from api.video_generation.http import handle_request as handle_video_generation_request
-from api.video_generation.protocol import ModelsResponse as VideoGenerationModelsResponse
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("shrimply.server")
-
-with (Path(__file__).parent.parent / "pyproject.toml").open("rb") as file:
-    SERVER_VERSION = tomllib.load(file)["project"]["version"]
+SERVER_VERSION = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 
 
 def read_git_hash() -> str:
@@ -49,11 +37,7 @@ def read_git_hash() -> str:
     try:
         return subprocess.run(
             ["git", "rev-parse", "--verify", "HEAD"],
-            cwd=Path(__file__).parent.parent.parent,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2,
+            cwd=Path(__file__).parent.parent.parent, check=True, capture_output=True, text=True, timeout=2,
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -62,69 +46,66 @@ def read_git_hash() -> str:
 SERVER_GIT_HASH = read_git_hash()
 
 
-@asynccontextmanager
-async def lifespan(_app: Server) -> AsyncGenerator[None]:
-    try:
-        yield
-    finally:
-        resource.shutdown_all()
+def _lifespan(host: str, port: int) -> Callable[[Server], AbstractAsyncContextManager[None]]:
+    @asynccontextmanager
+    async def lifespan(_app: Server) -> AsyncGenerator[None]:
+        advertiser = mdns.start_advertiser(host, port)
+        try:
+            yield
+        finally:
+            if advertiser is not None:
+                advertiser.stop()
+            resource.shutdown_all()
+
+    return lifespan
 
 
-def create_app() -> Server:
+def create_app(host: str = env.SERVER_HOST, port: int = env.SERVER_PORT) -> Server:
     app = Server(
         title="Shrimply Server",
         version=SERVER_VERSION,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
-        lifespan=lifespan,
+        lifespan=_lifespan(host, port),
+    )
+    app.add_middleware(
+        CORSMiddleware, allow_origins=["*"],
+        allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "Shrimply-Job-ID"],
     )
 
     @app.get("/")
     def get_status() -> Response:
         return respond(HTTPStatus.OK, server_status(SERVER_VERSION, SERVER_GIT_HASH))
 
-    @app.get("/tts/models")
-    def get_tts_models() -> Response:
-        return respond(HTTPStatus.OK, ModelsResponse(models=MODELS))
+    def _models_route(get_models):
+        return lambda: respond(HTTPStatus.OK, ModelsResponse[object](models=list(get_models())))
 
-    @app.get("/pneuma/models")
-    def get_pneuma_models() -> Response:
-        return respond(HTTPStatus.OK, PneumaModelsResponse(models=pneuma_models()))
-
-    @app.get("/video-generation/models")
-    def get_video_generation_models() -> Response:
-        return respond(
-            HTTPStatus.OK,
-            VideoGenerationModelsResponse(models=VIDEO_GENERATION_MODELS),
-        )
+    for path, get_models in (
+        ("/tts/models", lambda: TTS_MODELS),
+        ("/pneuma/models", pneuma_models),
+        ("/video-generation/models", lambda: VIDEO_GENERATION_MODELS),
+    ):
+        app.add_api_route(path, _models_route(get_models), methods=["GET"])
 
     @app.put("/compute/device")
     def select_compute_device(request: Request) -> Response:
         log_request(request, "compute-device selection")
-        device_values = request.query_params.getlist("device")
-        if len(device_values) != 1:
-            return respond_error(
-                HTTPStatus.BAD_REQUEST,
-                "invalid_device",
-                "Exactly one compute device is required",
-            )
+        vals = request.query_params.getlist("device")
+        if len(vals) != 1:
+            return respond_error(HTTPStatus.BAD_REQUEST, "invalid_device", "Exactly one compute device is required")
         try:
-            gpu.select_device(device_values[0])
-        except ValueError as exception:
-            return respond_error(
-                HTTPStatus.BAD_REQUEST, "invalid_device", str(exception)
-            )
-        except BlockingIOError as exception:
-            return respond_error(HTTPStatus.CONFLICT, "compute_busy", str(exception))
+            gpu.select_device(vals[0])
+        except ValueError as exc:
+            return respond_error(HTTPStatus.BAD_REQUEST, "invalid_device", str(exc))
+        except BlockingIOError as exc:
+            return respond_error(HTTPStatus.CONFLICT, "compute_busy", str(exc))
         return respond(HTTPStatus.OK, server_status(SERVER_VERSION, SERVER_GIT_HASH))
 
     @app.put("/compute/jobs/{job_id}/heartbeat")
     def heartbeat_compute_job(job_id: str) -> Response:
         if not resource.heartbeat(job_id):
-            return respond_error(
-                HTTPStatus.NOT_FOUND, "job_not_found", "Compute job was not found"
-            )
+            return respond_error(HTTPStatus.NOT_FOUND, "job_not_found", "Compute job was not found")
         return Response(status_code=HTTPStatus.NO_CONTENT)
 
     @app.delete("/compute/jobs/{job_id}")
@@ -132,29 +113,22 @@ def create_app() -> Server:
         resource.cancel(job_id)
         return Response(status_code=HTTPStatus.NO_CONTENT)
 
-    app.add_api_route("/transcriptions", handle_stt_request, methods=["POST"])
-    app.add_api_route("/speech", handle_tts_request, methods=["POST"])
-    app.add_api_route("/pneuma/conversions", handle_pneuma_request, methods=["POST"])
-    app.add_api_route(
-        "/video-generations", handle_video_generation_request, methods=["POST"]
-    )
-    app.add_api_route("/sam2/analyses", handle_sam2_request, methods=["POST"])
-    app.add_api_route("/ocr", handle_ocr_request, methods=["POST"])
-    app.add_api_route(
-        "/3dtracking/analyses",
-        handle_tracking_3d_request,
-        methods=["POST"],
-    )
+    for path, handler in (
+        ("/transcriptions", handle_stt_request),
+        ("/speech", handle_tts_request),
+        ("/pneuma/conversions", handle_pneuma_request),
+        ("/video-generations", handle_video_generation_request),
+        ("/sam2/analyses", handle_sam2_request),
+        ("/ocr", handle_ocr_request),
+        ("/3dtracking/analyses", handle_tracking_3d_request),
+    ):
+        app.add_api_route(path, handler, methods=["POST"])
     return app
 
 
 def main(host: str, port: int, share: bool) -> None:
     logger.info("Shrimply server listening on http://%s:%d", host, port)
-    create_app().launch(
-        server_name=host,
-        server_port=port,
-        share=share,
-    )
+    create_app(host, port).launch(server_name=host, server_port=port, share=share)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,20 @@
 use crate::{
-    draw::{self, FillRule, Path, StrokeOptions},
+    draw::{self, Corners, FillRule, Path, StrokeOptions},
     fonts::portable::system_outlines,
-    gpu::{canvas::Canvas, scene::LayerEffect},
+    gpu::{
+        canvas::{Canvas, PreparedFill},
+        scene::LayerEffect,
+    },
+    with_layer, with_save,
 };
-use lyon_path::math::point;
 use panko::{Color, LayerBlendMode, Vec2};
-
 use panko_geometry::Rect;
+use shrimply_resource_pipeline::cache::Cache;
+use std::{
+    cell::RefCell,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+};
 
 pub use crate::gpu::canvas::Operation as CanvasOperation;
 
@@ -50,9 +58,9 @@ pub fn draw_composited(
     blend_mode: LayerBlendMode,
     draw: impl FnOnce(&Canvas),
 ) {
-    canvas.save_layer_with(opacity, LayerEffect::Blend(blend_mode));
-    draw(canvas);
-    canvas.restore();
+    with_layer(canvas, opacity, LayerEffect::Blend(blend_mode), || {
+        draw(canvas)
+    });
 }
 
 pub fn line(canvas: &Canvas, start: Vec2, end: Vec2, stroke: Stroke) {
@@ -60,54 +68,48 @@ pub fn line(canvas: &Canvas, start: Vec2, end: Vec2, stroke: Stroke) {
 }
 
 pub fn polyline(canvas: &Canvas, points: &[Vec2], closed: bool, paint: Paint) {
-    paint_path(canvas, &polyline_path(points, closed), paint);
-}
-
-pub(super) fn polyline_path(points: &[Vec2], closed: bool) -> Path {
-    let mut path = Path::builder();
-    if let Some((first, rest)) = points.split_first() {
-        path.begin(point(first.x, first.y));
-        for p in rest {
-            path.line_to(point(p.x, p.y));
-        }
-        path.end(closed);
-    }
-    path.build()
+    paint_path(canvas, &draw::polyline(points, closed), paint);
 }
 
 pub fn rect(canvas: &Canvas, bounds: Rect, corner_radius: f32, paint: Paint) {
-    paint_path(
-        canvas,
-        &draw::rounded_rect(path_rect(bounds), corner_radius),
-        paint,
-    );
-}
-
-pub fn circle(canvas: &Canvas, center: Vec2, radius: f32, paint: Paint) {
-    if radius > 0.0 {
-        paint_path(canvas, &circle_path(center, radius), paint);
+    let r = path_rect(bounds);
+    if let Some(fill) = paint.fill {
+        canvas.rect(r, Corners::Round(corner_radius), fill);
+    }
+    if let Some(s) = paint.stroke {
+        canvas.stroke(
+            &draw::rounded_rect(r, corner_radius),
+            s.color,
+            StrokeOptions::default().with_line_width(s.width),
+        );
     }
 }
 
-pub(super) fn circle_path(center: Vec2, radius: f32) -> Path {
-    let mut path = Path::builder();
-    path.add_circle(
-        point(center.x, center.y),
-        radius,
-        lyon_path::Winding::Positive,
-    );
-    path.build()
+pub fn circle(canvas: &Canvas, center: Vec2, radius: f32, paint: Paint) {
+    if radius <= 0.0 {
+        return;
+    }
+    if let Some(fill) = paint.fill {
+        canvas.circle(center, radius, fill);
+    }
+    if let Some(s) = paint.stroke {
+        canvas.stroke(
+            &draw::ellipse(center, Vec2::splat(radius)),
+            s.color,
+            StrokeOptions::default().with_line_width(s.width),
+        );
+    }
 }
 
 fn paint_path(canvas: &Canvas, path: &Path, paint: Paint) {
     if let Some(fill) = paint.fill {
         canvas.fill(path, fill, FillRule::NonZero);
     }
-    if let Some(stroke) = paint.stroke {
+    if let Some(s) = paint.stroke {
         canvas.stroke(
             path,
-            stroke.color,
-            StrokeOptions::default().with_line_width(stroke.width),
+            s.color,
+            StrokeOptions::default().with_line_width(s.width),
         );
     }
 }
@@ -121,20 +123,51 @@ pub fn text_at(canvas: &Canvas, top_left: Vec2, text: &str, size: f32, color: Co
 }
 
 fn draw_text(canvas: &Canvas, position: Vec2, text: &str, size: f32, color: Color, centered: bool) {
-    if text.is_empty() || size <= 0.0 || color.is_transparent() {
+    let scale = canvas.pixel_scale().max_element();
+    if text.is_empty()
+        || size <= 0.0
+        || color.is_transparent()
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
         return;
     }
-    let shaped = system_outlines(text, size, 1024 * 1024).expect("shape preview control label");
-    let [_, top, _, bottom] = shaped.bounds;
-    let offset = if centered {
-        Vec2::new(shaped.advance as f32, (top + bottom) as f32) * 0.5
-    } else {
-        Vec2::Y * shaped.origin[1] as f32
-    };
-    canvas.save();
-    canvas.translate(position - offset);
-    canvas.fill(&draw::outline(&shaped.outline), color, FillRule::NonZero);
-    canvas.restore();
+    let mut h = DefaultHasher::new();
+    (text, size.to_bits()).hash(&mut h);
+    let key = (h.finish(), scale.to_bits(), crate::fonts::portable::epoch());
+    type LabelKey = (u64, u32, crate::fonts::FontEpoch);
+    type LabelEntry = (Box<str>, PreparedFill, [Vec2; 2]);
+    thread_local! {
+        static LABELS: RefCell<Cache<LabelKey, LabelEntry>> =
+            RefCell::new(Cache::new(2 * 1024 * 1024, 128));
+    }
+    let label = LABELS.with_borrow_mut(|cache| {
+        if let Some(label) = cache.get(&key)
+            && label.0.as_ref() == text
+        {
+            return label;
+        }
+        let shaped = system_outlines(text, size, 1024 * 1024).expect("shape preview control label");
+        let [_, top, _, bottom] = shaped.bounds;
+        let fill = PreparedFill::new(&draw::outline(&shaped.outline), FillRule::NonZero, scale)
+            .expect("prepare preview control outline");
+        let bytes =
+            size_of::<(Box<str>, PreparedFill, [Vec2; 2])>() + text.len() + fill.retained_bytes();
+        let entry = Arc::new((
+            text.into(),
+            fill,
+            [
+                Vec2::Y * shaped.origin[1] as f32,
+                Vec2::new(shaped.advance as f32, (top + bottom) as f32) * 0.5,
+            ],
+        ));
+        cache.insert(key, entry.clone(), bytes);
+        entry
+    });
+    with_save(canvas, || {
+        canvas.translate(position - label.2[usize::from(centered)]);
+        canvas.fill_prepared(&label.1, color);
+    });
 }
 
 pub fn path_rect(bounds: Rect) -> draw::Rect {

@@ -1,13 +1,14 @@
 use panko::{Mat3, Vec2};
 use shrimply_preview_provider_nori::{
-    Cursor, CursorUpdate, Paint, PointerEvent, PreviewBuilder, PreviewContext, PreviewEditOutcome,
-    PreviewEditSink, PreviewFacetKey, PreviewItemGeometry, PreviewProvider, PreviewRefresh,
-    PreviewResponse, PreviewTarget, Rect, Stroke, draw_anchor, draw_control_line,
+    Cursor, DragPreview, DragProvider, Modifiers, Paint, PointerDrag, PointerInput, PreviewBuilder,
+    PreviewCanvas, PreviewContext, PreviewEditSink, PreviewFacetKey, PreviewItemGeometry,
+    PreviewProvider, PreviewTarget, Rect, Stroke, draw_anchor, draw_control_line,
     draw_control_polyline, draw_keypoints, draw_rotation_handle, hit_keypoint,
-    rotation_handle_segment, selection_color,
+    rotation_handle_segment, selection_color, target_mut,
 };
 
 use super::super::{AlphaMaskShape, VisualAlphaMask};
+use super::{UNIT_SQUARE_CORNERS, angle_delta_degrees, editable, screen_map, set_value};
 
 pub const COMPOSITING_FACET: PreviewFacetKey =
     PreviewFacetKey::new("visual-item.compositing-alpha-mask");
@@ -25,43 +26,31 @@ pub fn provider(
     builder: &impl PreviewBuilder,
 ) -> Option<Box<dyn PreviewProvider>> {
     mask.enabled.then(|| {
-        Box::new(AlphaMaskHandler {
+        Box::new(DragProvider::new(
             target,
-            snapshot: mask.clone(),
-            geometry,
-            shape: mask.shape,
-            center: builder.resolve(&mask.center),
-            size: builder.resolve(&mask.size).max(Vec2::ZERO),
-            rotation_degrees: builder.resolve(&mask.rotation_degrees),
-            center_editable: super::visual_item::editable(&mask.center),
-            size_editable: super::visual_item::editable(&mask.size),
-            rotation_editable: super::visual_item::editable(&mask.rotation_degrees),
-            vertices: mask.vertices.clone(),
-            drag: None,
-        }) as Box<dyn PreviewProvider>
+            AlphaMaskHandler {
+                geometry,
+                shape: mask.shape,
+                center: builder.resolve(&mask.center),
+                size: builder.resolve(&mask.size).max(Vec2::ZERO),
+                rotation_degrees: builder.resolve(&mask.rotation_degrees),
+                center_editable: editable(&mask.center),
+                size_editable: editable(&mask.size),
+                rotation_editable: editable(&mask.rotation_degrees),
+                vertices: mask.vertices.clone(),
+            },
+        )) as Box<dyn PreviewProvider>
     })
 }
 
 #[derive(Clone, Copy)]
 enum DragKind {
-    Center,
-    Size(usize),
-    Rotation,
-}
-
-#[derive(Clone, Copy)]
-struct DragState {
-    kind: DragKind,
-    start_pointer: Vec2,
-    center: Vec2,
-    size: Vec2,
-    rotation_degrees: f32,
-    changed: bool,
+    Center(Vec2),
+    Size(usize, Vec2),
+    Rotation(f32),
 }
 
 struct AlphaMaskHandler {
-    target: PreviewTarget,
-    snapshot: VisualAlphaMask,
     geometry: PreviewItemGeometry,
     shape: AlphaMaskShape,
     center: Vec2,
@@ -71,13 +60,11 @@ struct AlphaMaskHandler {
     size_editable: bool,
     rotation_editable: bool,
     vertices: Vec<Vec2>,
-    drag: Option<DragState>,
 }
 
 impl AlphaMaskHandler {
     fn map(&self, context: &dyn PreviewContext) -> Mat3 {
-        context.viewport().canvas_to_screen
-            * self.geometry.local_to_canvas
+        screen_map(self.geometry, context)
             * Mat3::from_scale_angle_translation(
                 self.geometry.source_size * self.size,
                 self.rotation_degrees.to_radians(),
@@ -85,19 +72,9 @@ impl AlphaMaskHandler {
             )
     }
 
-    fn center_screen(&self, context: &dyn PreviewContext) -> Vec2 {
-        self.map(context).transform_point2(Vec2::ZERO)
-    }
-
     fn corners(&self, context: &dyn PreviewContext) -> [Vec2; 4] {
         let map = self.map(context);
-        [
-            Vec2::new(-0.5, -0.5),
-            Vec2::new(0.5, -0.5),
-            Vec2::new(0.5, 0.5),
-            Vec2::new(-0.5, 0.5),
-        ]
-        .map(|point| map.transform_point2(point))
+        UNIT_SQUARE_CORNERS.map(|point| map.transform_point2(point))
     }
 
     fn rotation_segment(&self, context: &dyn PreviewContext) -> (Vec2, Vec2) {
@@ -107,17 +84,21 @@ impl AlphaMaskHandler {
             context.viewport().surface_rect,
         )
     }
+}
 
-    fn rotation_handle(&self, context: &dyn PreviewContext) -> Vec2 {
-        self.rotation_segment(context).1
-    }
+impl DragPreview for AlphaMaskHandler {
+    type Target = VisualAlphaMask;
+    type Drag = DragKind;
 
-    fn hit(&self, point: Vec2, context: &dyn PreviewContext) -> Option<(DragKind, Cursor)> {
-        if self.center_editable && hit_keypoint(point, self.center_screen(context)) {
-            return Some((DragKind::Center, Cursor::Move));
+    fn hit(&self, input: PointerInput, context: &dyn PreviewContext) -> Option<(DragKind, Cursor)> {
+        let point = input.sample.position;
+        if self.center_editable
+            && hit_keypoint(point, self.map(context).transform_point2(Vec2::ZERO))
+        {
+            return Some((DragKind::Center(self.center), Cursor::Move));
         }
-        if self.rotation_editable && hit_keypoint(point, self.rotation_handle(context)) {
-            return Some((DragKind::Rotation, Cursor::Grab));
+        if self.rotation_editable && hit_keypoint(point, self.rotation_segment(context).1) {
+            return Some((DragKind::Rotation(self.rotation_degrees), Cursor::Grab));
         }
         if !self.size_editable {
             return None;
@@ -126,77 +107,18 @@ impl AlphaMaskHandler {
             .into_iter()
             .enumerate()
             .find(|(_, corner)| hit_keypoint(point, *corner))
-            .map(|(index, _)| (DragKind::Size(index), Cursor::ResizeDiagonalDown))
+            .map(|(index, _)| (DragKind::Size(index, self.size), Cursor::ResizeDiagonalDown))
     }
 
-    fn drag(
+    fn draw(
         &mut self,
-        point: Vec2,
+        painter: &PreviewCanvas,
         context: &dyn PreviewContext,
-        edits: &mut dyn PreviewEditSink,
-    ) -> bool {
-        let Some(drag) = self.drag else { return false };
-        let time = edits.keyframe_time();
-        let mask = edits
-            .target_mut(self.target)
-            .downcast_mut::<VisualAlphaMask>()
-            .expect("alpha mask preview target has the wrong type");
-        let item_map = context.viewport().canvas_to_screen * self.geometry.local_to_canvas;
-        if !item_map.determinant().is_finite() || item_map.determinant().abs() <= f32::EPSILON {
-            return false;
-        }
-        let local_start = item_map.inverse().transform_point2(drag.start_pointer)
-            / self.geometry.source_size.max(Vec2::ONE);
-        let local =
-            item_map.inverse().transform_point2(point) / self.geometry.source_size.max(Vec2::ONE);
-        let mut center = drag.center;
-        let mut size = drag.size;
-        let mut rotation = drag.rotation_degrees;
-        match drag.kind {
-            DragKind::Center => center += local - local_start,
-            DragKind::Size(index) => {
-                let axes = match index {
-                    0 => Vec2::new(-1.0, -1.0),
-                    1 => Vec2::new(1.0, -1.0),
-                    2 => Vec2::ONE,
-                    _ => Vec2::new(-1.0, 1.0),
-                };
-                size = (drag.size + (local - local_start) * axes * 2.0).max(Vec2::ZERO);
-            }
-            DragKind::Rotation => {
-                let center_screen =
-                    item_map.transform_point2(self.geometry.source_size * drag.center);
-                let start_angle = (drag.start_pointer - center_screen)
-                    .y
-                    .atan2((drag.start_pointer - center_screen).x);
-                let angle = (point - center_screen).y.atan2((point - center_screen).x);
-                rotation += (angle - start_angle).to_degrees();
-            }
-        }
-        let changed = super::visual_item::set_vec2(&mut mask.center, time, center)
-            | super::visual_item::set_vec2(&mut mask.size, time, size)
-            | super::visual_item::set_scalar(&mut mask.rotation_degrees, time, rotation);
-        if changed {
-            self.center = center;
-            self.size = size;
-            self.rotation_degrees = rotation;
-            if let Some(drag) = &mut self.drag {
-                drag.changed = true;
-            }
-        }
-        changed
-    }
-}
-
-impl PreviewProvider for AlphaMaskHandler {
-    fn on_draw(
-        &mut self,
-        painter: &shrimply_preview_provider_nori::PreviewCanvas,
-        context: &dyn PreviewContext,
+        _drag: Option<&Self::Drag>,
     ) {
         let color = selection_color();
         let map = self.map(context);
-        let center = self.center_screen(context);
+        let center = map.transform_point2(Vec2::ZERO);
         let rotation = self
             .rotation_editable
             .then(|| self.rotation_segment(context));
@@ -218,16 +140,15 @@ impl PreviewProvider for AlphaMaskHandler {
             let points = if self.shape == AlphaMaskShape::Polygon {
                 self.vertices
                     .iter()
-                    .map(|point| map.transform_point2(*point))
-                    .collect::<Vec<_>>()
+                    .map(|p| map.transform_point2(*p))
+                    .collect()
             } else {
                 self.corners(context).to_vec()
             };
             draw_control_polyline(painter, &points, true, color);
         }
         if self.size_editable {
-            let corners = self.corners(context);
-            draw_keypoints(painter, &corners, color);
+            draw_keypoints(painter, &self.corners(context), color);
         }
         if let Some((_, knob)) = rotation {
             draw_rotation_handle(painter, knob);
@@ -237,77 +158,36 @@ impl PreviewProvider for AlphaMaskHandler {
         }
     }
 
-    fn on_pointer(
+    fn drag(
         &mut self,
-        event: PointerEvent<'_>,
+        drag: &PointerDrag<Self::Drag>,
+        _modifiers: Modifiers,
         context: &dyn PreviewContext,
+        target: PreviewTarget,
         edits: &mut dyn PreviewEditSink,
-    ) -> PreviewResponse {
-        match event {
-            shrimply_preview_provider_nori::PointerEvent::Hover(input) => PreviewResponse {
-                handled: self.hit(input.sample.position, context).is_some(),
-                redraw: false,
-                cursor: self
-                    .hit(input.sample.position, context)
-                    .map_or(CursorUpdate::Clear, |(_, cursor)| CursorUpdate::Set(cursor)),
-                edit: PreviewEditOutcome::UNCHANGED,
-            },
-            shrimply_preview_provider_nori::PointerEvent::Begin(input) => {
-                let Some((kind, cursor)) = self.hit(input.sample.position, context) else {
-                    return PreviewResponse::IGNORED;
-                };
-                self.drag = Some(DragState {
-                    kind,
-                    start_pointer: input.sample.position,
-                    center: self.center,
-                    size: self.size,
-                    rotation_degrees: self.rotation_degrees,
-                    changed: false,
-                });
-                PreviewResponse {
-                    handled: true,
-                    redraw: false,
-                    cursor: CursorUpdate::Set(cursor),
-                    edit: PreviewEditOutcome::UNCHANGED,
-                }
+    ) -> bool {
+        let item_map = screen_map(self.geometry, context);
+        let Some(inv) = panko_geometry::try_inverse(item_map) else {
+            return false;
+        };
+        let delta = inv.transform_vector2(drag.delta()) / self.geometry.source_size.max(Vec2::ONE);
+        let time = edits.keyframe_time();
+        let mask = target_mut::<Self::Target>(edits, target);
+        match drag.state {
+            DragKind::Center(start) => {
+                self.center = start + delta;
+                set_value(&mut mask.center, time, self.center)
             }
-            shrimply_preview_provider_nori::PointerEvent::Samples { input, samples } => {
-                let point = samples
-                    .last()
-                    .map_or(input.sample.position, |sample| sample.position);
-                let changed = self.drag(point, context, edits);
-                PreviewResponse::edited(if changed {
-                    PreviewEditOutcome::live(PreviewRefresh::PREVIEW | PreviewRefresh::INSPECTOR)
-                } else {
-                    PreviewEditOutcome::UNCHANGED
-                })
+            DragKind::Size(index, start) => {
+                self.size = (start + delta * UNIT_SQUARE_CORNERS[index] * 4.0).max(Vec2::ZERO);
+                set_value(&mut mask.size, time, self.size)
             }
-            shrimply_preview_provider_nori::PointerEvent::End(_) => {
-                let changed = self.drag.take().is_some_and(|drag| drag.changed);
-                PreviewResponse::edited(if changed {
-                    PreviewEditOutcome::committed(
-                        PreviewRefresh::PREVIEW | PreviewRefresh::INSPECTOR,
-                    )
-                } else {
-                    PreviewEditOutcome::UNCHANGED
-                })
+            DragKind::Rotation(start) => {
+                let center = item_map.transform_point2(self.geometry.source_size * self.center);
+                self.rotation_degrees =
+                    start + angle_delta_degrees(center, drag.origin, drag.position);
+                set_value(&mut mask.rotation_degrees, time, self.rotation_degrees)
             }
-            shrimply_preview_provider_nori::PointerEvent::Cancel => {
-                let changed = self.drag.take().is_some_and(|drag| drag.changed);
-                if changed {
-                    *edits
-                        .target_mut(self.target)
-                        .downcast_mut::<VisualAlphaMask>()
-                        .expect("alpha mask preview target has the wrong type") =
-                        self.snapshot.clone();
-                }
-                PreviewResponse::edited(if changed {
-                    PreviewEditOutcome::live(PreviewRefresh::PREVIEW | PreviewRefresh::INSPECTOR)
-                } else {
-                    PreviewEditOutcome::UNCHANGED
-                })
-            }
-            _ => PreviewResponse::IGNORED,
         }
     }
 }

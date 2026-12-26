@@ -1,10 +1,10 @@
 use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 
+use super::conversion::legacy_id as legacy_asset_id;
 use super::{Asset, Project, TextFiles, validate_text_path};
 
 /// How media entered the project. Its format and storage are independent.
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_property_model::model_enum(no_copy)]
 pub enum AssetOrigin {
     #[default]
     Imported,
@@ -158,50 +158,6 @@ impl Project {
         Ok(())
     }
 
-    pub fn rename_project_file(&mut self, from: &str, to: &str) -> Result<(), String> {
-        validate_text_path(to)?;
-        let text = self.text_files.get(from);
-        if text.is_none() && !self.asset_files.contains_key(from) {
-            return Err(format!("Project file {from:?} no longer exists"));
-        }
-        if from == to {
-            return Ok(());
-        }
-        if self
-            .asset_files
-            .keys()
-            .map(String::as_str)
-            .chain(self.text_files.iter().map(|(path, _)| path))
-            .any(|path| path != from && paths_overlap(path, to))
-        {
-            return Err(format!("Project path {to:?} is already in use"));
-        }
-        if let Some(text) = text {
-            return self.move_text_file(from, to.to_owned(), &super::text_digest(text));
-        }
-        let files = Arc::make_mut(&mut self.asset_files);
-        let asset = files.remove(from).expect("located project file");
-        files.insert(to.to_owned(), asset);
-        let id = self.asset_id(from);
-        let ids = Arc::make_mut(&mut self.asset_ids);
-        ids.remove(from);
-        ids.insert(to.to_owned(), id);
-        let originals = Arc::make_mut(&mut self.asset_originals);
-        if let Some(original) = originals.remove(from) {
-            originals.insert(to.to_owned(), original);
-        }
-        let origins = Arc::make_mut(&mut self.asset_origins);
-        if let Some(origin) = origins.remove(from) {
-            origins.insert(to.to_owned(), origin);
-        }
-        self.visit_timeline_assets_mut(|asset| {
-            if asset.project_path() == Some(from) {
-                *asset = asset.clone().with_project_path(to);
-            }
-        });
-        Ok(())
-    }
-
     pub fn replace_asset_backing(
         &mut self,
         path: &str,
@@ -287,11 +243,6 @@ impl Project {
     }
 }
 
-fn legacy_asset_id(path: &str) -> uuid::Uuid {
-    let digest = shrimply_resource_pipeline::fingerprint::digest_bytes(path.as_bytes());
-    uuid::Uuid::from_bytes(digest[..16].try_into().expect("SHA-256 contains 32 bytes"))
-}
-
 fn paths_overlap(a: &str, b: &str) -> bool {
     a == b
         || a.strip_prefix(b)
@@ -301,10 +252,11 @@ fn paths_overlap(a: &str, b: &str) -> bool {
 }
 
 fn conflicts(files: &BTreeMap<String, Asset>, text: &TextFiles, path: &str) -> bool {
-    files.keys().any(|existing| paths_overlap(existing, path))
-        || text
-            .iter()
-            .any(|(existing, _)| paths_overlap(existing, path))
+    files
+        .keys()
+        .map(String::as_str)
+        .chain(text.iter().map(|(existing, _)| existing))
+        .any(|existing| paths_overlap(existing, path))
 }
 
 fn register(

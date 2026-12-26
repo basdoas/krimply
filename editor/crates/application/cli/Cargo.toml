@@ -8,6 +8,9 @@ ebi-cli.workspace = true
 ebi-lsp.workspace = true
 clap.workspace = true
 serde.workspace = true
+ika-fonts = { workspace = true, features = ["system"] }
+parley.workspace = true
+panko.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 schemars.workspace = true
@@ -16,6 +19,7 @@ shrimply-editing-api = { workspace = true, features = ["local"] }
 shrimply-editing-runtime.workspace = true
 shrimply-audio-engine.workspace = true
 shrimply-blender-core.workspace = true
+shrimply-browser-core.workspace = true
 shrimply-export-core.workspace = true
 panko-core.workspace = true
 shrimply-preferences-core.workspace = true
@@ -24,10 +28,4 @@ shrimply-process-reporting.workspace = true
 shrimply-project-service.workspace = true
 shrimply-project-document = { workspace = true, features = ["editor", "preview"] }
 shrimply-trust-core.workspace = true
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
 shrimply-preview-render-vulkan.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-shrimply-export-metal.workspace = true
-shrimply-preview-render-metal.workspace = true

@@ -1,0 +1,84 @@
+# الصورة والفيديو
+
+استخدم `<Image>` لعرض الصور النقطية أو ملفات SVG أو [الكساءات الإجرائية](../graphics/textures.md) أو [مظلّلات البكسل ثنائية الأبعاد](../graphics/shaders.md#2d-pixel-shaders)، واستخدم `<Video>` لإضافة مقاطع الفيديو كطبقات داخل المشهد. يدعم كلاهما القص بزوايا دائرية، وأنماط `fit`، و[تأثيرات `Effect` للبكسل عبر GPU](../graphics/materials-and-effects.md#gpu-pixel-effects) لكل طبقة.
+
+```ebi-demo-open
+let flowers = "https://cdn.jsdelivr.net/gh/mdn/shared-assets@bce59dcddb61940e27bb690b1298b1b311a4a7cf/videos/flower.mp4"
+let insect = "https://upload.wikimedia.org/wikipedia/commons/0/04/Bumblebee_on_flowers.webm"
+let speed: Number<0.25, 3, 0.05> = reflect(1, label="Playback speed")
+mut intro = 0.0
+mut split = 0.0
+mut expand = 0.0
+mut outro = 0.0
+
+fn monochrome(amount: Number, red: Number, green: Number, blue: Number): List<Effect> {
+    let luma = [0.2126, 0.7152, 0.0722] * amount
+    let color = 1.0 - amount
+    return amount == 0.0 ? [] : [Effect.channel_mixer(red=[color, 0, 0] + red * luma,
+        green=[0, color, 0] + green * luma, blue=[0, 0, color] + blue * luma)]
+}
+
+let left = <Video src={flowers} width={100% - 52% * split} height={100% - 18% * split}
+    position={[-25% * split, 0%]} radius={18pt * split} opacity={intro * (1.0 - expand)}
+    effects={monochrome(split, 0.98, 0.67, 0.36)} fit="cover" offset={500ms} rate={speed} loop={true}/>
+let right = <Video src={insect} width={48% + 52% * expand} height={82% + 18% * expand}
+    position={[(76% - 51% * split) * (1.0 - expand), 0%]} radius={18pt * (1.0 - expand)} opacity={1.0 - outro}
+    effects={monochrome(1.0 - expand, 0.35, 0.85, 0.98)} fit="cover" rate={speed} loop={true}/>
+
+left
+animate(intro, to=1.0, duration=650ms, ease="smootherstep")
+wait(450ms)
+right
+animate(split, to=1.0, duration=1.2s, ease="spring")
+wait(900ms)
+animate(expand, to=1.0, duration=1.3s, ease="spring")
+wait(700ms)
+animate(outro, to=1.0, duration=650ms, ease="smootherstep")
+wait(300ms)
+```
+
+[مقطع الزهرة من MDN](https://github.com/mdn/shared-assets/tree/main/videos) و[مقطع النحلة الطنانة بواسطة Роман Рябенко، رخصة CC0](https://commons.wikimedia.org/wiki/File:Bumblebee_on_flowers.webm).
+
+## الصورة
+
+مرّر كائن `Texture` أو `ShaderTexture(...)` أو مسارًا نسبيًا لملف `.ebi` أو عنوان HTTPS إلى `src`. يقبل `<Image>` جميع [تنسيقات الصور النقطية التي يفك ترميزها `Texture`](../graphics/textures.md#creating-and-loading-textures) بالإضافة إلى ملفات وعناوين SVG.
+
+- حدّد `width` أو `height` للحفاظ على نسبة العرض إلى الارتفاع، أو حدّد البُعدين معًا مع `fit="cover"` للاقتصاص المتمركز.
+- تقصّ استدارة الزوايا (`radius` و`rounded-lg` و`rounded-full`) الكساءات والصور النقطية وملفات SVG على حدٍّ سواء.
+
+```ebi
+<Image src={texture} width={60%} rounded-lg border-1 border-light4 opacity={0.9}/>
+```
+
+### تحريك جزء من ملف SVG
+
+استهدف معرّف `id` لعنصر أو مجموعة SVG قابلة للرسم (من دون `#`) باستخدام `part="needle"` لتصيير تلك الشجرة الفرعية وحدها، و`exclude="needle"` لتصيير كل ما عداها. تحافظ الطبقتان على `viewBox` الخاص بملف SVG وتحويلات العناصر السلف والأقنعة والقصّ، وتدوران حول مركز إطار الصورة (كما في [ملف SVG للقرص هذا](../../img/ebi-dial.svg)):
+
+```ebi-demo-open
+let dial = "https://raw.githubusercontent.com/soirihiroka/shrimply/main/docs/source/img/ebi-dial.svg"
+let hand = <Image src={dial} part="needle" width={180pt} rotation={-125deg}
+    x_align={Align.Center} y_align={Align.Center}/>
+<Image src={dial} exclude="needle" width={180pt} x_align={Align.Center} y_align={Align.Center}/>
+hand.rotate_to(95deg, duration=1.6s, ease="smootherstep")
+hand.rotate_to(35deg, duration=900ms)
+wait(400ms)
+hand.rotate_to(-125deg, duration=900ms, ease="smootherstep")
+```
+
+يختار كل `<Image>` معرّف `id` فريدًا واحدًا على الأكثر ضمن شجرة الرسم الرئيسية (المعرّفات داخل `<defs>` أو المعرّفات المفقودة أو المكررة تفشل في وقت التحضير).
+
+## الفيديو
+
+تبدأ طبقة `<Video>` بالتشغيل عند إدراجها على الخط الزمني:
+
+- يحدّد `offset` الطابع الزمني للبداية في الوسائط المصدرية.
+- يضبط `rate` سرعة التشغيل (`1` للسرعة العادية، و`0.5` لنصف السرعة).
+- يكرّر `loop=true` التشغيل باستمرار؛ وعندما تكون القيمة `false` يثبت الإطار الأخير.
+- يصيّر `<Video>` الإطارات المرئية فقط؛ ضع الصوت المصاحب في مسار صوتي ضمن Shrimply.
+- تتطلب المقاطع البعيدة في المتصفح عنوان HTTPS قابلًا للبحث مع تفعيل CORS وإتاحة ترويسة `Content-Range`.
+
+```ebi
+<Video src="clips/water.mp4" width={60%} height={50%} fit="cover" rounded-lg
+    effects={[Effect.color_correction(exposure=0.3, saturation=0.8)]}/>
+wait(4s)
+```

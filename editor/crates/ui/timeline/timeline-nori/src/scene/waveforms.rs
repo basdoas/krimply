@@ -7,7 +7,7 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct Waveforms {
     pub(super) values: WaveformMap,
-    pub(super) explicit: HashSet<Uuid>,
+    inspected: Option<Uuid>,
     inputs: HashMap<Uuid, Input>,
     job: Option<Job>,
 }
@@ -15,19 +15,18 @@ pub(super) struct Waveforms {
 #[derive(PartialEq, Eq)]
 struct Input {
     key: String,
-    source_version: Option<String>,
+    source_versions: Vec<String>,
 }
 
 impl Input {
-    fn new(item: &AudioItem, density: u32) -> Self {
-        let source_version = if item.uses_file_asset() && !item.file.has_bound_reader() {
-            item.file.snapshot().ok().map(|source| source.cache_key())
-        } else {
-            None
-        };
+    fn new(clip: &waveform::Clip) -> Self {
         Self {
-            key: waveform::key(item, density),
-            source_version,
+            key: clip.key(),
+            source_versions: clip
+                .files()
+                .filter(|i| !i.file.has_bound_reader())
+                .filter_map(|i| i.file.snapshot().ok().map(|source| source.cache_key()))
+                .collect(),
         }
     }
 }
@@ -45,30 +44,36 @@ impl Drop for Job {
 }
 
 impl Waveforms {
-    pub(super) fn refresh(&mut self, project: &Project) {
-        let density = waveform::chunks_per_second(project.fps);
+    pub(super) fn refresh(&mut self, project: &Project, visible: &HashSet<Uuid>) {
+        let inspected = self.inspected.take();
         self.inputs = project
             .audio_items()
-            .filter(|item| waveform::supports(item) && waveform::is_portable(item))
+            .filter(|item| waveform::supports(item))
+            .inspect(|item| {
+                if inspected == Some(item.id) {
+                    self.inspected = inspected;
+                }
+            })
             .filter_map(|item| {
                 let input = self.inputs.get(&item.id)?;
                 if self.values.get(&item.id).is_some_and(Option::is_none) {
                     return None;
                 }
-                let current = Input::new(item, density);
+                if matches!(item.source, project::AudioSource::FoldedSequence(_))
+                    && inspected != Some(item.id)
+                    && !visible.contains(&item.id)
+                {
+                    return None;
+                }
+                let clip = waveform::Clip::new(project, item);
+                if !clip.is_portable() {
+                    return None;
+                }
+                let current = Input::new(&clip);
                 (*input == current).then_some((item.id, current))
             })
             .collect();
         self.values.retain(|item, _| self.inputs.contains_key(item));
-        if !self.explicit.is_empty() {
-            let mut requested = std::mem::take(&mut self.explicit);
-            self.explicit.extend(
-                project
-                    .audio_items()
-                    .filter(|item| waveform::supports(item))
-                    .filter_map(|item| requested.remove(&item.id).then_some(item.id)),
-            );
-        }
         if self
             .job
             .as_ref()
@@ -87,10 +92,27 @@ impl Waveforms {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
-        self.explicit.remove(&job.item);
         self.values.insert(job.item, value);
         self.job = None;
         true
+    }
+
+    pub(super) fn inspect(&mut self, id: Option<Uuid>) {
+        if self.inspected == id {
+            return;
+        }
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|j| Some(j.item) == self.inspected)
+        {
+            self.cancel();
+        }
+        self.inspected = id;
+    }
+
+    pub(super) fn pending_inspection(&self) -> Option<Uuid> {
+        self.inspected.filter(|id| !self.values.contains_key(id))
     }
 
     pub(super) fn request(
@@ -99,28 +121,25 @@ impl Waveforms {
         visible: &HashSet<Uuid>,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
+        let inspected = self.pending_inspection();
         if let Some(job) = &self.job {
-            if visible.contains(&job.item) || self.explicit.contains(&job.item) {
+            if Some(job.item) == inspected || (inspected.is_none() && visible.contains(&job.item)) {
                 return;
             }
             self.cancel();
         }
-        if !visible
-            .iter()
-            .chain(&self.explicit)
-            .any(|id| !self.values.contains_key(id))
-        {
+        if inspected.is_none() && !visible.iter().any(|id| !self.values.contains_key(id)) {
             return;
         }
         let Some(item) = project.audio_items().find(|item| {
             !self.values.contains_key(&item.id)
-                && (visible.contains(&item.id) || self.explicit.contains(&item.id))
+                && inspected.map_or_else(|| visible.contains(&item.id), |id| item.id == id)
                 && waveform::supports(item)
         }) else {
             return;
         };
         let id = item.id;
-        let input = Input::new(item, waveform::chunks_per_second(project.fps));
+        let input = Input::new(&waveform::Clip::new(project, item));
         let key = input.key.clone();
         self.inputs.insert(id, input);
         let (sender, result) = mpsc::channel();

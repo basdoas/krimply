@@ -4,16 +4,31 @@ mod sample;
 mod spatial;
 
 use super::*;
-use crate::prelude::{element_parameters, parameter};
+use crate::prelude::{Execution, element_parameters, op_builtin};
 use ebi_core::math::chart::coordinates::{self, Axis, Domain};
 
 pub(crate) use sample::sample;
 
-type Values = OrdMap<String, Value>;
+type ArgMap = OrdMap<String, Value>;
 
-const NUMBER: Type = Type::Numeric(Unit::Number);
-const LENGTH: Type = Type::Numeric(Unit::Length);
-const ANGLE: Type = Type::Numeric(Unit::Angle);
+const PLANES: &[(&str, &str, &str)] = &[
+    ("Axes", "cartesian", "Define Cartesian plot coordinates."),
+    (
+        "NumberPlane",
+        "grid",
+        "Define Cartesian plot coordinates with a grid.",
+    ),
+    (
+        "ComplexPlane",
+        "complex",
+        "Define a complex plane using [real, imaginary] pairs.",
+    ),
+    (
+        "PolarPlane",
+        "polar",
+        "Define polar plot coordinates with circles and radial guides.",
+    ),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -35,20 +50,19 @@ enum Op {
     Tangent,
     Angle,
     Line,
+    Lines,
     Scatter,
     Bars,
     Vector,
     Field,
     Streamlines,
+    DeformGrid,
+    DeformPath,
     TangentLine,
     VerticalToGraph,
     HorizontalToGraph,
     VerticalLines,
     Origin,
-    ToPoint,
-    ToCoords,
-    FromPolar,
-    ToPolar,
     Labels,
     AxisLabels,
     XLabel,
@@ -57,254 +71,60 @@ enum Op {
     YAxis,
 }
 
-const METHODS: &[(&str, &str, Op)] = &[
-    (
-        "Axes.get_axes",
-        "Draw the group of coordinate axes.",
-        Op::Frame,
-    ),
-    (
-        "Axes.get_origin",
-        "Get the intersection of the displayed axes.",
-        Op::Origin,
-    ),
-    (
-        "Axes.get_tangent_line",
-        "Draw a tangent to the graph at x.",
-        Op::TangentLine,
-    ),
-    (
-        "Axes.get_v_line_to_graph",
-        "Draw a vertical guide to the graph at x.",
-        Op::VerticalToGraph,
-    ),
-    (
-        "Axes.get_h_line_to_graph",
-        "Draw a horizontal guide to the graph at x.",
-        Op::HorizontalToGraph,
-    ),
-    (
-        "Axes.get_vertical_lines_to_graph",
-        "Draw evenly spaced vertical guides up to a graph.",
-        Op::VerticalLines,
-    ),
-    (
-        "Axes.streamlines",
-        "Integrate trajectories through a two-dimensional vector field.",
-        Op::Streamlines,
-    ),
-    (
-        "StreamLines",
-        "Integrate trajectories through a two-dimensional vector field.",
-        Op::Streamlines,
-    ),
-    (
-        "Axes.frame",
-        "Draw the axes, ticks, labels, and optional grid.",
-        Op::Frame,
-    ),
-    ("Axes.plot", "Plot y = f(x).", Op::Plot),
-    (
-        "Axes.plot_parametric_curve",
-        "Plot a curve defined by [x(t), y(t)].",
-        Op::Parametric,
-    ),
-    (
-        "Axes.plot_polar_graph",
-        "Plot a radius as a function of angle in radians.",
-        Op::Polar,
-    ),
-    (
-        "Axes.plot_implicit_curve",
-        "Plot the level set of a function f(x, y).",
-        Op::Implicit,
-    ),
-    (
-        "Axes.plot_derivative_graph",
-        "Plot the numerical derivative of f(x).",
-        Op::Derivative,
-    ),
-    (
-        "Axes.plot_antiderivative_graph",
-        "Plot the integral of f(x), starting at the lower bound.",
-        Op::Integral,
-    ),
-    (
-        "Axes.get_area",
-        "Shade between f(x) and a baseline or a second function.",
-        Op::Area,
-    ),
-    (
-        "Axes.get_riemann_rectangles",
-        "Approximate the signed area with rectangles.",
-        Op::Riemann,
-    ),
-    (
-        "Axes.get_secant_slope_group",
-        "Draw the secant, rise, and run near an x value.",
-        Op::Secant,
-    ),
-    (
-        "Axes.get_lines_to_point",
-        "Draw horizontal and vertical guides from a data point.",
-        Op::Guides,
-    ),
-    (
-        "Axes.get_vertical_line",
-        "Draw a guide from the x-axis to a data point.",
-        Op::Vertical,
-    ),
-    (
-        "Axes.get_horizontal_line",
-        "Draw a guide from the y-axis to a data point.",
-        Op::Horizontal,
-    ),
-    (
-        "Axes.input_to_graph_point",
-        "Convert [x, f(x)] into local Ebi coordinates.",
-        Op::GraphPoint,
-    ),
-    (
-        "Axes.input_to_graph_coords",
-        "Return [x, f(x)] in data coordinates.",
-        Op::GraphCoords,
-    ),
-    (
-        "Axes.i2gp",
-        "Convert [x, f(x)] into local Ebi coordinates.",
-        Op::GraphPoint,
-    ),
-    (
-        "Axes.i2gc",
-        "Return [x, f(x)] in data coordinates.",
-        Op::GraphCoords,
-    ),
-    (
-        "Axes.slope_of_tangent",
-        "Estimate the tangent slope of f(x) at x.",
-        Op::Tangent,
-    ),
-    (
-        "Axes.angle_of_tangent",
-        "Estimate the displayed tangent angle of f(x) at x.",
-        Op::Angle,
-    ),
-    (
-        "Axes.plot_line_graph",
-        "Connect data points, optionally with a marker at each vertex.",
-        Op::Line,
-    ),
-    ("Axes.scatter", "Plot data points as markers.", Op::Scatter),
-    (
-        "Axes.bar",
-        "Draw vertical bars at their data x coordinates.",
-        Op::Bars,
-    ),
-    (
-        "Axes.get_vector",
-        "Draw an arrow from the origin to a data point.",
-        Op::Vector,
-    ),
-    (
-        "Axes.vector_field",
-        "Draw arrows for a sampled two-dimensional vector field.",
-        Op::Field,
-    ),
-    (
-        "Axes.coords_to_point",
-        "Convert data coordinates to local Ebi lengths.",
-        Op::ToPoint,
-    ),
-    (
-        "Axes.point_to_coords",
-        "Convert local Ebi lengths to data coordinates.",
-        Op::ToCoords,
-    ),
-    (
-        "Axes.c2p",
-        "Convert data coordinates to local Ebi lengths.",
-        Op::ToPoint,
-    ),
-    (
-        "Axes.p2c",
-        "Convert local Ebi lengths to data coordinates.",
-        Op::ToCoords,
-    ),
-    (
-        "Axes.n2p",
-        "Convert [real, imaginary] to local Ebi lengths.",
-        Op::ToPoint,
-    ),
-    (
-        "Axes.p2n",
-        "Convert local Ebi lengths to [real, imaginary].",
-        Op::ToCoords,
-    ),
-    (
-        "Axes.polar_to_point",
-        "Convert [radius, theta] to local Ebi lengths.",
-        Op::FromPolar,
-    ),
-    (
-        "Axes.point_to_polar",
-        "Convert local Ebi lengths to [radius, theta].",
-        Op::ToPolar,
-    ),
-    (
-        "Axes.get_graph_label",
-        "Place a text label by a point of f(x).",
-        Op::Labels,
-    ),
-    (
-        "Axes.get_axis_labels",
-        "Draw labels next to the axes.",
-        Op::AxisLabels,
-    ),
-    (
-        "Axes.get_x_axis_label",
-        "Draw a label next to the x-axis.",
-        Op::XLabel,
-    ),
-    (
-        "Axes.get_y_axis_label",
-        "Draw a label next to the y-axis.",
-        Op::YLabel,
-    ),
-    ("Axes.get_x_axis", "Draw the x-axis.", Op::XAxis),
-    ("Axes.get_y_axis", "Draw the y-axis.", Op::YAxis),
-    (
-        "FunctionGraph",
-        "Plot y = f(x), with optional axes.",
-        Op::Plot,
-    ),
-    (
-        "ParametricFunction",
-        "Plot a curve given by [x(t), y(t)].",
-        Op::Parametric,
-    ),
-    (
-        "ImplicitFunction",
-        "Draw the level set of f(x, y).",
-        Op::Implicit,
-    ),
-    (
-        "ArrowVectorField",
-        "Draw arrows for a sampled two-dimensional vector field.",
-        Op::Field,
-    ),
-    (
-        "BarChart",
-        "Draw a categorical bar chart from values and optional names.",
-        Op::Bars,
-    ),
-];
-
-fn list(ty: Type, size: ListLength) -> Type {
-    Type::List(Box::new(ty), size)
+macro_rules! graph_ops {
+    ($($name:literal => $op:ident, $doc:literal;)*) => {
+        const METHODS: &[(&str, &str, Op)] = &[$(($name, $doc, Op::$op)),*];
+    };
 }
 
-fn pair(ty: Type) -> Type {
-    list(ty, ListLength::Exact(2))
+graph_ops! {
+    "Axes.get_axes"                    => Frame,             "Draw the group of coordinate axes.";
+    "Axes.get_origin"                  => Origin,            "Get the intersection of the displayed axes.";
+    "Axes.get_tangent_line"            => TangentLine,       "Draw a tangent to the graph at x.";
+    "Axes.get_v_line_to_graph"         => VerticalToGraph,   "Draw a vertical guide to the graph at x.";
+    "Axes.get_h_line_to_graph"         => HorizontalToGraph, "Draw a horizontal guide to the graph at x.";
+    "Axes.get_vertical_lines_to_graph" => VerticalLines,     "Draw evenly spaced vertical guides up to a graph.";
+    "Axes.deform_grid"                 => DeformGrid,        "Map a grid through a two-coordinate function, blending from the original by progress.";
+    "Axes.deform_path"                 => DeformPath,        "Subdivide each straight edge and map it through a two-coordinate function.";
+    "Axes.streamlines"                 => Streamlines,       "Integrate trajectories through a two-dimensional vector field.";
+    "StreamLines"                      => Streamlines,       "Integrate trajectories through a two-dimensional vector field.";
+    "Axes.frame"                       => Frame,             "Draw the axes, ticks, labels, and optional grid.";
+    "Axes.plot"                        => Plot,              "Plot y = f(x).";
+    "Axes.plot_parametric_curve"       => Parametric,        "Plot a curve defined by [x(t), y(t)].";
+    "Axes.plot_polar_graph"            => Polar,             "Plot a radius as a function of angle in radians.";
+    "Axes.plot_implicit_curve"         => Implicit,          "Plot the level set of a function f(x, y).";
+    "Axes.plot_derivative_graph"       => Derivative,        "Plot the numerical derivative of f(x).";
+    "Axes.plot_antiderivative_graph"   => Integral,          "Plot the integral of f(x), starting at the lower bound.";
+    "Axes.get_area"                    => Area,              "Shade between f(x) and a baseline or a second function.";
+    "Axes.get_riemann_rectangles"      => Riemann,           "Approximate the signed area with rectangles.";
+    "Axes.get_secant_slope_group"      => Secant,            "Draw the secant, rise, and run near an x value.";
+    "Axes.get_lines_to_point"          => Guides,            "Draw horizontal and vertical guides from a data point.";
+    "Axes.get_vertical_line"           => Vertical,          "Draw a guide from the x-axis to a data point.";
+    "Axes.get_horizontal_line"         => Horizontal,        "Draw a guide from the y-axis to a data point.";
+    "Axes.input_to_graph_point"        => GraphPoint,        "Convert [x, f(x)] into local Ebi coordinates.";
+    "Axes.input_to_graph_coords"       => GraphCoords,       "Return [x, f(x)] in data coordinates.";
+    "Axes.i2gp"                        => GraphPoint,        "Convert [x, f(x)] into local Ebi coordinates.";
+    "Axes.i2gc"                        => GraphCoords,       "Return [x, f(x)] in data coordinates.";
+    "Axes.slope_of_tangent"            => Tangent,           "Estimate the tangent slope of f(x) at x.";
+    "Axes.angle_of_tangent"            => Angle,             "Estimate the displayed tangent angle of f(x) at x.";
+    "Axes.plot_line_collection"        => Lines,             "Draw data traces with optional per-series colors and vertical offset in data units.";
+    "Axes.plot_line_graph"             => Line,              "Connect data points, optionally with a marker at each vertex.";
+    "Axes.scatter"                     => Scatter,           "Plot data points as markers.";
+    "Axes.bar"                         => Bars,              "Draw vertical bars at their data x coordinates.";
+    "Axes.get_vector"                  => Vector,            "Draw an arrow from the origin to a data point.";
+    "Axes.vector_field"                => Field,             "Draw arrows for a sampled two-dimensional vector field.";
+
+    "Axes.get_graph_label"             => Labels,            "Place a text label by a point of f(x).";
+    "Axes.get_axis_labels"             => AxisLabels,        "Draw labels next to the axes.";
+    "Axes.get_x_axis_label"            => XLabel,            "Draw a label next to the x-axis.";
+    "Axes.get_y_axis_label"            => YLabel,            "Draw a label next to the y-axis.";
+    "Axes.get_x_axis"                  => XAxis,             "Draw the x-axis.";
+    "Axes.get_y_axis"                  => YAxis,             "Draw the y-axis.";
+    "FunctionGraph"                    => Plot,              "Plot y = f(x), with optional axes.";
+    "ParametricFunction"               => Parametric,        "Plot a curve given by [x(t), y(t)].";
+    "ImplicitFunction"                 => Implicit,          "Draw the level set of f(x, y).";
+    "ArrowVectorField"                 => Field,             "Draw arrows for a sampled two-dimensional vector field.";
+    "BarChart"                         => Bars,              "Draw categorical bars from values or a matrix of grouped or stacked series.";
 }
 
 fn range() -> Type {
@@ -318,9 +138,11 @@ fn axis_type() -> Type {
 impl Op {
     fn callback(self) -> Option<(usize, Type)> {
         match self {
-            Self::Implicit => Some((2, NUMBER)),
-            Self::Field | Self::Streamlines => Some((2, pair(NUMBER))),
-            Self::Parametric => Some((1, pair(NUMBER))),
+            Self::Implicit => Some((2, Type::number())),
+            Self::Field | Self::Streamlines | Self::DeformPath | Self::DeformGrid => {
+                Some((2, Type::vec(Type::number(), 2)))
+            }
+            Self::Parametric => Some((1, Type::vec(Type::number(), 2))),
             Self::Plot
             | Self::Polar
             | Self::Derivative
@@ -336,120 +158,105 @@ impl Op {
             | Self::TangentLine
             | Self::VerticalToGraph
             | Self::HorizontalToGraph
-            | Self::VerticalLines => Some((1, NUMBER)),
+            | Self::VerticalLines => Some((1, Type::number())),
             _ => None,
         }
     }
 }
 
 pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
-    let mut plot_parameters = vec![
-        parameter("axes", axis_type(), true),
-        parameter("children", list(Type::Element, ListLength::Unknown), false),
-        parameter("hide_axes", Type::Bool, false),
-        parameter("edge_axes", Type::Bool, false),
-        parameter("axis_fill", Paint::ty(), false),
-    ];
-    plot_parameters.extend(
-        frame_parameters()
-            .into_iter()
-            .filter(|parameter| parameter.ty != Type::Bool),
-    );
     let plot = visual(
         "Plot",
         "Lay out axes, series, and overlays in one shared coordinate space.",
-        plot_parameters,
+        params![
+            "axes": axis_type(),
+            ?"children": Type::list(Type::Element),
+            ?"hide_axes": Type::Bool,
+            ?"edge_axes": Type::Bool,
+            ?"axis_fill": Paint::ty(),
+            ..frame_parameters().into_iter().filter(|p| p.ty != Type::Bool),
+        ],
         Type::Element,
         false,
     );
-    [
-        ("Axes", "Define Cartesian plot coordinates."),
-        (
-            "NumberPlane",
-            "Define Cartesian plot coordinates with a grid.",
-        ),
-        (
-            "ComplexPlane",
-            "Define a complex plane using [real, imaginary] pairs.",
-        ),
-        (
-            "PolarPlane",
-            "Define polar plot coordinates with circles and radial guides.",
-        ),
-    ]
-    .into_iter()
-    .map(|(name, doc)| {
-        let mut params = vec![
-            parameter("x_range", range(), false),
-            parameter("y_range", range(), false),
-            parameter("x_length", LENGTH, false),
-            parameter("y_length", LENGTH, false),
-            parameter("x_log_base", NUMBER, false),
-            parameter("y_log_base", NUMBER, false),
-        ];
-        if name == "PolarPlane" {
-            params.push(parameter("radius", NUMBER, false));
-        }
-        Builtin::pure(name, doc, params, axis_type(), evaluate)
-    })
-    .chain(["NumberLine", "UnitInterval"].into_iter().map(|name| {
-        let mut params = vec![
-            parameter("x_range", range(), false),
-            parameter("length", LENGTH, false),
-        ];
-        params.extend(frame_parameters());
-        visual(
-            name,
-            "Draw a number line with ticks and labels.",
-            params,
-            Type::Element,
-            false,
+    PLANES
+        .iter()
+        .map(|&(name, _, doc)| {
+            let mut params = params![
+                ?"x_range": range(),
+                ?"y_range": range(),
+                ?"x_length": Type::length(),
+                ?"y_length": Type::length(),
+                ?"x_log_base": Type::number(),
+                ?"y_log_base": Type::number(),
+            ];
+            if name == "PolarPlane" {
+                params.extend(params![?"radius": Type::number()]);
+            }
+            Builtin::pure(name, doc, params, axis_type(), evaluate)
+        })
+        .chain(["NumberLine", "UnitInterval"].into_iter().map(|name| {
+            visual(
+                name,
+                "Draw a number line with ticks and labels.",
+                params![?"x_range": range(), ?"length": Type::length(), ..frame_parameters()],
+                Type::Element,
+                false,
+            )
+        }))
+        .chain(
+            METHODS
+                .iter()
+                .filter(|(n, _, _)| !n.contains('.'))
+                .map(operation),
         )
-    }))
-    .chain(
-        METHODS
-            .iter()
-            .filter(|(name, _, _)| !name.contains('.'))
-            .map(operation),
-    )
-    .chain([plot])
-    .chain(spatial::builtins())
+        .chain([plot])
+        .chain(spatial::builtins())
 }
 
 pub(crate) fn methods() -> &'static [Builtin] {
     static REGISTRY: std::sync::OnceLock<Vec<Builtin>> = std::sync::OnceLock::new();
     REGISTRY.get_or_init(|| {
-        METHODS
+        let mut methods = METHODS
             .iter()
-            .filter(|(name, _, _)| name.contains('.'))
+            .filter(|(n, _, _)| n.contains('.'))
             .map(operation)
             .chain(spatial::methods())
-            .collect()
+            .chain(
+                math::projection::native::Op::AXIS_METHODS
+                    .iter()
+                    .map(|&(name, op)| {
+                        op_builtin(name, op.declaration().1, op.signature(), evaluate)
+                    }),
+            )
+            .collect::<Vec<_>>();
+        super::retained::register(&mut methods);
+        methods
     })
 }
 
-pub(crate) fn methods_for(receiver: &Type) -> impl Iterator<Item = &'static Builtin> {
-    methods()
-        .iter()
-        .filter(move |builtin| builtin.parameters[0].ty.accepts(receiver))
+pub(crate) fn callback(name: &str) -> Option<(usize, Type)> {
+    op(name)
+        .and_then(Op::callback)
+        .or_else(|| spatial::callback(name))
 }
 
 pub(super) fn expensive(name: &str) -> Option<&'static str> {
     let op = op(name)?;
     match op {
-        Op::ToPoint | Op::ToCoords | Op::FromPolar | Op::ToPolar | Op::Origin => None,
+        Op::Origin => None,
         _ if op.callback().is_some() => Some("graph function sampling"),
         _ => Some("plot geometry or text shaping"),
     }
 }
 
 fn frame_parameters() -> Vec<Parameter> {
-    vec![
-        parameter("font", Type::Font, false),
-        parameter("font_size", LENGTH, false),
-        parameter("show_labels", Type::Bool, false),
-        parameter("tips", Type::Bool, false),
-        parameter("stroke_width", LENGTH, false),
+    params![
+        ?"font": Type::Font,
+        ?"font_size": Type::length(),
+        ?"show_labels": Type::Bool,
+        ?"tips": Type::Bool,
+        ?"stroke_width": Type::length(),
     ]
 }
 
@@ -460,210 +267,254 @@ fn visual(
     result: Type,
     sampled: bool,
 ) -> Builtin {
+    // Keep the original positional slot for function graphs. New callback
+    // parameters follow all existing arguments.
+    let function_graph = matches!(name, "Axes.plot" | "FunctionGraph");
+    if function_graph {
+        params.push(crate::prelude::opt("parameter", Type::number()));
+    }
     if result == Type::Element {
         let mut common = element_parameters();
-        common.retain(|candidate| !params.iter().any(|param| param.name == candidate.name));
+        common.retain(|c| !params.iter().any(|p| p.name == c.name));
         params.extend(common);
     }
-    let mut builtin = Builtin::pure(name, doc, params, result, evaluate);
-    if sampled {
-        builtin.execute = Execution::Plot {
-            cache_expressions: true,
-        };
-        builtin.check = sample::check;
+    if name == "Axes.scatter" {
+        params.extend(
+            params![?"colors": Type::list(Type::Color), ?"radii": Type::list(Type::length())],
+        );
     }
-    builtin
+    if name == "BarChart" {
+        params.extend(params![?"horizontal":Type::Bool, ?"stacked":Type::Bool, ?"x_range":range()]);
+    }
+    if sampled {
+        if !function_graph {
+            params.push(crate::prelude::opt("parameter", Type::number()));
+        }
+        if matches!(op(name), Some(Op::Parametric | Op::Polar)) {
+            params.extend(params![?"progress": Type::number(), ?"span": Type::number()]);
+        }
+        Builtin::new(
+            name,
+            doc,
+            params,
+            result,
+            Execution::Plot {
+                cache_expressions: true,
+            },
+        )
+        .with_check(sample::check)
+    } else {
+        Builtin::pure(name, doc, params, result, evaluate)
+    }
 }
 
 fn operation(&(name, doc, op): &(&'static str, &'static str, Op)) -> Builtin {
-    let p = |name, ty| parameter(name, ty, false);
-    let req = |name, ty| parameter(name, ty, true);
+    let (num, len) = (Type::number(), Type::length());
+    let pair = |ty| Type::vec(ty, 2);
+    let points = || Type::list(pair(num.clone()));
     let method = name.contains('.');
-    let mut params = Vec::new();
+    let mut ps = Vec::new();
     if method {
-        params.push(req("axes", axis_type()));
+        ps.extend(params!["axes": axis_type()]);
     }
     if op.callback().is_some() {
-        params.push(req("function", Type::Unknown));
+        ps.extend(params!["function": Type::Unknown]);
     }
-    let points = || list(pair(NUMBER), ListLength::Unknown);
     let result = match op {
-        Op::Origin => pair(LENGTH),
-        Op::ToPoint | Op::FromPolar => {
-            params.push(req("point", pair(NUMBER)));
-            pair(LENGTH)
-        }
-        Op::ToCoords | Op::ToPolar => {
-            params.push(req("point", pair(LENGTH)));
-            pair(NUMBER)
-        }
+        Op::Origin => pair(len.clone()),
         Op::GraphPoint | Op::GraphCoords | Op::Tangent | Op::Angle => {
-            params.extend([req("x", NUMBER), p("dx", NUMBER)]);
+            ps.extend(params!["x": num.clone(), ?"dx": num.clone()]);
             match op {
-                Op::GraphPoint => pair(LENGTH),
-                Op::GraphCoords => pair(NUMBER),
-                Op::Tangent => NUMBER,
-                _ => ANGLE,
+                Op::GraphPoint => pair(len.clone()),
+                Op::GraphCoords => pair(num.clone()),
+                Op::Tangent => num.clone(),
+                _ => Type::angle(),
             }
         }
         _ => Type::Element,
     };
     match op {
-        Op::Frame | Op::XAxis | Op::YAxis => params.extend(frame_parameters()),
+        Op::Frame | Op::XAxis | Op::YAxis => ps.extend(frame_parameters()),
         Op::Labels | Op::XLabel | Op::YLabel => {
-            params.extend([
-                req("text", Type::String),
-                p("font", Type::Font),
-                p("font_size", LENGTH),
-            ]);
+            ps.extend(params!["text": Type::String, ?"font": Type::Font, ?"font_size": len.clone()]);
             if op == Op::Labels {
-                params.push(req("x", NUMBER));
+                ps.extend(params!["x": num.clone()]);
             }
         }
-        Op::AxisLabels => params.extend([
-            p("x_label", Type::String),
-            p("y_label", Type::String),
-            p("font", Type::Font),
-            p("font_size", LENGTH),
+        Op::AxisLabels => ps.extend(params![
+            ?"x_label": Type::String, ?"y_label": Type::String, ?"font": Type::Font, ?"font_size": len.clone(),
         ]),
         Op::Guides | Op::Vertical | Op::Horizontal | Op::Vector => {
-            params.extend([req("point", pair(NUMBER)), p("stroke_width", LENGTH)]);
+            ps.extend(params!["point": pair(num.clone()), ?"stroke_width": len.clone()]);
         }
+        Op::DeformGrid | Op::DeformPath => {
+            if op == Op::DeformPath {
+                ps.extend(params!["points": points(), ?"closed": Type::Bool]);
+            }
+            ps.extend(params![?"progress": num.clone(), ?"samples": num.clone(), ?"stroke_width": len.clone()]);
+        }
+        Op::Lines => ps.extend(params!["lines": Type::list(points()), ?"colors": Type::list(Type::Color), ?"y_offset": num.clone(), ?"stroke_width": len.clone()]),
         Op::Line | Op::Scatter => {
-            params.extend([req("points", points()), p("radius", LENGTH)]);
+            ps.extend(params!["points": points(), ?"radius": len.clone()]);
             if op == Op::Line {
-                params.extend([p("add_vertex_dots", Type::Bool), p("stroke_width", LENGTH)]);
+                ps.extend(params![?"add_vertex_dots": Type::Bool, ?"stroke_width": len.clone()]);
             }
         }
         Op::Bars => {
             if method {
-                params.push(req("points", points()));
+                ps.extend(params!["points": points()]);
             } else {
-                params.extend([
-                    req("values", list(NUMBER, ListLength::Unknown)),
-                    p("bar_names", list(Type::String, ListLength::Unknown)),
-                    p("y_range", range()),
-                    p("font", Type::Font),
-                    p("font_size", LENGTH),
+                ps.extend(params![
+                    "values": Type::union_of([Type::list(num.clone()),Type::list(Type::list(num.clone()))]), ?"bar_names": Type::list(Type::String),
+                    ?"y_range": range(), ?"font": Type::Font, ?"font_size": len.clone(),
                 ]);
             }
-            params.extend([
-                p("bar_width", NUMBER),
-                p("baseline", NUMBER),
-                p("colors", list(Type::Color, ListLength::Unknown)),
-            ]);
+            ps.extend(params![?"bar_width": num.clone(), ?"baseline": num.clone(), ?"colors": Type::list(Type::Color)]);
         }
         Op::Secant | Op::TangentLine => {
-            params.extend([req("x", NUMBER), p("dx", NUMBER), p("stroke_width", LENGTH)]);
+            ps.extend(params!["x": num.clone(), ?"dx": num.clone(), ?"stroke_width": len.clone()]);
             if op == Op::TangentLine {
-                params.push(p("line_length", LENGTH));
+                ps.extend(params![?"line_length": len.clone()]);
             }
         }
         Op::VerticalToGraph | Op::HorizontalToGraph => {
-            params.extend([req("x", NUMBER), p("stroke_width", LENGTH)])
+            ps.extend(params!["x": num.clone(), ?"stroke_width": len.clone()]);
         }
-        Op::Origin => {}
-        Op::GraphPoint | Op::GraphCoords | Op::Tangent | Op::Angle => {}
+        Op::Origin | Op::GraphPoint | Op::GraphCoords | Op::Tangent | Op::Angle => {
+        }
         _ => {
             let ranged = matches!(op, Op::Parametric | Op::Polar);
-            params.extend([
-                p(if ranged { "t_range" } else { "x_range" }, range()),
-                p("samples", NUMBER),
-                p("stroke_width", LENGTH),
-            ]);
-            if matches!(op, Op::Implicit | Op::Field | Op::Streamlines) {
-                params.extend([p("y_range", range()), p("y_samples", NUMBER)]);
+            let two_d = matches!(op, Op::Implicit | Op::Field | Op::Streamlines);
+            ps.push(crate::prelude::opt(if ranged { "t_range" } else { "x_range" }, range()));
+            ps.extend(params![?"samples": num.clone(), ?"stroke_width": len.clone()]);
+            if two_d {
+                ps.extend(params![?"y_range": range(), ?"y_samples": num.clone()]);
             }
             if !method {
-                if !matches!(op, Op::Implicit | Op::Field | Op::Streamlines) {
-                    params.push(p("y_range", range()));
+                if !two_d {
+                    ps.extend(params![?"y_range": range()]);
                 }
-                params.push(p("axes", axis_type()));
+                ps.extend(params![?"axes": axis_type()]);
             }
             match op {
                 Op::Area | Op::Riemann => {
-                    params.extend([
-                        p("baseline", NUMBER),
-                        p("bounded_function", Type::Unknown),
-                        p("fill_opacity", NUMBER),
+                    ps.extend(params![
+                        ?"baseline": num.clone(), ?"bounded_function": Type::Unknown, ?"fill_opacity": num.clone(),
                     ]);
                     if op == Op::Riemann {
-                        params.extend([
-                            p("dx", NUMBER),
-                            p(
-                                "input_sample_type",
-                                Type::string_choices(["left", "center", "right"]),
-                            ),
-                            p("negative_fill", Type::Color),
+                        ps.extend(params![
+                            ?"dx": num.clone(),
+                            ?"input_sample_type": Type::string_choices(["left", "center", "right"]),
+                            ?"negative_fill": Type::Color,
                         ]);
                     }
                 }
-                Op::Implicit => params.push(p("level", NUMBER)),
-                Op::Integral => params.push(p("initial", NUMBER)),
-                Op::Field => params.push(p("vector_scale", NUMBER)),
-                Op::Streamlines => params.extend([p("steps", NUMBER), p("dt", NUMBER)]),
+                Op::Implicit => ps.extend(params![?"level": num.clone()]),
+                Op::Integral => ps.extend(params![?"initial": num.clone()]),
+                Op::Field => ps.extend(params![?"vector_scale": num.clone()]),
+                Op::Streamlines => ps.extend(params![?"steps": num.clone(), ?"dt": num.clone()]),
                 Op::Plot | Op::Parametric | Op::Polar => {
-                    params.push(p("discontinuities", list(NUMBER, ListLength::Unknown)));
-                    if op == Op::Plot {
-                        params.push(p("parameter", NUMBER));
-                    }
+                    ps.extend(params![?"discontinuities": Type::list(num.clone())]);
                 }
                 _ => {}
             }
         }
     }
-    visual(name, doc, params, result, op.callback().is_some())
+    visual(name, doc, ps, result, op.callback().is_some())
 }
 
 fn op(name: &str) -> Option<Op> {
     METHODS
         .iter()
-        .find_map(|(candidate, _, op)| (*candidate == name).then_some(*op))
+        .find_map(|&(candidate, _, op)| (candidate == name).then_some(op))
 }
 
-fn domain(args: &Values, name: &str, default: [f64; 2]) -> Result<Domain, String> {
-    let result = match args.get(name) {
+fn domain(args: &ArgMap, name: &str, default: [f64; 2]) -> Result<Domain, String> {
+    match args.get(name) {
         Some(range) => Domain::new(&range.vector()?.0),
         None => Domain::new(&default),
-    };
-    result.map_err(|error| format!("{name}: {error}"))
+    }
+    .map_err(|e| format!("{name}: {e}"))
 }
 
 #[derive(Clone, Copy)]
-struct Coordinates {
-    x: Axis,
-    y: Axis,
-}
+struct Axes<const N: usize>([Axis; N]);
 
-impl Coordinates {
-    fn read(args: &Values) -> Result<Self, String> {
+impl<const N: usize> Axes<N> {
+    fn read(args: &ArgMap, specs: [(&str, [f64; 2], f64, f64); N]) -> Result<Self, String> {
         let settings = match args.get("axes") {
-            Some(Value::Record(fields)) => fields,
-            Some(_) => return Err("expected plot axes".into()),
+            Some(v) => v.fields().map_err(|_| "expected plot axes".to_owned())?,
             None => args,
         };
-        Ok(Self {
-            x: coordinates::axis(settings, "x", [-5., 5.], 320., 1.)?,
-            y: coordinates::axis(settings, "y", [-3., 3.], 180., -1.)?,
-        })
+        let mut out = Vec::with_capacity(N);
+        for (name, ends, len, dir) in specs {
+            out.push(coordinates::axis(settings, name, ends, len, dir)?);
+        }
+        Ok(Self(out.try_into().expect("axis count")))
     }
 
-    fn point(self, [x, y]: [f64; 2]) -> Result<[f64; 2], String> {
-        Ok([self.x.coordinate(x)?, self.y.coordinate(y)?])
+    fn point(self, data: [f64; N]) -> Result<[f64; N], String> {
+        let mut out = [0.; N];
+        for i in 0..N {
+            out[i] = self.0[i].coordinate(data[i])?;
+        }
+        Ok(out)
+    }
+
+    fn fill_record(
+        self,
+        fields: &mut ArgMap,
+        keys: [(&str, &str); N],
+        with_log: bool,
+    ) -> Result<(), String> {
+        for (i, (range, length)) in keys.into_iter().enumerate() {
+            let axis = self.0[i];
+            fields
+                .entry(range.into())
+                .or_insert(Value::from_vector(axis.domain.ends.into(), Unit::Number)?);
+            let [start, end] = axis.span();
+            fields
+                .entry(length.into())
+                .or_insert(Value::approx((end - start).abs(), Unit::Length)?);
+            if with_log {
+                fields
+                    .entry(format!("{}_log_base", &range[..1]))
+                    .or_insert(Value::approx(0., Unit::Number)?);
+            }
+        }
+        Ok(())
     }
 }
 
-fn make_axes(name: &str, args: &Values) -> Result<Value, String> {
-    let plane = match name {
-        "Axes" => "cartesian",
-        "NumberPlane" => "grid",
-        "ComplexPlane" => "complex",
-        "PolarPlane" => "polar",
-        _ => unreachable!(),
-    };
+impl Axes<2> {
+    fn read_2d(args: &ArgMap) -> Result<Self, String> {
+        Self::read(args, coordinates::SPECS_2D)
+    }
+    fn size(self) -> [f64; 2] {
+        self.0.map(|axis| {
+            let [start, end] = axis.span();
+            (end - start).abs()
+        })
+    }
+    fn x(self) -> Axis {
+        self.0[0]
+    }
+    fn y(self) -> Axis {
+        self.0[1]
+    }
+}
+
+impl Axes<3> {
+    fn read_3d(args: &ArgMap) -> Result<Self, String> {
+        Self::read(args, coordinates::SPECS_3D)
+    }
+}
+
+fn make_axes(name: &str, plane: &str, args: &ArgMap) -> Result<Value, String> {
+    let a = Args::new(args);
     let mut fields = args.clone();
     if name == "PolarPlane" {
-        let radius = positive(num(args, "radius", 4.)?, "radius")?;
+        let radius = a.positive_f64("radius", 4.)?;
         for key in ["x_range", "y_range"] {
             fields
                 .entry(key.into())
@@ -671,30 +522,19 @@ fn make_axes(name: &str, args: &Values) -> Result<Value, String> {
         }
         fields
             .entry("y_length".into())
-            .or_insert(scalar(num(args, "x_length", 320.)?, Unit::Length)?);
+            .or_insert(Value::approx(a.f64_or("x_length", 320.)?, Unit::Length)?);
         fields.remove("radius");
     }
-    let axes = Coordinates::read(&fields)?;
-    for (range, size, log, axis) in [
-        ("x_range", "x_length", "x_log_base", axes.x),
-        ("y_range", "y_length", "y_log_base", axes.y),
-    ] {
-        fields
-            .entry(range.into())
-            .or_insert(Value::from_vector(axis.domain.ends.into(), Unit::Number)?);
-        let [start, end] = axis.span();
-        fields
-            .entry(size.into())
-            .or_insert(scalar((end - start).abs(), Unit::Length)?);
-        fields
-            .entry(log.into())
-            .or_insert(scalar(0., Unit::Number)?);
-    }
+    Axes::read_2d(&fields)?.fill_record(
+        &mut fields,
+        [("x_range", "x_length"), ("y_range", "y_length")],
+        true,
+    )?;
     fields.insert("plane".into(), Value::String(plane.into()));
     Ok(Value::Record(fields))
 }
 
-pub(crate) fn evaluate(name: &str, args: &Values, context: Context<'_>) -> Result<Value, String> {
+pub(crate) fn evaluate(name: &str, args: &ArgMap, context: Context<'_>) -> Result<Value, String> {
     if let Some(operation) = math::projection::native::Op::from_method(name) {
         return operation.evaluate(args, |_| Ok(()));
     }
@@ -704,8 +544,8 @@ pub(crate) fn evaluate(name: &str, args: &Values, context: Context<'_>) -> Resul
     if spatial::owns(name) {
         return spatial::evaluate(name, args, context);
     }
-    if matches!(name, "Axes" | "NumberPlane" | "ComplexPlane" | "PolarPlane") {
-        return make_axes(name, args);
+    if let Some(&(_, plane, _)) = PLANES.iter().find(|&&(n, _, _)| n == name) {
+        return make_axes(name, plane, args);
     }
     draw::evaluate(name, args, context)
 }
@@ -713,7 +553,12 @@ pub(crate) fn evaluate(name: &str, args: &Values, context: Context<'_>) -> Resul
 pub(crate) fn retained_property(name: &str, field: &str) -> Option<Property> {
     if matches!(
         name,
-        "Axes.plot" | "FunctionGraph" | "Axes.plot_line_graph" | "Axes.scatter"
+        "Axes.plot"
+            | "FunctionGraph"
+            | "Axes.plot_line_graph"
+            | "Axes.scatter"
+            | "Axes.deform_grid"
+            | "Axes.deform_path"
     ) {
         match field {
             "fill" => return Some(Property::PlotPaint),
@@ -723,6 +568,7 @@ pub(crate) fn retained_property(name: &str, field: &str) -> Option<Property> {
         }
     }
     match (name, field) {
+        ("Axes.deform_grid" | "Axes.deform_path", "progress") => Some(Property::PlotProgress),
         ("Axes.plot_line_graph" | "Axes.scatter", "points") => Some(Property::PlotPoints),
         _ => None,
     }

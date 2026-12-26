@@ -3,13 +3,7 @@ use std::path::Path;
 
 pub fn write(output: &Path) {
     let mut module = read_module(output, "custom_surface");
-    let material = module
-        .functions
-        .iter()
-        .find_map(|(_, function)| {
-            compiler_name(function.name.as_deref()?, "material").then_some(function)
-        })
-        .expect("Slang surface adapter omitted the material call");
+    let material = find_function(&module, "material");
     let input_type = material.arguments[0].ty;
     let mut input = module.types[input_type].clone();
     input.name = Some("SurfaceInput".into());
@@ -68,13 +62,9 @@ pub fn write_mesh(output: &Path) {
             "ika_simplex_noise",
         ],
     );
-    let output_type = module
-        .functions
-        .iter()
-        .find_map(|(_, function)| {
-            (function.name.as_deref() == Some("ika_mesh_vertex")).then_some(function)
-        })
-        .and_then(|function| function.result.as_ref())
+    let output_type = find_function(&module, "ika_mesh_vertex")
+        .result
+        .as_ref()
         .expect("mesh vertex hook returns varyings")
         .ty;
     let mut output_type_def = module.types[output_type].clone();
@@ -87,6 +77,60 @@ pub fn write_mesh(output: &Path) {
     std::fs::write(output.join("mesh_adapter.wgsl"), source).expect("write generated mesh adapter");
 }
 
+// Slang emits texture_2d for the shared video input. Specialize that input
+// for WebGPU VideoFrames, which have one mip and clamp-to-edge sampling.
+pub fn write_external(output: &Path, name: &str) {
+    use naga::{Expression, ImageClass, SampleLevel, TypeInner};
+    let mut module = read_module(output, name);
+    let mut inputs = module.global_variables.iter().filter_map(|(_, var)| {
+        matches!(
+            module.types[var.ty].inner,
+            TypeInner::Image {
+                class: ImageClass::Sampled { .. },
+                ..
+            }
+        )
+        .then_some(var.ty)
+    });
+    let image = inputs.next().expect("video input");
+    assert!(
+        inputs.next().is_none(),
+        "expected a single sampled video input"
+    );
+    let mut external = module.types[image].clone();
+    let TypeInner::Image { class, .. } = &mut external.inner else {
+        unreachable!()
+    };
+    *class = ImageClass::External;
+    module.types.replace(image, external);
+    for function in module.functions.iter_mut().map(|(_, f)| f).chain(
+        module
+            .entry_points
+            .iter_mut()
+            .map(|entry| &mut entry.function),
+    ) {
+        for (_, expr) in function.expressions.iter_mut() {
+            match expr {
+                Expression::ImageLoad { level, .. } => *level = None,
+                Expression::ImageSample {
+                    level,
+                    clamp_to_edge,
+                    ..
+                } => {
+                    *level = SampleLevel::Zero;
+                    *clamp_to_edge = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    std::fs::write(
+        output.join(format!("{name}_external.wgsl")),
+        stable_source(&module),
+    )
+    .expect("write WebGPU video shader");
+}
+
 fn read_module(output: &Path, name: &str) -> naga::Module {
     let generated = std::fs::read_to_string(output.join(format!("{name}.wgsl")))
         .unwrap_or_else(|error| panic!("read Slang {name} adapter: {error}"));
@@ -94,17 +138,20 @@ fn read_module(output: &Path, name: &str) -> naga::Module {
         .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&generated)))
 }
 
+fn find_function<'a>(module: &'a naga::Module, name: &str) -> &'a naga::Function {
+    module
+        .functions
+        .iter()
+        .find_map(|(_, f)| compiler_name(f.name.as_deref()?, name).then_some(f))
+        .unwrap_or_else(|| panic!("Slang omitted shader ABI function {name}"))
+}
+
 fn preserve_functions<const N: usize>(module: &mut naga::Module, names: [&str; N]) {
     for name in names {
         let (_, function) = module
             .functions
             .iter_mut()
-            .find(|(_, function)| {
-                function
-                    .name
-                    .as_deref()
-                    .is_some_and(|symbol| compiler_name(symbol, name))
-            })
+            .find(|(_, f)| f.name.as_deref().is_some_and(|s| compiler_name(s, name)))
             .unwrap_or_else(|| panic!("Slang omitted shader ABI function {name}"));
         function.name = Some(name.into());
     }
@@ -113,10 +160,11 @@ fn preserve_functions<const N: usize>(module: &mut naga::Module, names: [&str; N
 fn stable_source(module: &naga::Module) -> String {
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::LINEAR_INTERPOLATION,
+        naga::valid::Capabilities::LINEAR_INTERPOLATION
+            | naga::valid::Capabilities::TEXTURE_EXTERNAL,
     )
     .validate(module)
-    .expect("validate Slang surface ABI");
+    .expect("validate Slang shader ABI");
     naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty())
         .expect("write stable shader ABI")
 }
@@ -154,4 +202,14 @@ fn compiler_name(symbol: &str, spelling: &str) -> bool {
             .is_some_and(|suffix| {
                 !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
             })
+}
+
+pub fn write_pixel(output: &Path) {
+    let mut module = read_module(output, "pixel_webgl");
+    preserve_functions(&mut module, ["ika_pixel", "ika_input"]);
+    std::fs::write(
+        output.join("pixel_adapter.wgsl"),
+        remove_function(&stable_source(&module), "ika_pixel"),
+    )
+    .expect("write WebGL pixel adapter");
 }

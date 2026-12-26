@@ -1,10 +1,13 @@
 //! One immutable syntax result per content/grammar revision, shared across paths.
-use super::{MAX_SYNTAX_CACHE_BYTES, MAX_SYNTAX_CACHE_ENTRIES};
 use ebi_core::{
-    cache::Cache,
+    cache::SharedCache,
     code::{Document, Language},
 };
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+
+const MAX_SYNTAX_CACHE_BYTES: usize = crate::Limits::DEFAULT.max_bytes;
+const MAX_SYNTAX_CACHE_ENTRIES: usize = 32;
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Identity {
     TreeSitter {
@@ -27,44 +30,21 @@ pub(super) struct Parsed {
     pub bytes: usize,
 }
 type Flight = OnceLock<Result<Arc<Parsed>, String>>;
-type Contents = Mutex<Cache<Key, Flight>>;
-type Paths = Mutex<Cache<(Language, Arc<str>), Parsed>>;
-fn contents() -> &'static Contents {
-    static CACHE: OnceLock<Contents> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Cache::new(MAX_SYNTAX_CACHE_BYTES, MAX_SYNTAX_CACHE_ENTRIES)))
-}
-fn paths() -> &'static Paths {
-    static CACHE: OnceLock<Paths> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Cache::new(MAX_SYNTAX_CACHE_BYTES, MAX_SYNTAX_CACHE_ENTRIES)))
-}
+static CONTENTS: SharedCache<Key, Flight> =
+    SharedCache::new(MAX_SYNTAX_CACHE_BYTES, MAX_SYNTAX_CACHE_ENTRIES);
+static PATHS: SharedCache<(Language, Arc<str>), Parsed> =
+    SharedCache::new(MAX_SYNTAX_CACHE_BYTES, MAX_SYNTAX_CACHE_ENTRIES);
+
 pub(super) fn previous(document: &Document) -> Option<Arc<Parsed>> {
-    paths()
-        .lock()
-        .expect("code syntax path index poisoned")
-        .get(&(document.language, document.path.clone()))
+    PATHS.get(&(document.language, document.path.clone()))
 }
-pub(super) fn bytes(document: &Document) -> usize {
-    document.text.len()
-        + document.path.len()
-        + document.syntax.retained_bytes
-        + std::mem::size_of_val(document.scopes.as_ref())
-        + document
-            .scopes
-            .iter()
-            .map(|scope| scope.id.len() + scope.label.len())
-            .sum::<usize>()
-        + std::mem::size_of_val(document.highlights.as_ref())
-        + document
-            .highlights
-            .iter()
-            .map(|span| span.kind.len())
-            .sum::<usize>()
-        + std::mem::size_of_val(document.diagnostics.as_ref())
-        + document
-            .diagnostics
-            .iter()
-            .map(|issue| issue.message.len())
-            .sum::<usize>()
+impl Parsed {
+    pub(super) fn new(document: Document) -> Arc<Self> {
+        let document = Arc::new(document);
+        let bytes = ebi_core::value_budget::measure(&ebi_core::Value::Code(document.clone()), 4)
+            .map_or(MAX_SYNTAX_CACHE_BYTES, |(bytes, _)| bytes);
+        Arc::new(Self { document, bytes })
+    }
 }
 pub(super) fn memo(
     mut document: Document,
@@ -76,36 +56,21 @@ pub(super) fn memo(
         parser,
         source: ebi_core::digest_bytes(document.text.as_bytes()),
     };
-    let flight = {
-        let mut cache = contents()
-            .lock()
-            .expect("code syntax content cache poisoned");
-        if let Some(flight) = cache.get(&key) {
-            flight
-        } else {
-            let flight = Arc::new(OnceLock::new());
-            cache.insert(
-                key.clone(),
-                flight.clone(),
-                document.text.len() + std::mem::size_of::<Flight>(),
-            );
-            flight
-        }
-    };
+    let flight = CONTENTS.get(&key).unwrap_or_else(|| {
+        CONTENTS.insert(
+            key.clone(),
+            Arc::new(OnceLock::new()),
+            document.text.len() + std::mem::size_of::<Flight>(),
+        )
+    });
     // Separate keys can compute concurrently; the same revision is parsed once.
     let parsed = flight.get_or_init(|| compute(document.clone())).clone()?;
-    contents()
-        .lock()
-        .expect("code syntax content cache poisoned")
-        .insert(key, flight, parsed.bytes);
-    paths()
-        .lock()
-        .expect("code syntax path index poisoned")
-        .insert(
-            (document.language, document.path.clone()),
-            parsed.clone(),
-            parsed.bytes,
-        );
+    CONTENTS.lock().insert(key, flight, parsed.bytes);
+    PATHS.lock().insert(
+        (document.language, document.path.clone()),
+        parsed.clone(),
+        parsed.bytes,
+    );
     document.scopes = parsed.document.scopes.clone();
     document.highlights = parsed.document.highlights.clone();
     document.diagnostics = parsed.document.diagnostics.clone();

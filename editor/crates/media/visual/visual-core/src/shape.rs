@@ -1,16 +1,16 @@
+use std::borrow::Cow;
+
 use crate::generated::{
     self, CanvasContentKey, GeneratedTransition, GeneratedVisual, VectorOperation,
 };
 use crate::vector_effects as effects;
-use ika::draw::{self, FillRule, Path, StrokeOptions};
+use crate::vector_modifiers::Eval;
+use ika::draw::{self, FillRule, Path, Rect};
 use ika::gpu::canvas::Canvas;
-use shrimply_project_document::project::{
-    CanvasSize, Color, ShapeItem, TransitionSide, VisualTransitionKind,
-};
+use shrimply_project_document::project::{CanvasSize, Color, ShapeItem, VisualTransitionKind};
 use shrimply_project_evaluation::{
-    TransformEvaluation, TransformExpressionCache, VisualEvaluation,
+    TransformEvaluation, TransformExpressionCache, VisualEvaluation, resolve,
 };
-use shrimply_property_model::timeline_value::*;
 
 mod geometry;
 use geometry::ShapeDraw;
@@ -25,80 +25,29 @@ pub fn prepare(
     let shrimply_project_document::project::VideoItemContent::Shape(shape) = &item.content else {
         panic!("shape preparation received non-shape item")
     };
-    let rotation_degrees = shrimply_project_evaluation::resolve_scalar(
-        &item.transform.rotation_degrees,
-        &evaluation,
-        expressions,
-    );
-    let mut decoration = decoration_outset(shape, &evaluation, expressions, rotation_degrees);
-    if transition.is_some_and(|transition| {
-        matches!(
-            transition.kind,
-            shrimply_project_document::project::VisualTransitionKind::Write
-                | shrimply_project_document::project::VisualTransitionKind::Create
-                | shrimply_project_document::project::VisualTransitionKind::FacetAssembly
-                | shrimply_project_document::project::VisualTransitionKind::Coalesce
-                | shrimply_project_document::project::VisualTransitionKind::ContourCurrent
-                | shrimply_project_document::project::VisualTransitionKind::SoftRefraction
-                | shrimply_project_document::project::VisualTransitionKind::MorphologicalResolve
-                | shrimply_project_document::project::VisualTransitionKind::LivingFill
-                | shrimply_project_document::project::VisualTransitionKind::Diffusion
-                | shrimply_project_document::project::VisualTransitionKind::ReverseDiffusion
-        )
-    }) {
-        let canvas_extent = canvas_size.width.max(canvas_size.height).max(1) as f32;
-        let trace_outset = match transition.map(|value| value.kind) {
-            Some(shrimply_project_document::project::VisualTransitionKind::FacetAssembly) => {
-                canvas_extent * 0.3
-            }
-            Some(
-                shrimply_project_document::project::VisualTransitionKind::Coalesce
-                | shrimply_project_document::project::VisualTransitionKind::SoftRefraction
-                | shrimply_project_document::project::VisualTransitionKind::MorphologicalResolve
-                | shrimply_project_document::project::VisualTransitionKind::Diffusion
-                | shrimply_project_document::project::VisualTransitionKind::ReverseDiffusion,
-            ) => canvas_extent * 0.05,
-            _ => canvas_size.height.max(1) as f32 / 1080.0,
-        };
-        for edge in &mut decoration {
-            *edge = edge.max(trace_outset);
-        }
-    }
-    let decoration_offset = panko::Vec2::new(decoration[3], decoration[0]);
-    // Resolve before the audio-readiness gate so drawing cannot request analysis.
+    let rotation_degrees = resolve(&item.transform.rotation_degrees, &evaluation, expressions);
     let shape = resolve_shape_draw(shape, rotation_degrees, &evaluation, expressions);
+    let mut decoration = panko_media::decoration_outset(
+        shape.outline_width,
+        shape.shadow_offset,
+        shape.shadow_width,
+        shape.shadow_blur,
+    );
+    generated::apply_transition_outset(&mut decoration, canvas_size, transition, false);
     PreparedShape {
         canvas_size,
-        content_offset: decoration_offset,
+        content_offset: panko::Vec2::new(decoration[3], decoration[0]),
         shape,
         evaluation,
         transition,
     }
 }
 
-pub fn decoration_outset(
-    shape: &ShapeItem,
-    evaluation: &TransformEvaluation,
-    expressions: &mut TransformExpressionCache,
-    rotation_degrees: f32,
-) -> [f32; 4] {
-    let outline_width = number_value(&shape.outline_width, evaluation, expressions).max(0.0);
-    let shadow_distance = number_value(&shape.shadow_distance, evaluation, expressions).max(0.0);
-    let shadow_direction = number_value(&shape.shadow_direction_degrees, evaluation, expressions);
-    let shadow_width = number_value(&shape.shadow_width, evaluation, expressions).max(0.0);
-    let shadow_blur = number_value(&shape.shadow_blur, evaluation, expressions).max(0.0);
-    let shadow_offset = panko_media::rotate_degrees(
-        panko_media::polar_degrees(shadow_distance, shadow_direction),
-        -rotation_degrees,
-    );
-    panko_media::decoration_outset(outline_width, shadow_offset, shadow_width, shadow_blur)
-}
-
 pub struct PreparedShape {
     pub canvas_size: CanvasSize,
     pub content_offset: panko::Vec2,
     shape: ShapeDraw,
-    pub evaluation: shrimply_project_evaluation::VisualEvaluation,
+    pub evaluation: VisualEvaluation,
     transition: Option<GeneratedTransition>,
 }
 
@@ -112,128 +61,105 @@ pub struct RasterKey {
 }
 
 impl GeneratedVisual for PreparedShape {
-    fn supports_local_raster(&self) -> bool {
-        let shape = &self.shape;
-        shape.shadow_color.a == 0
-            || !generated::has_shadow(shape.shadow_offset, shape.shadow_width, shape.shadow_blur)
-    }
-
     fn cache_key(&self) -> Option<CanvasContentKey> {
         if self.transition.is_some() {
             return None;
         }
-        let ShapeDraw {
-            shape,
-            size,
-            star_points,
-            star_inner_radius,
-            arrow_shaft_width,
-            arrow_head_length,
-            cross_arm_thickness,
-            ellipse_inner_radius,
-            ellipse_completion_degrees,
-            fill,
-            outline_color,
-            outline_width,
-            corner_radius,
-            rounding_strategy,
-            shadow_color,
-            shadow_offset,
-            shadow_width,
-            shadow_blur,
-        } = self.shape;
+        let s = self.shape;
         Some(CanvasContentKey::Shape(RasterKey {
-            kind: shape as u32,
-            rounding: rounding_strategy as u32,
-            star_points,
+            kind: s.shape as u32,
+            rounding: s.rounding_strategy as u32,
+            star_points: s.star_points,
             geometry: [
-                size.x,
-                size.y,
-                star_inner_radius,
-                arrow_shaft_width,
-                arrow_head_length,
-                cross_arm_thickness,
-                ellipse_inner_radius,
-                ellipse_completion_degrees,
-                outline_width,
-                corner_radius,
-                shadow_offset.x,
-                shadow_offset.y,
-                shadow_width,
-                shadow_blur,
+                s.size.x,
+                s.size.y,
+                s.star_inner_radius,
+                s.arrow_shaft_width,
+                s.arrow_head_length,
+                s.cross_arm_thickness,
+                s.ellipse_inner_radius,
+                s.ellipse_completion_degrees,
+                s.outline_width,
+                s.corner_radius,
+                s.shadow_offset.x,
+                s.shadow_offset.y,
+                s.shadow_width,
+                s.shadow_blur,
                 self.content_offset.x,
                 self.content_offset.y,
             ]
             .map(f32::to_bits),
-            colors: [fill, outline_color, shadow_color].map(|color| color.to_rgba_u32()),
+            colors: [s.fill, s.outline_color, s.shadow_color].map(|c| c.to_rgba_u32()),
         }))
     }
 
-    fn record(
-        &self,
-        render_size: CanvasSize,
-        canvas_size: CanvasSize,
-        operations: &[VectorOperation],
-    ) -> Result<ika::gpu::canvas::Canvas, String> {
-        let canvas = generated::ika_canvas(render_size, canvas_size);
-        let mut work = 1_048_576;
-        let path = geometry::path(&self.shape);
-        let path = draw::shake(&path, &effects::shaky_paths(operations), &mut work)?;
-        generated::draw_ika_operations(&canvas, operations, &mut || {
+    fn draw_on(&self, canvas: &Canvas, operations: &[VectorOperation]) -> Result<(), String> {
+        let mut work = effects::SHAKY_WORK_BUDGET;
+        let base_path = geometry::path(&self.shape);
+        let path = draw::shake(&base_path, &effects::shaky_paths(operations), &mut work)?;
+        generated::draw_ika_operations(canvas, operations, &mut || {
             canvas.save();
             canvas.translate(self.content_offset);
             let result = if let Some(transition) = self.transition {
-                draw_transition(
-                    &canvas,
-                    &self.shape,
-                    &path,
+                let s = &self.shape;
+                let trace_color = if s.outline_width > 0. {
+                    s.outline_color
+                } else {
+                    s.fill
+                };
+                draw_vector_transition(
+                    canvas,
+                    &[Cow::Borrowed(path.as_ref())],
+                    Some(draw::rect([0., 0., s.size.x, s.size.y])),
                     transition,
-                    self.canvas_size.height.max(1) as f32 * (2. / 1080.),
+                    trace_color,
+                    effects::trace_width(self.canvas_size.height as f32),
+                    s.outline_width,
+                    |path, opacity| draw_shape(canvas, s, path, opacity),
+                    |path, style, stroke_width| {
+                        draw_shadow(canvas, s, path, style);
+                        canvas.fill(
+                            path,
+                            Color::<f32>::from(s.fill).alpha_multiply(style),
+                            FillRule::NonZero,
+                        );
+                        canvas.stroke(path, trace_color.into(), effects::stroke_opts(stroke_width));
+                    },
                     &mut work,
                 )
             } else {
-                draw_shape(&canvas, &self.shape, &path, 1.);
+                draw_shape(canvas, &self.shape, &path, 1.);
                 Ok(())
             };
             canvas.restore();
             result
-        })?;
-        Ok(canvas)
+        })
     }
 }
 
 impl PreparedShape {
     pub fn morph_scene(&self) -> Option<crate::vector_morph::MorphScene> {
-        let shape = &self.shape;
-        let mut path = panko_geometry::morph_path(
-            &geometry::path(shape),
+        let s = &self.shape;
+        let path = crate::vector_morph::translated_morph_path(
+            &geometry::path(s),
             panko_geometry::MorphFillType::Winding,
+            self.content_offset,
         );
-        for point in path
-            .contours
-            .iter_mut()
-            .flat_map(|contour| contour.curves.iter_mut().flatten())
-        {
-            *point += self.content_offset;
-        }
         use crate::vector_morph::MorphPaintLayer;
         let mut appearance = Vec::new();
-        if shape.shadow_offset.length_squared() > f32::EPSILON
-            || shape.shadow_width > 0.0
-            || shape.shadow_blur > 0.0
-        {
+        if generated::has_shadow(s.shadow_offset, s.shadow_width, s.shadow_blur) {
             appearance.push(MorphPaintLayer::shadow(
-                shape.shadow_color.into(),
-                shape.shadow_offset,
-                shape.shadow_width,
-                shape.shadow_blur,
+                s.shadow_color.into(),
+                s.shadow_offset,
+                s.shadow_width,
+                s.shadow_blur,
             ));
         }
-        appearance.push(MorphPaintLayer::fill(shape.fill.into()));
-        if shape.outline_width > 0.0 {
+        appearance.push(MorphPaintLayer::fill(s.fill.into()));
+        if s.outline_width > 0.0 {
             appearance.push(MorphPaintLayer::stroke(
-                shape.outline_color.into(),
-                shape.outline_width,
+                s.outline_color.into(),
+                s.outline_width,
             ));
         }
         Some(crate::vector_morph::MorphScene {
@@ -245,101 +171,48 @@ impl PreparedShape {
 }
 
 fn resolve_shape_draw(
-    shape_item: &ShapeItem,
+    item: &ShapeItem,
     rotation: f32,
-    eval: &TransformEvaluation,
-    expression_cache: &mut TransformExpressionCache,
+    evaluation: &TransformEvaluation,
+    expressions: &mut TransformExpressionCache,
 ) -> ShapeDraw {
+    let mut e = Eval::new(evaluation, expressions);
+    let pct = |e: &mut Eval<'_, '_>, v, lo: f32| e.sc(v, lo, 95.0) / 100.0;
     ShapeDraw {
-        shape: shape_item.shape.value_at(eval.local_time()),
-        size: vec2_value(&shape_item.size, eval, expression_cache).max(panko::Vec2::splat(1.0)),
-        star_points: shrimply_project_evaluation::resolve(
-            &shape_item.star_points,
-            eval,
-            expression_cache,
-        )
-        .clamp(3, 32),
-        star_inner_radius: number_value(
-            &shape_item.star_inner_radius_percent,
-            eval,
-            expression_cache,
-        )
-        .clamp(5.0, 95.0)
-            / 100.0,
-        arrow_shaft_width: number_value(
-            &shape_item.arrow_shaft_width_percent,
-            eval,
-            expression_cache,
-        )
-        .clamp(5.0, 95.0)
-            / 100.0,
-        arrow_head_length: number_value(
-            &shape_item.arrow_head_length_percent,
-            eval,
-            expression_cache,
-        )
-        .clamp(5.0, 95.0)
-            / 100.0,
-        cross_arm_thickness: number_value(
-            &shape_item.cross_arm_thickness_percent,
-            eval,
-            expression_cache,
-        )
-        .clamp(5.0, 95.0)
-            / 100.0,
-        ellipse_inner_radius: number_value(
-            &shape_item.ellipse_inner_radius_percent,
-            eval,
-            expression_cache,
-        )
-        .clamp(0.0, 95.0)
-            / 100.0,
-        ellipse_completion_degrees: number_value(
-            &shape_item.ellipse_completion_degrees,
-            eval,
-            expression_cache,
-        )
-        .clamp(0.0, 360.0),
-        fill: shrimply_project_evaluation::resolve_color(&shape_item.fill, eval, expression_cache),
-        outline_color: shrimply_project_evaluation::resolve_color(
-            &shape_item.outline_color,
-            eval,
-            expression_cache,
+        shape: e.resolve(&item.shape),
+        size: e.resolve(&item.size).max(panko::Vec2::splat(1.0)),
+        star_points: e.resolve(&item.star_points).clamp(3, 32),
+        star_inner_radius: pct(&mut e, &item.star_inner_radius_percent, 5.0),
+        arrow_shaft_width: pct(&mut e, &item.arrow_shaft_width_percent, 5.0),
+        arrow_head_length: pct(&mut e, &item.arrow_head_length_percent, 5.0),
+        cross_arm_thickness: pct(&mut e, &item.cross_arm_thickness_percent, 5.0),
+        ellipse_inner_radius: pct(&mut e, &item.ellipse_inner_radius_percent, 0.0),
+        ellipse_completion_degrees: e.sc(&item.ellipse_completion_degrees, 0.0, 360.0),
+        fill: e.resolve(&item.fill),
+        outline_color: e.resolve(&item.outline_color),
+        outline_width: e.resolve(&item.outline_width).max(0.0),
+        corner_radius: e.resolve(&item.corner_radius).max(0.0),
+        rounding_strategy: e.resolve(&item.rounding_strategy),
+        shadow_color: e.resolve(&item.shadow_color),
+        shadow_offset: generated::shadow_offset(
+            e.resolve(&item.shadow_distance),
+            e.resolve(&item.shadow_direction_degrees),
+            rotation,
         ),
-        outline_width: number_value(&shape_item.outline_width, eval, expression_cache).max(0.0),
-        corner_radius: number_value(&shape_item.corner_radius, eval, expression_cache).max(0.0),
-        rounding_strategy: shape_item.rounding_strategy.value_at(eval.local_time()),
-        shadow_color: shrimply_project_evaluation::resolve_color(
-            &shape_item.shadow_color,
-            eval,
-            expression_cache,
-        ),
-        shadow_offset: panko_media::rotate_degrees(
-            panko_media::polar_degrees(
-                number_value(&shape_item.shadow_distance, eval, expression_cache).max(0.0),
-                number_value(&shape_item.shadow_direction_degrees, eval, expression_cache),
-            ),
-            -rotation,
-        ),
-        shadow_width: number_value(&shape_item.shadow_width, eval, expression_cache).max(0.0),
-        shadow_blur: number_value(&shape_item.shadow_blur, eval, expression_cache).max(0.0),
+        shadow_width: e.resolve(&item.shadow_width).max(0.0),
+        shadow_blur: e.resolve(&item.shadow_blur).max(0.0),
     }
 }
 
 fn draw_shadow(canvas: &Canvas, shape: &ShapeDraw, path: &Path, opacity: f32) {
-    if shape.shadow_color.a == 0
-        || opacity <= 0.
-        || !generated::has_shadow(shape.shadow_offset, shape.shadow_width, shape.shadow_blur)
-    {
-        return;
-    }
-    let color = Color::<f32>::from(shape.shadow_color).alpha_multiply(opacity);
-    canvas.save();
-    canvas.translate(shape.shadow_offset);
-    canvas.blur(shape.shadow_blur, || {
-        effects::silhouette(canvas, path, color, shape.shadow_width)
-    });
-    canvas.restore();
+    generated::draw_shadow(
+        canvas,
+        path,
+        Color::<f32>::from(shape.shadow_color).alpha_multiply(opacity),
+        shape.shadow_offset,
+        shape.shadow_width,
+        shape.shadow_blur,
+    );
 }
 
 fn draw_shape(canvas: &Canvas, shape: &ShapeDraw, path: &Path, opacity: f32) {
@@ -355,93 +228,69 @@ fn draw_shape(canvas: &Canvas, shape: &ShapeDraw, path: &Path, opacity: f32) {
     canvas.stroke(
         path,
         Color::<f32>::from(shape.outline_color).alpha_multiply(opacity),
-        StrokeOptions::default().with_line_width(shape.outline_width),
+        effects::stroke_opts(shape.outline_width),
     );
 }
 
-fn draw_transition(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_vector_transition(
     canvas: &Canvas,
-    shape: &ShapeDraw,
-    path: &Path,
+    paths: &[Cow<'_, Path>],
+    fixed_bounds: Option<Rect>,
     transition: GeneratedTransition,
-    fallback_width: f32,
+    trace_color: Color<u8>,
+    trace_width: f32,
+    outline_width: f32,
+    paint: impl Fn(&Path, f32),
+    write_fade: impl Fn(&Path, f32, f32),
     work: &mut usize,
 ) -> Result<(), String> {
     use VisualTransitionKind::*;
-    let progress = effects::submobject_progress(transition, 0, 1);
-    let bounds = draw::rect([0., 0., shape.size.x, shape.size.y]);
-    let tolerance = 0.2 / canvas.pixel_scale().max_element().max(1.);
-    let line = |width| StrokeOptions::default().with_line_width(width);
-    match transition.kind {
-        Write => {
-            let trace = if shape.outline_width > 0. {
-                shape.outline_color
-            } else {
-                shape.fill
-            };
-            let width = fallback_width.max(1.);
+    let progress = |index| effects::submobject_progress(transition, index, paths.len());
+    let tolerance = effects::trim_tolerance(canvas);
+    if transition.kind == Create {
+        if let [only] = paths {
+            paint(&draw::trim(only, 0. ..progress(0), tolerance)?, 1.);
+        } else {
+            let mut partial = Path::builder();
+            for (index, path) in paths.iter().enumerate() {
+                partial.extend_from_paths(&[
+                    draw::trim(path, 0. ..progress(index), tolerance)?.as_slice()
+                ]);
+            }
+            paint(&partial.build(), 1.);
+        }
+        return Ok(());
+    }
+    for (index, path) in paths.iter().enumerate() {
+        let progress = progress(index);
+        if transition.kind == Write {
+            let width = trace_width.max(1.);
             if progress < 0.5 {
-                let visible = progress * 2.;
-                let range = if transition.side == TransitionSide::Outro {
-                    (1. - visible)..1.
-                } else {
-                    0. ..visible
-                };
-                let partial = draw::trim(path, range, tolerance)?;
-                canvas.stroke(&partial, trace.into(), line(width));
+                let range = effects::write_range(transition.side, progress);
+                canvas.stroke(
+                    &draw::trim(path, range, tolerance)?,
+                    trace_color.into(),
+                    effects::stroke_opts(width),
+                );
             } else {
                 let style = (progress * 2. - 1.).clamp(0., 1.);
-                draw_shadow(canvas, shape, path, style);
-                canvas.fill(
-                    path,
-                    Color::<f32>::from(shape.fill).alpha_multiply(style),
-                    FillRule::NonZero,
-                );
-                canvas.stroke(
-                    path,
-                    trace.into(),
-                    line(panko_media::lerp(width, shape.outline_width, style)),
-                );
+                write_fade(path, style, panko_media::lerp(width, outline_width, style));
             }
+            continue;
         }
-        Create => {
-            let partial = draw::trim(path, 0. ..progress, tolerance)?;
-            draw_shape(canvas, shape, &partial, 1.);
+        let applied = effects::EffectPath {
+            path,
+            bounds: fixed_bounds.unwrap_or_else(|| draw::bounds(path)),
+            transition,
+            progress,
+            trace_width,
+            draw_finished_facet: true,
         }
-        _ => {
-            let applied = effects::EffectPath {
-                path,
-                bounds,
-                transition,
-                progress,
-                trace_width: fallback_width,
-                draw_finished_facet: true,
-            }
-            .draw(
-                canvas,
-                |path, opacity| draw_shape(canvas, shape, path, opacity),
-                work,
-            )?;
-            if !applied {
-                draw_shape(canvas, shape, path, 1.);
-            }
+        .draw(canvas, &paint, work)?;
+        if !applied {
+            paint(path, 1.);
         }
     }
     Ok(())
-}
-
-fn number_value(
-    number: &TimelineValue<f32>,
-    eval: &TransformEvaluation,
-    expression_cache: &mut TransformExpressionCache,
-) -> f32 {
-    shrimply_project_evaluation::resolve_scalar(number, eval, expression_cache)
-}
-
-fn vec2_value(
-    value: &TimelineValue<panko::Vec2>,
-    eval: &TransformEvaluation,
-    expression_cache: &mut TransformExpressionCache,
-) -> panko::Vec2 {
-    shrimply_project_evaluation::resolve_vec2(value, eval, expression_cache)
 }

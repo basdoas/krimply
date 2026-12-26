@@ -1,85 +1,98 @@
 use super::*;
-use crate::timeline_operation::{SequenceTimeline, TimelineOperationContext};
-use crate::{DragMode, ITEM_RESIZE_HANDLE_WIDTH, TimelineCursor};
+use crate::ITEM_RESIZE_HANDLE_WIDTH;
+use crate::math::{time_to_x, track_row_at_y};
+use crate::project::TransitionSide;
+use crate::timeline_operation::SequenceTimeline;
+use nori::input::Cursor;
 
 pub const TRANSITION_TOP_STRIP_HEIGHT: f64 = 12.0;
 pub const TRANSITION_HANDLE_RADIUS: f64 = 7.0;
 
-#[derive(Clone, Copy)]
-pub struct CursorState {
-    pub view: TimelineViewState,
-    pub drag_mode: DragMode,
-    pub resize_edge: Option<ItemEdge>,
-    pub folded_drag: Option<crate::folded_sequence::FoldedDragKind>,
-    pub item_transition_drag: bool,
-    pub clip_transition_center_drag: Option<bool>,
+struct HitTarget<'a> {
+    key: ItemKey,
+    item: ItemRef<'a>,
+    address: ItemAddress,
+    row: usize,
 }
 
-pub fn timeline_cursor(project: &Project, state: CursorState, x: f64, y: f64) -> TimelineCursor {
-    match state.drag_mode {
-        DragMode::ResizeItem => state
-            .resize_edge
-            .or_else(|| {
-                state.folded_drag.and_then(|drag| match drag {
-                    crate::folded_sequence::FoldedDragKind::ResizeStart => Some(ItemEdge::Start),
-                    crate::folded_sequence::FoldedDragKind::ResizeEnd => Some(ItemEdge::End),
-                    crate::folded_sequence::FoldedDragKind::Move => None,
-                })
-            })
-            .map_or(TimelineCursor::Default, item_resize_cursor),
-        DragMode::Transition => {
-            if state.clip_transition_center_drag == Some(true) {
-                TimelineCursor::ResizeHorizontal
-            } else if state.item_transition_drag || state.clip_transition_center_drag.is_some() {
-                TimelineCursor::Crosshair
-            } else {
-                TimelineCursor::Default
-            }
-        }
-        DragMode::None => hit_clip_transition_at(project, state.view, x, y)
-            .and_then(|hit| match hit.action {
-                ClipTransitionHitAction::Body => None,
-                ClipTransitionHitAction::CenterHandle => Some(TimelineCursor::ResizeHorizontal),
-                ClipTransitionHitAction::Create
-                | ClipTransitionHitAction::StartHandle
-                | ClipTransitionHitAction::EndHandle => Some(TimelineCursor::Crosshair),
-            })
-            .or_else(|| {
-                hit_transition_at(project, state.view, x, y)
-                    .filter(|hit| !matches!(hit.action, TransitionHitAction::Body))
-                    .map(|_| TimelineCursor::Crosshair)
-            })
-            .or_else(|| {
-                crate::folded_sequence::hit_projected_item(project, state.view, x, y)
-                    .and_then(|hit| {
-                        let (item_x, item_width) = crate::drawing::item_rect(
-                            hit.start,
-                            hit.end,
-                            timeline_x(state.view),
-                            state.view,
-                        );
-                        if x <= item_x + ITEM_RESIZE_HANDLE_WIDTH {
-                            Some(TimelineCursor::ResizeStart)
-                        } else if x >= item_x + item_width - ITEM_RESIZE_HANDLE_WIDTH {
-                            Some(TimelineCursor::ResizeEnd)
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| {
-                        hit_resize_handle_at(project, state.view, x, y, ITEM_RESIZE_HANDLE_WIDTH)
-                            .map(|(_, edge)| item_resize_cursor(edge))
-                    })
-            })
-            .unwrap_or(TimelineCursor::Default),
-        _ => TimelineCursor::Default,
+fn in_track_area(view: TimelineViewState, x: f64, y: f64) -> bool {
+    x >= view.timeline_x() && y >= RULER_HEIGHT
+}
+
+fn transition_local_y(view: TimelineViewState, y: f64, target: &HitTarget<'_>) -> Option<f64> {
+    if matches!(target.address.kind(), ItemKind::Caption | ItemKind::Comment) {
+        return None;
+    }
+    let local_y = y + view.scroll_y - row_y(target.row);
+    (0.0..=TRACK_HEIGHT).contains(&local_y).then_some(local_y)
+}
+
+pub(crate) fn projected_resize_edge(
+    view: TimelineViewState,
+    start: Time,
+    end: Time,
+    x: f64,
+) -> Option<ItemEdge> {
+    let (item_x, item_width) = crate::math::item_rect(start, end, view.timeline_x(), view);
+    if x <= item_x + ITEM_RESIZE_HANDLE_WIDTH {
+        Some(ItemEdge::Start)
+    } else if x >= item_x + item_width - ITEM_RESIZE_HANDLE_WIDTH {
+        Some(ItemEdge::End)
+    } else {
+        None
     }
 }
 
-fn item_resize_cursor(edge: ItemEdge) -> TimelineCursor {
-    match edge {
-        ItemEdge::Start => TimelineCursor::ResizeStart,
-        ItemEdge::End => TimelineCursor::ResizeEnd,
+fn hit_target_at(
+    project: &Project,
+    view: TimelineViewState,
+    x: f64,
+    y: f64,
+) -> Option<HitTarget<'_>> {
+    if !in_track_area(view, x, y) {
+        return None;
+    }
+    let row = track_row_at_y(y + view.scroll_y)?;
+    let key = hit_item_at(project, view, x, y)?;
+    let (address, item) = crate::selection_state::root_item(project, key)?;
+    Some(HitTarget {
+        key,
+        address,
+        item,
+        row,
+    })
+}
+
+pub(crate) fn timeline_cursor(
+    project: &Project,
+    view: TimelineViewState,
+    x: f64,
+    y: f64,
+) -> Cursor {
+    if let Some(target) = hit_target_at(project, view, x, y) {
+        if let Some(hit) = hit_clip_transition_for_target(project, view, x, y, &target) {
+            match hit.action {
+                ClipTransitionHitAction::Body => {}
+                ClipTransitionHitAction::CenterHandle => {
+                    return Cursor::ResizeHorizontal;
+                }
+                ClipTransitionHitAction::Create
+                | ClipTransitionHitAction::StartHandle
+                | ClipTransitionHitAction::EndHandle => return Cursor::Crosshair,
+            }
+        }
+        if hit_transition_for_target(view, x, y, &target)
+            .is_some_and(|hit| hit.action != TransitionHitAction::Body)
+        {
+            return Cursor::Crosshair;
+        }
+    }
+    if crate::cues::hit(project, view, x, y).is_some()
+        || hit_resize_handle_at(project, view, x, y, ITEM_RESIZE_HANDLE_WIDTH).is_some()
+    {
+        Cursor::ResizeHorizontal
+    } else {
+        Cursor::Default
     }
 }
 
@@ -102,29 +115,30 @@ pub fn is_item_dragged(
     track_index: usize,
     item_index: usize,
 ) -> bool {
-    dragged_group.is_some_and(|group| {
-        group.items.iter().any(|item| {
-            item.key
-                == (ItemKey {
-                    kind,
-                    track_index,
-                    item_index,
-                })
-        })
+    dragged_group.is_some_and(|g| {
+        !g.duplicate && placement::drag_items_contain(&g.items, kind, track_index, item_index)
     })
 }
 
 pub fn hit_item_at(project: &Project, view: TimelineViewState, x: f64, y: f64) -> Option<ItemKey> {
-    if x < super::timeline_x(view) || y < super::RULER_HEIGHT {
+    if !in_track_area(view, x, y) {
         return None;
     }
-    let y = y + view.scroll_y;
-    let (kind, track_index, _) = track_at_y(project, y)?;
-    let time = Time::from_seconds_f64(x_to_time(x, view));
+    let (kind, track_index, _) = track_at_y(project, y + view.scroll_y)?;
+    hit_on_track(project, view, x, TrackKey { kind, track_index })
+}
 
-    match kind {
-        TrackKind::Comment => timeline_search::overlapping(
-            &project.comment_tracks.get(track_index)?.items,
+pub(crate) fn hit_on_track(
+    project: &Project,
+    view: TimelineViewState,
+    x: f64,
+    track: TrackKey,
+) -> Option<ItemKey> {
+    let TrackKey { kind, track_index } = track;
+    let time = Time::from_seconds_f64(x_to_time(x, view));
+    dispatch_track_kind!(kind, |T| {
+        timeline_search::overlapping_disjoint(
+            T::tracks(project).get(track_index)?.items(),
             time,
             time,
         )
@@ -133,37 +147,8 @@ pub fn hit_item_at(project: &Project, view: TimelineViewState, x: f64, y: f64) -
             kind,
             track_index,
             item_index,
-        }),
-        TrackKind::Caption => timeline_search::overlapping(
-            &project.caption_tracks.get(track_index)?.items,
-            time,
-            time,
-        )
-        .next()
-        .map(|(item_index, _)| ItemKey {
-            kind,
-            track_index,
-            item_index,
-        }),
-        TrackKind::Video => {
-            timeline_search::overlapping(&project.video_tracks.get(track_index)?.items, time, time)
-                .next()
-                .map(|(item_index, _)| ItemKey {
-                    kind,
-                    track_index,
-                    item_index,
-                })
-        }
-        TrackKind::Audio => {
-            timeline_search::overlapping(&project.audio_tracks.get(track_index)?.items, time, time)
-                .next()
-                .map(|(item_index, _)| ItemKey {
-                    kind,
-                    track_index,
-                    item_index,
-                })
-        }
-    }
+        })
+    })
 }
 
 pub fn hit_gap_at(
@@ -172,7 +157,7 @@ pub fn hit_gap_at(
     x: f64,
     y: f64,
 ) -> Option<shrimply_timeline_edit::TrackGap> {
-    if x < super::timeline_x(view) || y < super::RULER_HEIGHT {
+    if !in_track_area(view, x, y) {
         return None;
     }
     let (kind, track_index, _) = track_at_y(project, y + view.scroll_y)?;
@@ -190,95 +175,62 @@ pub fn hit_resize_handle_at(
     y: f64,
     handle_width: f64,
 ) -> Option<(ItemKey, ItemEdge)> {
-    if x < super::timeline_x(view) || y < super::RULER_HEIGHT {
+    if !in_track_area(view, x, y) {
         return None;
     }
-    let y = y + view.scroll_y;
-    let (kind, track_index, row) = track_at_y(project, y)?;
-    if y < row_y(row) || y > row_y(row) + TRACK_HEIGHT {
+    let content_y = y + view.scroll_y;
+    let (kind, track_index, row) = track_at_y(project, content_y)?;
+    if !(row_y(row)..=row_y(row) + TRACK_HEIGHT).contains(&content_y) {
         return None;
     }
-
-    let items: Vec<_> = match kind {
-        TrackKind::Comment => project
-            .comment_tracks
-            .get(track_index)?
-            .items
-            .iter()
-            .enumerate()
-            .map(|(item_index, item)| (item_index, item.start, item.end))
-            .collect(),
-        TrackKind::Caption => project
-            .caption_tracks
-            .get(track_index)?
-            .items
-            .iter()
-            .enumerate()
-            .map(|(item_index, item)| (item_index, item.start, item.end))
-            .collect(),
-        TrackKind::Video => project
-            .video_tracks
-            .get(track_index)?
-            .items
-            .iter()
-            .enumerate()
-            .map(|(item_index, item)| (item_index, item.start, item.end))
-            .collect(),
-        TrackKind::Audio => project
-            .audio_tracks
-            .get(track_index)?
-            .items
-            .iter()
-            .enumerate()
-            .map(|(item_index, item)| (item_index, item.start, item.end))
-            .collect(),
-    };
-
+    let min_time = Time::from_seconds_f64(x_to_time(x - handle_width - 1.0, view));
+    let max_time = Time::from_seconds_f64(x_to_time(x + handle_width + 1.0, view));
+    let origin = view.timeline_x();
     let mut hit: Option<(ItemKey, ItemEdge, f64, f64)> = None;
-    for (item_index, start, end) in items {
-        let start_x =
-            timeline_x(view) + (start.as_secs_f64() - view.scroll_seconds) / view.seconds_per_pixel;
-        let end_x =
-            timeline_x(view) + (end.as_secs_f64() - view.scroll_seconds) / view.seconds_per_pixel;
-        let start_distance = (x - start_x).abs();
-        let end_distance = (x - end_x).abs();
-        let (edge, edge_distance, edge_x) = if start_distance <= end_distance {
-            (ItemEdge::Start, start_distance, start_x)
-        } else {
-            (ItemEdge::End, end_distance, end_x)
-        };
-        if (matches!(edge, ItemEdge::Start) && x < edge_x)
-            || (matches!(edge, ItemEdge::End) && x > edge_x)
-        {
-            continue;
-        }
-        if edge_distance > handle_width || x < start_x - handle_width || x > end_x + handle_width {
-            continue;
-        }
-        let key = ItemKey {
-            kind,
-            track_index,
-            item_index,
-        };
-        let replace = match hit {
-            None => true,
-            Some((_, hit_edge, hit_edge_x, hit_distance)) => {
-                let same_distance = (edge_distance - hit_distance).abs() <= f64::EPSILON;
-                let same_edge_x = (edge_x - hit_edge_x).abs() <= f64::EPSILON;
-                edge_distance < hit_distance
-                    || (same_distance
-                        && same_edge_x
-                        && match (hit_edge, edge) {
-                            (ItemEdge::End, ItemEdge::Start) => x > edge_x,
-                            (ItemEdge::Start, ItemEdge::End) => x < edge_x,
-                            _ => false,
-                        })
+    dispatch_track_kind!(kind, |T| {
+        for (item_index, item) in timeline_search::overlapping_disjoint(
+            T::tracks(project).get(track_index)?.items(),
+            min_time,
+            max_time,
+        ) {
+            let start_x = time_to_x(item.start().as_secs_f64(), origin, view);
+            let end_x = time_to_x(item.end().as_secs_f64(), origin, view);
+            let (edge, dist, edge_x) = if (x - start_x).abs() <= (x - end_x).abs() {
+                (ItemEdge::Start, (x - start_x).abs(), start_x)
+            } else {
+                (ItemEdge::End, (x - end_x).abs(), end_x)
+            };
+            if (edge == ItemEdge::Start && x < edge_x)
+                || (edge == ItemEdge::End && x > edge_x)
+                || dist > handle_width
+                || x < start_x - handle_width
+                || x > end_x + handle_width
+            {
+                continue;
             }
-        };
-        if replace {
-            hit = Some((key, edge, edge_x, edge_distance));
+            let replace = hit.is_none_or(|(_, prev_edge, prev_x, prev_dist)| {
+                dist < prev_dist
+                    || ((dist - prev_dist).abs() <= f64::EPSILON
+                        && (edge_x - prev_x).abs() <= f64::EPSILON
+                        && ((prev_edge == ItemEdge::End && edge == ItemEdge::Start && x > edge_x)
+                            || (prev_edge == ItemEdge::Start
+                                && edge == ItemEdge::End
+                                && x < edge_x)))
+            });
+            if replace {
+                hit = Some((
+                    ItemKey {
+                        kind,
+                        track_index,
+                        item_index,
+                    },
+                    edge,
+                    edge_x,
+                    dist,
+                ));
+            }
         }
-    }
+    });
     hit.map(|(key, edge, _, _)| (key, edge))
 }
 
@@ -288,102 +240,72 @@ pub fn hit_transition_at(
     x: f64,
     y: f64,
 ) -> Option<TransitionHit> {
-    let content_y = y + view.scroll_y;
-    let (key, start, end, row) =
-        if let Some(hit) = crate::folded_sequence::hit_projected_item(project, view, x, y) {
-            let row = ((content_y - RULER_HEIGHT) / TRACK_HEIGHT).floor() as usize;
-            (hit.key, hit.start, hit.end, row)
-        } else {
-            let item_key = hit_item_at(project, view, x, y)?;
-            let key = crate::selection_state::item_address(project, item_key)?;
-            let (start, end) = item_times(project, item_key)?;
-            let (_, _, row) = track_at_y(project, content_y)?;
-            (key, start, end, row)
+    hit_transition_for_target(view, x, y, &hit_target_at(project, view, x, y)?)
+}
+
+fn hit_transition_for_target(
+    view: TimelineViewState,
+    x: f64,
+    y: f64,
+    target: &HitTarget<'_>,
+) -> Option<TransitionHit> {
+    let local_y = transition_local_y(view, y, target)?;
+    let origin = view.timeline_x();
+    let (start, end) = target.item.times();
+    let start_x = time_to_x(start.as_secs_f64(), origin, view);
+    let end_x = time_to_x(end.as_secs_f64(), origin, view);
+    let (intro, outro) = SequenceTimeline::item_transition_durations(target.item)?;
+    let sides = [
+        (
+            TransitionSide::Intro,
+            start_x,
+            intro.map(|d| time_to_x(start.saturating_add(d).as_secs_f64(), origin, view)),
+        ),
+        (
+            TransitionSide::Outro,
+            end_x,
+            outro.map(|d| time_to_x(end.saturating_sub(d).as_secs_f64(), origin, view)),
+        ),
+    ];
+    let top_strip = local_y <= TRANSITION_TOP_STRIP_HEIGHT;
+    let make = |side, action| TransitionHit {
+        key: target.address.clone(),
+        side,
+        action,
+    };
+    if top_strip {
+        for &(side, _, handle_x) in &sides {
+            if handle_x.is_some_and(|hx| (x - hx).abs() <= TRANSITION_HANDLE_RADIUS) {
+                return Some(make(side, TransitionHitAction::Handle));
+            }
+        }
+    }
+    for &(side, edge_x, handle_x) in &sides {
+        let Some(hx) = handle_x else {
+            continue;
         };
-    if matches!(key.kind(), crate::project::ItemKind::Caption) {
-        return None;
-    }
-    let local_y = content_y - row_y(row);
-    if !(0.0..=TRACK_HEIGHT).contains(&local_y) {
-        return None;
-    }
-    let start_x =
-        timeline_x(view) + (start.as_secs_f64() - view.scroll_seconds) / view.seconds_per_pixel;
-    let end_x =
-        timeline_x(view) + (end.as_secs_f64() - view.scroll_seconds) / view.seconds_per_pixel;
-    let (intro, outro) = transition_durations(project, &key)?;
-    let intro_x = intro.map(|duration| {
-        timeline_x(view)
-            + (start.saturating_add(duration).as_secs_f64() - view.scroll_seconds)
-                / view.seconds_per_pixel
-    });
-    let outro_x = outro.map(|duration| {
-        timeline_x(view)
-            + (end.saturating_sub(duration).as_secs_f64() - view.scroll_seconds)
-                / view.seconds_per_pixel
-    });
-
-    for (side, handle_x) in [
-        (crate::project::TransitionSide::Intro, intro_x),
-        (crate::project::TransitionSide::Outro, outro_x),
-    ] {
-        if local_y <= TRANSITION_TOP_STRIP_HEIGHT
-            && handle_x.is_some_and(|handle_x| (x - handle_x).abs() <= TRANSITION_HANDLE_RADIUS)
-        {
-            return Some(TransitionHit {
-                key,
-                side,
-                action: TransitionHitAction::Handle,
-            });
+        let (in_span, numerator, denom) = match side {
+            TransitionSide::Intro => (
+                x > edge_x + ITEM_RESIZE_HANDLE_WIDTH && x <= hx,
+                hx - x,
+                hx - edge_x,
+            ),
+            TransitionSide::Outro => (
+                x >= hx && x < edge_x - ITEM_RESIZE_HANDLE_WIDTH,
+                x - hx,
+                edge_x - hx,
+            ),
+        };
+        if in_span && local_y <= TRACK_HEIGHT * numerator / denom.max(f64::EPSILON) {
+            return Some(make(side, TransitionHitAction::Body));
         }
     }
-
-    if let Some(handle_x) = intro_x
-        && x > start_x + crate::ITEM_RESIZE_HANDLE_WIDTH
-        && x <= handle_x
-    {
-        let diagonal = TRACK_HEIGHT * (handle_x - x) / (handle_x - start_x).max(f64::EPSILON);
-        if local_y <= diagonal {
-            return Some(TransitionHit {
-                key,
-                side: crate::project::TransitionSide::Intro,
-                action: TransitionHitAction::Body,
-            });
+    if top_strip {
+        for &(side, edge_x, handle_x) in &sides {
+            if handle_x.is_none() && (x - edge_x).abs() <= TRANSITION_HANDLE_RADIUS {
+                return Some(make(side, TransitionHitAction::Create));
+            }
         }
-    }
-    if let Some(handle_x) = outro_x
-        && x >= handle_x
-        && x < end_x - crate::ITEM_RESIZE_HANDLE_WIDTH
-    {
-        let diagonal = TRACK_HEIGHT * (x - handle_x) / (end_x - handle_x).max(f64::EPSILON);
-        if local_y <= diagonal {
-            return Some(TransitionHit {
-                key,
-                side: crate::project::TransitionSide::Outro,
-                action: TransitionHitAction::Body,
-            });
-        }
-    }
-
-    if local_y <= TRANSITION_TOP_STRIP_HEIGHT
-        && intro.is_none()
-        && (x - start_x).abs() <= TRANSITION_HANDLE_RADIUS
-    {
-        return Some(TransitionHit {
-            key,
-            side: crate::project::TransitionSide::Intro,
-            action: TransitionHitAction::Create,
-        });
-    }
-    if local_y <= TRANSITION_TOP_STRIP_HEIGHT
-        && outro.is_none()
-        && (x - end_x).abs() <= TRANSITION_HANDLE_RADIUS
-    {
-        return Some(TransitionHit {
-            key,
-            side: crate::project::TransitionSide::Outro,
-            action: TransitionHitAction::Create,
-        });
     }
     None
 }
@@ -394,96 +316,43 @@ pub fn hit_clip_transition_at(
     x: f64,
     y: f64,
 ) -> Option<ClipTransitionHit> {
-    let content_y = y + view.scroll_y;
-    let key = if let Some(hit) = crate::folded_sequence::hit_projected_item(project, view, x, y) {
-        hit.key
-    } else {
-        let item = hit_item_at(project, view, x, y)?;
-        crate::selection_state::item_address(project, item)?
-    };
-    if key.kind() == crate::project::ItemKind::Caption {
-        return None;
-    }
-    let row = row_for_address(project, &key.track())?;
-    let local_y = content_y - row_y(row);
-    if !(0.0..=TRACK_HEIGHT).contains(&local_y) {
-        return None;
-    }
-    let top_strip = local_y <= TRANSITION_TOP_STRIP_HEIGHT;
-    let track = key.track();
-    let items = match project.track(&track)? {
-        crate::project::TrackRef::Video(track) => track
-            .items
-            .iter()
-            .map(|item| ClipItemInfo {
-                id: item.id,
-                start: item.start,
-                end: item.end,
-                intro_empty: item.transitions.intro.is_none(),
-                outro_empty: item.transitions.outro.is_none(),
-                to_next: item
-                    .transitions
-                    .to_next
-                    .as_ref()
-                    .map(|value| (value.target_item_id, value.duration)),
-            })
-            .collect::<Vec<_>>(),
-        crate::project::TrackRef::Audio(track) => track
-            .items
-            .iter()
-            .map(|item| ClipItemInfo {
-                id: item.id,
-                start: item.start,
-                end: item.end,
-                intro_empty: item.transitions.intro.is_none(),
-                outro_empty: item.transitions.outro.is_none(),
-                to_next: item
-                    .transitions
-                    .to_next
-                    .as_ref()
-                    .map(|value| (value.target_item_id, value.duration)),
-            })
-            .collect::<Vec<_>>(),
-        crate::project::TrackRef::Comment(_) => return None,
-        crate::project::TrackRef::Caption(_) => return None,
-    };
-    let index = items.iter().position(|item| item.id == key.item_id())?;
-    for outgoing_index in [index.checked_sub(1), Some(index)].into_iter().flatten() {
-        let Some(outgoing) = items.get(outgoing_index) else {
-            continue;
-        };
-        let Some(incoming) = items.get(outgoing_index + 1) else {
-            continue;
-        };
+    hit_clip_transition_for_target(project, view, x, y, &hit_target_at(project, view, x, y)?)
+}
+
+fn hit_clip_transition_for_target(
+    project: &Project,
+    view: TimelineViewState,
+    x: f64,
+    y: f64,
+    target: &HitTarget<'_>,
+) -> Option<ClipTransitionHit> {
+    let top_strip = transition_local_y(view, y, target)? <= TRANSITION_TOP_STRIP_HEIGHT;
+    let track = target.address.track();
+    let origin = view.timeline_x();
+    let pairs = adjacent_clip_pairs(project, target.key)?;
+    for (outgoing, incoming) in pairs.into_iter().flatten() {
         if outgoing.end != incoming.start {
             continue;
         }
         let outgoing_address = track.item(outgoing.id);
         let incoming_address = track.item(incoming.id);
-        let context = SequenceTimeline::for_item(project, &outgoing_address)?;
-        let (_, timeline_cut) = context.timeline_item_times(project, &outgoing_address)?;
-        let cut_x = timeline_x(view)
-            + (timeline_cut.as_secs_f64() - view.scroll_seconds) / view.seconds_per_pixel;
+        let cut_x = time_to_x(outgoing.end.as_secs_f64(), origin, view);
         let duration = outgoing
             .to_next
-            .filter(|(target, _)| *target == incoming.id)
-            .map(|(_, duration)| duration);
+            .filter(|(t, _)| *t == incoming.id)
+            .map(|(_, d)| d);
         if let Some(duration) = duration {
             let half = crate::math::clip_transition_half_duration(duration);
-            let start =
-                project.sequence_time_to_timeline(&track, outgoing.end.saturating_sub(half))?;
-            let end =
-                project.sequence_time_to_timeline(&track, incoming.start.saturating_add(half))?;
-            let start_x = timeline_x(view)
-                + (start.as_secs_f64() - view.scroll_seconds) / view.seconds_per_pixel;
-            let end_x = timeline_x(view)
-                + (end.as_secs_f64() - view.scroll_seconds) / view.seconds_per_pixel;
+            let start = outgoing.end.saturating_sub(half);
+            let end = incoming.start.saturating_add(half);
+            let start_x = time_to_x(start.as_secs_f64(), origin, view);
+            let end_x = time_to_x(end.as_secs_f64(), origin, view);
             let action = if top_strip && (x - start_x).abs() <= TRANSITION_HANDLE_RADIUS {
                 ClipTransitionHitAction::StartHandle
             } else if top_strip && (x - end_x).abs() <= TRANSITION_HANDLE_RADIUS {
                 ClipTransitionHitAction::EndHandle
-            } else if (x - cut_x).abs() <= crate::ITEM_RESIZE_HANDLE_WIDTH
-                || top_strip && x >= start_x && x <= end_x
+            } else if (x - cut_x).abs() <= ITEM_RESIZE_HANDLE_WIDTH
+                || (top_strip && x >= start_x && x <= end_x)
             {
                 ClipTransitionHitAction::CenterHandle
             } else if x >= start_x && x <= end_x {
@@ -519,17 +388,51 @@ pub fn hit_clip_transition_at(
 
 #[derive(Clone, Copy)]
 struct ClipItemInfo {
-    id: uuid::Uuid,
+    id: Uuid,
     start: Time,
     end: Time,
     intro_empty: bool,
     outro_empty: bool,
-    to_next: Option<(uuid::Uuid, Time)>,
+    to_next: Option<(Uuid, Time)>,
+}
+
+fn adjacent_clip_pairs(
+    project: &Project,
+    key: ItemKey,
+) -> Option<[Option<(ClipItemInfo, ClipItemInfo)>; 2]> {
+    macro_rules! pair_at {
+        ($items:expr) => {{
+            let idx = key.item_index;
+            let items = &$items;
+            let info = |i: usize| {
+                items.get(i).map(|item| ClipItemInfo {
+                    id: item.id,
+                    start: item.start,
+                    end: item.end,
+                    intro_empty: item.transitions.intro.is_none(),
+                    outro_empty: item.transitions.outro.is_none(),
+                    to_next: item
+                        .transitions
+                        .to_next
+                        .as_ref()
+                        .map(|t| (t.target_item_id, t.duration)),
+                })
+            };
+            let prev = idx.checked_sub(1).and_then(|p| info(p).zip(info(idx)));
+            let next = info(idx).zip(info(idx + 1));
+            Some([prev, next])
+        }};
+    }
+    match key.kind {
+        TrackKind::Video => pair_at!(project.video_tracks[key.track_index].items),
+        TrackKind::Audio => pair_at!(project.audio_tracks[key.track_index].items),
+        TrackKind::Comment | TrackKind::Caption => None,
+    }
 }
 
 pub fn transition_durations(
     project: &Project,
-    key: &crate::project::ItemAddress,
+    key: &ItemAddress,
 ) -> Option<(Option<Time>, Option<Time>)> {
     SequenceTimeline::for_item(project, key)?.timeline_transition_durations(project, key)
 }

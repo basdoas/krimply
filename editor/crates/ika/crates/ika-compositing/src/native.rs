@@ -1,14 +1,29 @@
 //! Reflected host inputs and layer selection for the native compositor.
 
-use crate::{ColorGradingGamut, ColorGradingTransfer, VideoSampleMethod};
 pub use crate::{Region, RetainedLayers};
 use panko::{LayerBlendMode, Mat3, Vec2};
 
 include!(concat!(env!("OUT_DIR"), "/abi.rs"));
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TransitionMask {
+    pub kind: VisualTransitionMaskKind,
+    pub visibility: f32,
+    pub angle_degrees: f32,
+    pub softness: f32,
+    pub center: panko::Vec2,
+    pub normalized_center: bool,
+    pub grain_size: u32,
+    pub line_variation: f32,
+    pub grid_direction: panko::Vec2,
+    pub grid_midpoint_radius: f32,
+    pub grid_shape: shrimply_project_types::GridShape,
+}
+
 /// A normal layer with no addressing, motion sampling, or crop effects.
 pub fn normal_texel_layer(p: &Nv12LayerParams) -> bool {
-    p.crop == [0.0; 4]
+    p.clipping_base == 0
+        && p.crop == [0.0; 4]
         && p.padding == [0.0; 4]
         && p.motion_sample_count == 0
         && p.motion_transform_count == 0

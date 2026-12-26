@@ -1,15 +1,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use cached::{Cached, stores::LruCache};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
-use ffmpeg::{ChannelLayout, codec, encoder, format, frame};
-use ffmpeg_next as ffmpeg;
-use shrimply_asset::{Asset, AssetSnapshot};
+use panko_core::time_from_sample_frame;
 use shrimply_project_document::project::Time;
 use shrimply_project_types::{
     DeviceFeatureDescriptor, DeviceFeatureKind, DeviceFeatureOption, DeviceFeatureValue,
@@ -17,32 +14,20 @@ use shrimply_project_types::{
 };
 use uuid::Uuid;
 
-pub const LIVE_MIC_GAIN_MIN_DB: f32 = -24.0;
-pub const LIVE_MIC_GAIN_MAX_DB: f32 = 24.0;
+use super::device::{connect_host, select_rate_config};
+use super::{AtomicF32, CHANNELS, codec, output::write_frame};
+
+const LIVE_MIC_GAIN_MIN_DB: f32 = -24.0;
+const LIVE_MIC_GAIN_MAX_DB: f32 = 24.0;
 const AGC_TARGET_DBFS: f32 = -18.0;
 const AGC_NOISE_FLOOR_DBFS: f32 = -55.0;
 const AGC_ATTACK_ALPHA: f32 = 0.25;
 const AGC_RELEASE_ALPHA: f32 = 0.06;
 const TELEMETRY_CHANGE_THRESHOLD_DB: f32 = 0.25;
+const RECORDING_OPUS_BIT_RATE: usize = 96_000;
 
-const CHANNELS: usize = 2;
-const OPUS_RATE: u32 = 48_000;
-const TTS_REFERENCE_RATE: u32 = 24_000;
-const TTS_REFERENCE_MAX_SECONDS: usize = 15;
-const TTS_REFERENCE_CACHE_ENTRIES: usize = 4;
-const WAV_HEADER_BYTES: usize = 44;
-const WAV_FORMAT_FLOAT: u16 = 3;
-const WAV_BITS_PER_SAMPLE: u16 = 32;
-
-static TTS_REFERENCE_WAV_CACHE: LazyLock<Mutex<LruCache<AssetSnapshot, Vec<u8>>>> =
-    LazyLock::new(|| {
-        Mutex::new(
-            LruCache::builder()
-                .max_size(TTS_REFERENCE_CACHE_ENTRIES)
-                .build()
-                .expect("valid TTS reference WAV cache size"),
-        )
-    });
+static LIVE_AUDIO_PEAKS: LazyLock<Mutex<HashMap<Uuid, f32>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub struct FinishedRecording {
     pub path: PathBuf,
@@ -55,24 +40,29 @@ pub struct MicRecordingSnapshot {
     pub sample_rate: u32,
 }
 
-pub fn input_devices() -> Result<Vec<(String, String)>, String> {
-    let host = super::host::connect()?;
-    let devices = host.input_devices().map_err(|error| error.to_string())?;
-    Ok(devices
-        .filter_map(|device| {
+fn named_input_devices(
+    host: &cpal::Host,
+) -> Result<impl Iterator<Item = (String, String, cpal::Device)>, String> {
+    Ok(host
+        .input_devices()
+        .map_err(|e| e.to_string())?
+        .filter_map(|d| {
             Some((
-                device.id().ok()?.to_string(),
-                device.description().ok()?.name().into(),
+                d.id().ok()?.to_string(),
+                d.description().ok()?.name().to_owned(),
+                d,
             ))
-        })
+        }))
+}
+
+pub fn input_devices() -> Result<Vec<(String, String)>, String> {
+    Ok(named_input_devices(&connect_host()?)?
+        .map(|(id, name, _)| (id, name))
         .collect())
 }
 
-static LIVE_AUDIO_PEAKS: LazyLock<Mutex<HashMap<Uuid, f32>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 pub fn set_live_audio_peak_db(item_id: Uuid, peak_db: f32) {
-    if let Ok(mut peaks) = LIVE_AUDIO_PEAKS.lock() {
+    if let Ok(mut peaks) = LIVE_AUDIO_PEAKS.try_lock() {
         peaks.insert(item_id, peak_db);
     }
 }
@@ -87,20 +77,39 @@ pub fn clear_live_audio_peak(item_id: Uuid) {
     }
 }
 
+fn feature(
+    id: &str,
+    label: &str,
+    kind: DeviceFeatureKind,
+    current: Option<DeviceFeatureValue>,
+) -> DeviceFeatureDescriptor {
+    DeviceFeatureDescriptor {
+        id: id.into(),
+        label: label.into(),
+        kind,
+        current,
+        keyframeable: false,
+        auto_feature_id: None,
+        read_only: false,
+    }
+}
+
 fn probe_device_features(device: &cpal::Device) -> Vec<DeviceFeatureDescriptor> {
     let Ok(default) = device.default_input_config() else {
         return Vec::new();
     };
     let mut rates = vec![default.sample_rate()];
     if let Ok(configs) = device.supported_input_configs() {
-        for range in configs.filter(|range| {
-            range.channels() == default.channels()
-                && range.sample_format() == default.sample_format()
+        for range in configs.filter(|r| {
+            r.channels() == default.channels() && r.sample_format() == default.sample_format()
         }) {
-            rates.extend([range.min_sample_rate(), range.max_sample_rate()]);
-            rates.extend([44_100, 48_000, 96_000].into_iter().filter(|&rate| {
-                (range.min_sample_rate()..=range.max_sample_rate()).contains(&rate)
-            }));
+            let (min, max) = (range.min_sample_rate(), range.max_sample_rate());
+            rates.extend([min, max]);
+            rates.extend(
+                [44_100, 48_000, 96_000]
+                    .into_iter()
+                    .filter(|r| (min..=max).contains(r)),
+            );
         }
     }
     rates.sort_unstable();
@@ -111,120 +120,100 @@ fn probe_device_features(device: &cpal::Device) -> Vec<DeviceFeatureDescriptor> 
         DeviceFeatureOption::new("mono_mix", "Mono (Mix)"),
     ];
     if default.channels() >= 2 {
-        channel_options.push(DeviceFeatureOption::new("mono_left", "Mono (Left)"));
-        channel_options.push(DeviceFeatureOption::new("mono_right", "Mono (Right)"));
-        channel_options.push(DeviceFeatureOption::new("stereo", "Stereo"));
+        channel_options.extend([
+            DeviceFeatureOption::new("mono_left", "Mono (Left)"),
+            DeviceFeatureOption::new("mono_right", "Mono (Right)"),
+            DeviceFeatureOption::new("stereo", "Stereo"),
+        ]);
     }
+    let rate_options = std::iter::once(DeviceFeatureOption::new("", "Device Default"))
+        .chain(
+            rates
+                .into_iter()
+                .map(|r| DeviceFeatureOption::new(r.to_string(), format!("{r} Hz"))),
+        )
+        .collect();
 
-    let mut rate_options = vec![DeviceFeatureOption::new("", "Device Default")];
-    for rate in rates {
-        rate_options.push(DeviceFeatureOption::new(
-            rate.to_string(),
-            format!("{rate} Hz"),
-        ));
-    }
+    let choice = |id, label, options, default: String| {
+        feature(
+            id,
+            label,
+            DeviceFeatureKind::Choice {
+                options,
+                default: default.clone(),
+            },
+            Some(DeviceFeatureValue::Choice(default)),
+        )
+    };
+    let mut gain = feature(
+        "gain_db",
+        "Gain",
+        DeviceFeatureKind::Float {
+            min: f64::from(LIVE_MIC_GAIN_MIN_DB),
+            max: f64::from(LIVE_MIC_GAIN_MAX_DB),
+            step: 0.5,
+            default: 0.0,
+            unit: Some("dB".into()),
+        },
+        Some(DeviceFeatureValue::Float(0.0)),
+    );
+    gain.keyframeable = true;
+    gain.auto_feature_id = Some("auto_gain".into());
+
+    let mut level = feature(
+        "input_level_db",
+        "Input Level",
+        DeviceFeatureKind::Float {
+            min: -96.0,
+            max: 0.0,
+            step: 0.1,
+            default: -96.0,
+            unit: Some("dBFS".into()),
+        },
+        Some(DeviceFeatureValue::Float(-96.0)),
+    );
+    level.keyframeable = true;
+    level.read_only = true;
 
     vec![
-        DeviceFeatureDescriptor {
-            id: "auto_gain".into(),
-            label: "Shrimply Automatic Gain".into(),
-            kind: DeviceFeatureKind::Bool { default: false },
-            current: None,
-            keyframeable: false,
-            auto_feature_id: None,
-            read_only: false,
-        },
-        DeviceFeatureDescriptor {
-            id: "gain_db".into(),
-            label: "Gain".into(),
-            kind: DeviceFeatureKind::Float {
-                min: f64::from(LIVE_MIC_GAIN_MIN_DB),
-                max: f64::from(LIVE_MIC_GAIN_MAX_DB),
-                step: 0.5,
-                default: 0.0,
-                unit: Some("dB".into()),
-            },
-            current: Some(DeviceFeatureValue::Float(0.0)),
-            keyframeable: true,
-            auto_feature_id: Some("auto_gain".into()),
-            read_only: false,
-        },
-        DeviceFeatureDescriptor {
-            id: "channel_mode".into(),
-            label: "Channels".into(),
-            kind: DeviceFeatureKind::Choice {
-                options: channel_options,
-                default: "auto".into(),
-            },
-            current: Some(DeviceFeatureValue::Choice("auto".into())),
-            keyframeable: false,
-            auto_feature_id: None,
-            read_only: false,
-        },
-        DeviceFeatureDescriptor {
-            id: "sample_rate".into(),
-            label: "Sample Rate".into(),
-            kind: DeviceFeatureKind::Choice {
-                options: rate_options,
-                default: String::new(),
-            },
-            current: Some(DeviceFeatureValue::Choice(String::new())),
-            keyframeable: false,
-            auto_feature_id: None,
-            read_only: false,
-        },
-        DeviceFeatureDescriptor {
-            id: "input_level_db".into(),
-            label: "Input Level".into(),
-            kind: DeviceFeatureKind::Float {
-                min: -96.0,
-                max: 0.0,
-                step: 0.1,
-                default: -96.0,
-                unit: Some("dBFS".into()),
-            },
-            current: Some(DeviceFeatureValue::Float(-96.0)),
-            keyframeable: true,
-            auto_feature_id: None,
-            read_only: true,
-        },
+        feature(
+            "auto_gain",
+            "Shrimply Automatic Gain",
+            DeviceFeatureKind::Bool { default: false },
+            None,
+        ),
+        gain,
+        choice("channel_mode", "Channels", channel_options, "auto".into()),
+        choice("sample_rate", "Sample Rate", rate_options, String::new()),
+        level,
     ]
 }
 
 pub fn local_audio_devices() -> Vec<LiveDeviceDescriptor> {
-    let Ok(host) = super::host::connect() else {
+    let Ok(host) = connect_host() else {
         return Vec::new();
+    };
+    let describe = |id: String, name: String, device: &cpal::Device| LiveDeviceDescriptor {
+        id,
+        name,
+        features: probe_device_features(device),
+        media: LiveMediaKind::Audio,
+        device_type: "cpal_microphone".into(),
     };
     let default = host
         .default_input_device()
-        .map(|device| LiveDeviceDescriptor {
-            id: String::new(),
-            name: "Default Audio Input".into(),
-            features: probe_device_features(&device),
-            media: LiveMediaKind::Audio,
-            device_type: "cpal_microphone".into(),
-        });
-    let devices = host.input_devices().into_iter().flatten();
-    default
+        .map(|d| describe(String::new(), "Default Audio Input".into(), &d));
+    let devices = named_input_devices(&host)
         .into_iter()
-        .chain(devices.filter_map(|device| {
-            Some(LiveDeviceDescriptor {
-                id: device.id().ok()?.to_string(),
-                name: device.description().ok()?.name().to_owned(),
-                features: probe_device_features(&device),
-                media: LiveMediaKind::Audio,
-                device_type: "cpal_microphone".into(),
-            })
-        }))
-        .collect()
+        .flatten()
+        .map(|(id, name, d)| describe(id, name, &d));
+    default.into_iter().chain(devices).collect()
 }
 
 fn resolve_input_device(host: &cpal::Host, source: Option<&str>) -> Result<cpal::Device, String> {
     match source {
         Some(source) if !source.is_empty() => {
-            let id = source
-                .parse()
-                .map_err(|error: cpal::Error| error.to_string())?;
+            let id = source.parse().map_err(|e: cpal::Error| e.to_string())?;
             host.device_by_id(&id)
                 .ok_or_else(|| "The selected audio input is unavailable".to_string())
         }
@@ -234,13 +223,36 @@ fn resolve_input_device(host: &cpal::Host, source: Option<&str>) -> Result<cpal:
     }
 }
 
-fn encode_channel_mode(mode: &str) -> u8 {
-    match mode {
-        "mono_mix" => 1,
-        "mono_left" => 2,
-        "mono_right" => 3,
-        "stereo" => 4,
-        _ => 0,
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ChannelMode {
+    #[default]
+    Auto = 0,
+    MonoMix = 1,
+    MonoLeft = 2,
+    MonoRight = 3,
+    Stereo = 4,
+}
+
+impl ChannelMode {
+    fn parse(mode: &str) -> Self {
+        match mode {
+            "mono_mix" => Self::MonoMix,
+            "mono_left" => Self::MonoLeft,
+            "mono_right" => Self::MonoRight,
+            "stereo" => Self::Stereo,
+            _ => Self::Auto,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::MonoMix,
+            2 => Self::MonoLeft,
+            3 => Self::MonoRight,
+            4 => Self::Stereo,
+            _ => Self::Auto,
+        }
     }
 }
 
@@ -264,34 +276,21 @@ impl LiveMicTelemetryRecorder {
         if !force && frame_index < self.next_sample_frame {
             return;
         }
-        let step = u64::from((sample_rate / 10).max(1));
-        self.next_sample_frame = frame_index.saturating_add(step);
-        let time = Time::from_fraction(
-            i64::try_from(frame_index).unwrap_or(i64::MAX),
-            i64::from(sample_rate.max(1)),
-        );
-        if force
-            || self
-                .last_gain_db
-                .is_none_or(|prev| (gain_db - prev).abs() >= TELEMETRY_CHANGE_THRESHOLD_DB)
-        {
-            self.last_gain_db = Some(gain_db);
-            self.log
-                .entry("gain_db".into())
-                .or_default()
-                .push((time, DeviceFeatureValue::Float(f64::from(gain_db))));
-        }
-        if force
-            || self
-                .last_level_db
-                .is_none_or(|prev| (level_db - prev).abs() >= TELEMETRY_CHANGE_THRESHOLD_DB)
-        {
-            self.last_level_db = Some(level_db);
-            self.log
-                .entry("input_level_db".into())
-                .or_default()
-                .push((time, DeviceFeatureValue::Float(f64::from(level_db))));
-        }
+        self.next_sample_frame = frame_index.saturating_add(u64::from((sample_rate / 10).max(1)));
+        let time = time_from_sample_frame(frame_index.min(i64::MAX as u64), sample_rate.max(1));
+        let mut record_metric = |last: &mut Option<f32>, key: &str, value: f32| {
+            if force
+                || last.is_none_or(|prev| (value - prev).abs() >= TELEMETRY_CHANGE_THRESHOLD_DB)
+            {
+                *last = Some(value);
+                self.log
+                    .entry(key.into())
+                    .or_default()
+                    .push((time, DeviceFeatureValue::Float(f64::from(value))));
+            }
+        };
+        record_metric(&mut self.last_gain_db, "gain_db", gain_db);
+        record_metric(&mut self.last_level_db, "input_level_db", level_db);
     }
 }
 
@@ -300,7 +299,7 @@ pub struct LiveMicConfig {
     sample_rate: Option<u32>,
     auto_gain: bool,
     gain_db: Option<f32>,
-    channel_mode: u8,
+    channel_mode: ChannelMode,
 }
 
 impl LiveMicConfig {
@@ -309,7 +308,7 @@ impl LiveMicConfig {
             sample_rate: features
                 .get("sample_rate")
                 .and_then(DeviceFeatureValue::as_str)
-                .and_then(|rate| rate.parse().ok()),
+                .and_then(|r| r.parse().ok()),
             auto_gain: features
                 .get("auto_gain")
                 .and_then(DeviceFeatureValue::as_bool)
@@ -318,7 +317,7 @@ impl LiveMicConfig {
             channel_mode: features
                 .get("channel_mode")
                 .and_then(DeviceFeatureValue::as_str)
-                .map_or(0, encode_channel_mode),
+                .map_or(ChannelMode::Auto, ChannelMode::parse),
         }
     }
 
@@ -341,9 +340,9 @@ struct LiveMicShared {
     monitor: AtomicBool,
     auto_gain: AtomicBool,
     manual_gain_active: AtomicBool,
-    manual_gain_db_bits: AtomicU32,
-    effective_gain_db_bits: AtomicU32,
-    input_level_db_bits: AtomicU32,
+    manual_gain_db: AtomicF32,
+    effective_gain_db: AtomicF32,
+    input_level_db: AtomicF32,
     channel_mode: AtomicU8,
     capture: Mutex<Option<LiveMicCapture>>,
     monitor_ring: Mutex<VecDeque<f32>>,
@@ -363,35 +362,21 @@ impl LiveMicSession {
         source: Option<&str>,
         config: &LiveMicConfig,
     ) -> Result<Self, String> {
-        let LiveMicConfig {
-            sample_rate: requested_sample_rate,
-            auto_gain,
-            gain_db: manual_gain_db,
-            channel_mode,
-        } = *config;
-        let host = super::host::connect()?;
+        let host = connect_host()?;
         let device = resolve_input_device(&host, source)?;
-        let default_config = device
-            .default_input_config()
-            .map_err(|error| error.to_string())?;
-        let mut config = default_config.config();
-        if let Some(rate) = requested_sample_rate
-            && device
-                .supported_input_configs()
-                .ok()
-                .is_some_and(|mut cfgs| {
-                    cfgs.any(|r| {
-                        r.channels() == default_config.channels()
-                            && r.sample_format() == default_config.sample_format()
-                            && (r.min_sample_rate()..=r.max_sample_rate()).contains(&rate)
-                    })
-                })
-        {
-            config.sample_rate = rate;
-        }
-        let input_channels = config.channels as usize;
-        let sample_rate = config.sample_rate;
-        let initial_gain_db = manual_gain_db
+        let default_config = device.default_input_config().map_err(|e| e.to_string())?;
+        let selected = match config.sample_rate {
+            Some(rate) => select_rate_config(
+                default_config,
+                device.supported_input_configs().into_iter().flatten(),
+                rate,
+            ),
+            None => default_config,
+        };
+        let stream_cfg = selected.config();
+        let sample_rate = stream_cfg.sample_rate;
+        let initial_gain_db = config
+            .gain_db
             .unwrap_or(0.0)
             .clamp(LIVE_MIC_GAIN_MIN_DB, LIVE_MIC_GAIN_MAX_DB);
         let shared = Arc::new(LiveMicShared {
@@ -400,23 +385,23 @@ impl LiveMicSession {
             input_failed: AtomicBool::new(false),
             recording: AtomicBool::new(false),
             monitor: AtomicBool::new(false),
-            auto_gain: AtomicBool::new(auto_gain),
-            manual_gain_active: AtomicBool::new(manual_gain_db.is_some()),
-            manual_gain_db_bits: AtomicU32::new(initial_gain_db.to_bits()),
-            effective_gain_db_bits: AtomicU32::new(initial_gain_db.to_bits()),
-            input_level_db_bits: AtomicU32::new((-96.0_f32).to_bits()),
-            channel_mode: AtomicU8::new(channel_mode),
+            auto_gain: AtomicBool::new(config.auto_gain),
+            manual_gain_active: AtomicBool::new(config.gain_db.is_some()),
+            manual_gain_db: AtomicF32::new(initial_gain_db),
+            effective_gain_db: AtomicF32::new(initial_gain_db),
+            input_level_db: AtomicF32::new(-96.0),
+            channel_mode: AtomicU8::new(config.channel_mode as u8),
             capture: Mutex::new(None),
             monitor_ring: Mutex::new(VecDeque::with_capacity(sample_rate as usize / 2 * CHANNELS)),
         });
         let input_stream = build_live_input_stream(
             &device,
-            &config,
-            default_config.sample_format(),
-            input_channels,
+            &stream_cfg,
+            selected.sample_format(),
+            stream_cfg.channels as usize,
             shared.clone(),
         )?;
-        input_stream.play().map_err(|error| error.to_string())?;
+        input_stream.play().map_err(|e| e.to_string())?;
         Ok(Self {
             item_id,
             _input_stream: input_stream,
@@ -427,38 +412,25 @@ impl LiveMicSession {
     }
 
     pub fn apply_config(&self, config: &LiveMicConfig) {
-        self.set_auto_gain(config.auto_gain);
-        self.set_manual_gain_db(config.gain_db);
+        self.shared
+            .auto_gain
+            .store(config.auto_gain, Ordering::Relaxed);
+        if let Some(db) = config.gain_db {
+            self.shared.manual_gain_db.store(
+                db.clamp(LIVE_MIC_GAIN_MIN_DB, LIVE_MIC_GAIN_MAX_DB),
+                Ordering::Relaxed,
+            );
+        }
+        self.shared
+            .manual_gain_active
+            .store(config.gain_db.is_some(), Ordering::Release);
         self.shared
             .channel_mode
-            .store(config.channel_mode, Ordering::Relaxed);
+            .store(config.channel_mode as u8, Ordering::Relaxed);
     }
 
     pub fn input_failed(&self) -> bool {
         self.shared.input_failed.load(Ordering::Acquire)
-    }
-
-    fn set_auto_gain(&self, enabled: bool) {
-        self.shared.auto_gain.store(enabled, Ordering::Relaxed);
-    }
-
-    fn set_manual_gain_db(&self, gain_db: Option<f32>) {
-        match gain_db {
-            Some(db) => {
-                let clamped = db.clamp(LIVE_MIC_GAIN_MIN_DB, LIVE_MIC_GAIN_MAX_DB);
-                self.shared
-                    .manual_gain_db_bits
-                    .store(clamped.to_bits(), Ordering::Relaxed);
-                self.shared
-                    .manual_gain_active
-                    .store(true, Ordering::Release);
-            }
-            None => {
-                self.shared
-                    .manual_gain_active
-                    .store(false, Ordering::Release);
-            }
-        }
     }
 
     pub fn set_monitor(&self, enabled: bool) {
@@ -466,7 +438,7 @@ impl LiveMicSession {
             && self
                 .monitor_stream
                 .get_or_init(|| {
-                    let host = super::host::connect().ok()?;
+                    let host = connect_host().ok()?;
                     build_monitor_output_stream(&host, self.shared.clone()).ok()
                 })
                 .is_some();
@@ -477,18 +449,18 @@ impl LiveMicSession {
     }
 
     pub fn current_telemetry(&self) -> LiveTelemetryMap {
-        let mut map = LiveTelemetryMap::new();
-        let gain_db = f32::from_bits(self.shared.effective_gain_db_bits.load(Ordering::Relaxed));
-        let level_db = f32::from_bits(self.shared.input_level_db_bits.load(Ordering::Relaxed));
-        map.insert(
-            "gain_db".into(),
-            DeviceFeatureValue::Float(f64::from(gain_db)),
-        );
-        map.insert(
-            "input_level_db".into(),
-            DeviceFeatureValue::Float(f64::from(level_db)),
-        );
-        map
+        let gain_db = self.shared.effective_gain_db.load(Ordering::Relaxed);
+        let level_db = self.shared.input_level_db.load(Ordering::Relaxed);
+        LiveTelemetryMap::from([
+            (
+                "gain_db".into(),
+                DeviceFeatureValue::Float(f64::from(gain_db)),
+            ),
+            (
+                "input_level_db".into(),
+                DeviceFeatureValue::Float(f64::from(level_db)),
+            ),
+        ])
     }
 
     pub fn begin_recording(&self) {
@@ -507,25 +479,30 @@ impl LiveMicSession {
             .map_err(|_| "Live microphone buffer died".to_string())?
             .take()
             .ok_or("No active microphone recording")?;
-        let samples = capture.samples;
-        let recorded_telemetry = capture.telemetry.log;
-        let frames = samples.len() / CHANNELS;
-        if samples.len() < CHANNELS {
+        if capture.samples.len() < CHANNELS {
             return Err("Recording captured no audio".to_string());
         }
-        let directory = shrimply_path_core::recording_directory()?;
-        let path = directory.join(format!("{}.opus", Uuid::new_v4()));
-        publish_opus(&path, |staged| {
-            write_opus(staged, &samples, self.sample_rate)
+        let frames = u64::try_from(
+            i64::try_from(capture.samples.len() / CHANNELS)
+                .map_err(|_| "Recorded audio is too long".to_string())?,
+        )
+        .expect("non-negative frame count");
+        let path =
+            shrimply_path_core::recording_directory()?.join(format!("{}.opus", Uuid::new_v4()));
+        codec::stage_opus_file(&path, true, |staged| {
+            codec::encode_audio(
+                staged,
+                &capture.samples,
+                self.sample_rate,
+                codec::EncodeCodec::Opus {
+                    bit_rate: RECORDING_OPUS_BIT_RATE,
+                },
+            )
         })?;
-        let duration = Time::from_fraction(
-            i64::try_from(frames).map_err(|_| "Recorded audio is too long".to_string())?,
-            i64::from(self.sample_rate.max(1)),
-        );
         Ok(FinishedRecording {
             path,
-            duration,
-            recorded_telemetry,
+            duration: time_from_sample_frame(frames, self.sample_rate.max(1)),
+            recorded_telemetry: capture.telemetry.log,
         })
     }
 
@@ -534,11 +511,8 @@ impl LiveMicSession {
             .shared
             .capture
             .lock()
-            .map(|capture| {
-                capture
-                    .as_ref()
-                    .map_or_else(Vec::new, |capture| capture.samples.clone())
-            })
+            .ok()
+            .and_then(|c| c.as_ref().map(|c| c.samples.clone()))
             .unwrap_or_default();
         MicRecordingSnapshot {
             samples,
@@ -562,42 +536,42 @@ fn build_monitor_output_stream(
     let device = host
         .default_output_device()
         .ok_or("No default output device")?;
-    let output_config = device
-        .default_output_config()
-        .map_err(|error| error.to_string())?;
-    let config = output_config.config();
-    let channels = config.channels as usize;
-    let stream = device
-        .build_output_stream(
-            config,
-            move |out: &mut [f32], _| {
-                if !shared.monitor.load(Ordering::Relaxed) {
-                    out.fill(0.0);
-                    return;
-                }
-                let Ok(mut ring) = shared.monitor_ring.lock() else {
-                    out.fill(0.0);
-                    return;
-                };
-                for frame in out.chunks_mut(channels.max(1)) {
-                    let left = ring.pop_front().unwrap_or(0.0);
-                    let right = ring.pop_front().unwrap_or(left);
-                    if let Some(slot) = frame.first_mut() {
-                        *slot = left;
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+    let config = supported.config();
+    let channels = (config.channels as usize).max(1);
+    macro_rules! build_mon {
+        ($ty:ty) => {
+            device.build_output_stream(
+                config,
+                move |out: &mut [$ty], _| {
+                    let silence = <$ty>::from_sample(0.0_f32);
+                    if !shared.monitor.load(Ordering::Relaxed) {
+                        out.fill(silence);
+                        return;
                     }
-                    if let Some(slot) = frame.get_mut(1) {
-                        *slot = right;
+                    let Ok(mut ring) = shared.monitor_ring.try_lock() else {
+                        out.fill(silence);
+                        return;
+                    };
+                    for frame in out.chunks_mut(channels) {
+                        let left = ring.pop_front().unwrap_or(0.0);
+                        let right = ring.pop_front().unwrap_or(left);
+                        write_frame(frame, left, right);
                     }
-                    for slot in frame.iter_mut().skip(2) {
-                        *slot = 0.0;
-                    }
-                }
-            },
-            |error| tracing::debug!("Live mic monitor stream error: {error}"),
-            None,
-        )
-        .map_err(|error| error.to_string())?;
-    stream.play().map_err(|error| error.to_string())?;
+                },
+                |error| tracing::debug!("Live mic monitor stream error: {error}"),
+                None,
+            )
+        };
+    }
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::F32 => build_mon!(f32),
+        cpal::SampleFormat::I16 => build_mon!(i16),
+        cpal::SampleFormat::U16 => build_mon!(u16),
+        other => return Err(format!("Unsupported audio monitor sample format {other:?}")),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
 }
 
@@ -608,41 +582,107 @@ fn build_live_input_stream(
     input_channels: usize,
     shared: Arc<LiveMicShared>,
 ) -> Result<cpal::Stream, String> {
-    match sample_format {
-        cpal::SampleFormat::F32 => {
-            build_typed_live_input_stream::<f32>(device, config, input_channels, shared)
+    macro_rules! dispatch {
+        ($($fmt:ident => $ty:ty),+ $(,)?) => {
+            match sample_format {
+                $(cpal::SampleFormat::$fmt => build_typed_live_input_stream::<$ty>(device, config, input_channels, shared),)+
+                other => Err(format!("Unsupported audio input sample format {other:?}")),
+            }
+        };
+    }
+    dispatch!(
+        F32 => f32, F64 => f64, I16 => i16, I24 => cpal::I24, I32 => i32,
+        U16 => u16, I8 => i8, I64 => i64, U8 => u8, U32 => u32, U64 => u64,
+    )
+}
+
+#[inline]
+fn amplitude_to_dbfs(amp: f32) -> f32 {
+    if amp > 1e-6 {
+        20.0 * amp.log10()
+    } else {
+        -96.0
+    }
+}
+
+fn process_live_input(shared: &LiveMicShared, agc_gain_db: &mut f32, buf: &mut [f32]) {
+    const MAX_MONITOR_SAMPLES: usize = 48_000;
+    let mode = ChannelMode::from_u8(shared.channel_mode.load(Ordering::Relaxed));
+    let record = shared.recording.load(Ordering::Acquire);
+    let monitor = shared.monitor.load(Ordering::Relaxed);
+    let effective_gain_db = if shared.manual_gain_active.load(Ordering::Acquire) {
+        *agc_gain_db = shared.manual_gain_db.load(Ordering::Relaxed);
+        *agc_gain_db
+    } else if shared.auto_gain.load(Ordering::Relaxed) {
+        if !buf.is_empty() {
+            let sum_sq: f64 = buf.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            let rms_db = amplitude_to_dbfs((sum_sq / buf.len() as f64).sqrt() as f32);
+            if rms_db > AGC_NOISE_FLOOR_DBFS {
+                let target =
+                    (AGC_TARGET_DBFS - rms_db).clamp(LIVE_MIC_GAIN_MIN_DB, LIVE_MIC_GAIN_MAX_DB);
+                let alpha = if target < *agc_gain_db {
+                    AGC_ATTACK_ALPHA
+                } else {
+                    AGC_RELEASE_ALPHA
+                };
+                *agc_gain_db += (target - *agc_gain_db) * alpha;
+            }
         }
-        cpal::SampleFormat::F64 => {
-            build_typed_live_input_stream::<f64>(device, config, input_channels, shared)
-        }
-        cpal::SampleFormat::I16 => {
-            build_typed_live_input_stream::<i16>(device, config, input_channels, shared)
-        }
-        cpal::SampleFormat::I24 => {
-            build_typed_live_input_stream::<cpal::I24>(device, config, input_channels, shared)
-        }
-        cpal::SampleFormat::I32 => {
-            build_typed_live_input_stream::<i32>(device, config, input_channels, shared)
-        }
-        cpal::SampleFormat::U16 => {
-            build_typed_live_input_stream::<u16>(device, config, input_channels, shared)
-        }
-        cpal::SampleFormat::I8 => {
-            build_typed_live_input_stream::<i8>(device, config, input_channels, shared)
-        }
-        cpal::SampleFormat::I64 => {
-            build_typed_live_input_stream::<i64>(device, config, input_channels, shared)
-        }
-        cpal::SampleFormat::U8 => {
-            build_typed_live_input_stream::<u8>(device, config, input_channels, shared)
-        }
-        cpal::SampleFormat::U32 => {
-            build_typed_live_input_stream::<u32>(device, config, input_channels, shared)
-        }
-        cpal::SampleFormat::U64 => {
-            build_typed_live_input_stream::<u64>(device, config, input_channels, shared)
-        }
-        other => Err(format!("Unsupported audio input sample format {other:?}")),
+        agc_gain_db.clamp(LIVE_MIC_GAIN_MIN_DB, LIVE_MIC_GAIN_MAX_DB)
+    } else {
+        *agc_gain_db = 0.0;
+        0.0
+    };
+    shared
+        .effective_gain_db
+        .store(effective_gain_db, Ordering::Relaxed);
+    let gain = super::mixer::db_gain(effective_gain_db);
+
+    let mut peak = 0.0_f32;
+    for ch in buf.as_chunks_mut::<CHANNELS>().0 {
+        let (l, r) = match mode {
+            ChannelMode::MonoMix => {
+                let m = (ch[0] + ch[1]) * 0.5;
+                (m, m)
+            }
+            ChannelMode::MonoLeft => (ch[0], ch[0]),
+            ChannelMode::MonoRight => (ch[1], ch[1]),
+            ChannelMode::Auto | ChannelMode::Stereo => (ch[0], ch[1]),
+        };
+        ch[0] = (l * gain).clamp(-1.0, 1.0);
+        ch[1] = (r * gain).clamp(-1.0, 1.0);
+        peak = peak.max(ch[0].abs()).max(ch[1].abs());
+    }
+    let peak_db = amplitude_to_dbfs(peak);
+    shared.input_level_db.store(peak_db, Ordering::Relaxed);
+    set_live_audio_peak_db(shared.item_id, peak_db);
+    if record
+        && !buf.is_empty()
+        && let Ok(mut capture) = shared.capture.lock()
+        && let Some(capture) = capture.as_mut()
+    {
+        let frame = (capture.samples.len() / CHANNELS) as u64;
+        capture.telemetry.record(
+            frame,
+            shared.sample_rate,
+            effective_gain_db,
+            peak_db,
+            frame == 0,
+        );
+        capture.samples.extend_from_slice(buf);
+    }
+    if monitor
+        && !buf.is_empty()
+        && let Ok(mut ring) = shared.monitor_ring.try_lock()
+    {
+        let keep = &buf[buf.len().saturating_sub(MAX_MONITOR_SAMPLES)..];
+        let overflow = ring
+            .len()
+            .saturating_add(keep.len())
+            .saturating_sub(MAX_MONITOR_SAMPLES);
+        let drop_len = overflow.min(ring.len());
+        ring.drain(..drop_len);
+        ring.extend(keep.iter().copied());
     }
 }
 
@@ -657,8 +697,8 @@ where
     f32: FromSample<T>,
 {
     let error_state = Arc::clone(&shared);
-    const MAX_MONITOR_SAMPLES: usize = 48_000;
     let mut agc_gain_db = 0.0_f32;
+    let mut buf = Vec::new();
     device
         .build_input_stream(
             *config,
@@ -666,119 +706,13 @@ where
                 if input_channels == 0 {
                     return;
                 }
-                let mode = shared.channel_mode.load(Ordering::Relaxed);
-                let record = shared.recording.load(Ordering::Acquire);
-                let monitor = shared.monitor.load(Ordering::Relaxed);
-
-                // Compute pre-gain RMS so Automatic Gain Control tracks actual room/mic level.
-                let mut sum_sq = 0.0_f64;
-                let mut raw_frames = 0_usize;
+                buf.clear();
                 for frame in data.chunks(input_channels) {
-                    let raw_l: f32 = frame.first().copied().map(Sample::to_sample).unwrap_or(0.0);
-                    let raw_r: f32 = frame
-                        .get(1)
-                        .copied()
-                        .map(Sample::to_sample)
-                        .unwrap_or(raw_l);
-                    sum_sq +=
-                        f64::from(raw_l) * f64::from(raw_l) + f64::from(raw_r) * f64::from(raw_r);
-                    raw_frames += 1;
+                    let l: f32 = frame.first().copied().map(Sample::to_sample).unwrap_or(0.0);
+                    let r: f32 = frame.get(1).copied().map(Sample::to_sample).unwrap_or(l);
+                    buf.extend([l, r]);
                 }
-                let effective_gain_db = if shared.manual_gain_active.load(Ordering::Acquire) {
-                    let manual = f32::from_bits(shared.manual_gain_db_bits.load(Ordering::Relaxed));
-                    agc_gain_db = manual;
-                    manual
-                } else if shared.auto_gain.load(Ordering::Relaxed) {
-                    if raw_frames > 0 {
-                        let rms = (sum_sq / (raw_frames * 2) as f64).sqrt() as f32;
-                        let rms_db = if rms > 1e-6 {
-                            20.0 * rms.log10()
-                        } else {
-                            -96.0
-                        };
-                        if rms_db > AGC_NOISE_FLOOR_DBFS {
-                            let target_gain = (AGC_TARGET_DBFS - rms_db)
-                                .clamp(LIVE_MIC_GAIN_MIN_DB, LIVE_MIC_GAIN_MAX_DB);
-                            let alpha = if target_gain < agc_gain_db {
-                                AGC_ATTACK_ALPHA
-                            } else {
-                                AGC_RELEASE_ALPHA
-                            };
-                            agc_gain_db += (target_gain - agc_gain_db) * alpha;
-                        }
-                    }
-                    agc_gain_db.clamp(LIVE_MIC_GAIN_MIN_DB, LIVE_MIC_GAIN_MAX_DB)
-                } else {
-                    agc_gain_db = 0.0;
-                    0.0
-                };
-                shared
-                    .effective_gain_db_bits
-                    .store(effective_gain_db.to_bits(), Ordering::Relaxed);
-                let gain = super::effects::db_gain(effective_gain_db);
-
-                let mut peak = 0.0_f32;
-                let mut buf = if record || monitor {
-                    Vec::with_capacity(data.len() / input_channels * CHANNELS)
-                } else {
-                    Vec::new()
-                };
-                for frame in data.chunks(input_channels) {
-                    let raw_l: f32 = frame.first().copied().map(Sample::to_sample).unwrap_or(0.0);
-                    let raw_r: f32 = frame
-                        .get(1)
-                        .copied()
-                        .map(Sample::to_sample)
-                        .unwrap_or(raw_l);
-                    let (l, r) = match mode {
-                        1 => {
-                            let m = (raw_l + raw_r) * 0.5;
-                            (m, m)
-                        }
-                        2 => (raw_l, raw_l),
-                        3 => (raw_r, raw_r),
-                        _ => (raw_l, raw_r),
-                    };
-                    let l = (l * gain).clamp(-1.0, 1.0);
-                    let r = (r * gain).clamp(-1.0, 1.0);
-                    peak = peak.max(l.abs()).max(r.abs());
-                    if record || monitor {
-                        buf.push(l);
-                        buf.push(r);
-                    }
-                }
-                let peak_db = if peak > 1e-6 {
-                    20.0 * peak.log10()
-                } else {
-                    -96.0
-                };
-                shared
-                    .input_level_db_bits
-                    .store(peak_db.to_bits(), Ordering::Relaxed);
-                set_live_audio_peak_db(shared.item_id, peak_db);
-                if record
-                    && !buf.is_empty()
-                    && let Ok(mut capture) = shared.capture.lock()
-                    && let Some(capture) = capture.as_mut()
-                {
-                    let frame = (capture.samples.len() / CHANNELS) as u64;
-                    capture.telemetry.record(
-                        frame,
-                        shared.sample_rate,
-                        effective_gain_db,
-                        peak_db,
-                        frame == 0,
-                    );
-                    capture.samples.extend_from_slice(&buf);
-                }
-                if monitor && let Ok(mut ring) = shared.monitor_ring.lock() {
-                    for sample in buf {
-                        if ring.len() >= MAX_MONITOR_SAMPLES {
-                            ring.pop_front();
-                        }
-                        ring.push_back(sample);
-                    }
-                }
+                process_live_input(&shared, &mut agc_gain_db, &mut buf);
             },
             move |error| {
                 error_state.input_failed.store(true, Ordering::Release);
@@ -786,15 +720,7 @@ where
             },
             None,
         )
-        .map_err(|error| error.to_string())
-}
-
-pub fn transcode_to_opus(input_path: &Path, output_path: &Path) -> Result<Time, String> {
-    let (samples, sample_rate) = decode_stereo(input_path, None, None)?;
-    write_opus(output_path, &samples, sample_rate)?;
-    let frames = i64::try_from(samples.len() / CHANNELS)
-        .map_err(|_| "generated audio is too long".to_string())?;
-    Ok(Time::from_fraction(frames, i64::from(sample_rate)))
+        .map_err(|e| e.to_string())
 }
 
 pub struct GeneratedOpus {
@@ -813,18 +739,15 @@ impl GeneratedOpus {
         }
         let root = project_directory.join("media/tts");
         fs::create_dir_all(&root)
-            .map_err(|error| format!("Could not create {}: {error}", root.display()))?;
-        // A private directory lets repeated generations share a name without overwriting audio.
+            .map_err(|e| format!("Could not create {}: {e}", root.display()))?;
         let directory = tempfile::Builder::new()
             .prefix("")
             .tempdir_in(&root)
-            .map_err(|error| format!("Could not stage generated speech: {error}"))?;
+            .map_err(|e| format!("Could not stage generated speech: {e}"))?;
         let path = directory.path().join(filename);
-        let duration = publish_opus(&path, |staged| {
-            let wav_path = staged.with_extension("wav");
-            fs::write(&wav_path, wav)
-                .map_err(|error| format!("Could not save generated audio: {error}"))?;
-            let duration = transcode_to_opus(&wav_path, staged)?;
+        let duration = codec::stage_opus_file(&path, true, |staged| {
+            let duration =
+                codec::transcode_bytes_to_opus(wav, "wav", staged, None, RECORDING_OPUS_BIT_RATE)?;
             if duration <= Time::ZERO {
                 return Err("Generated file has no valid audio".to_string());
             }
@@ -841,518 +764,11 @@ impl GeneratedOpus {
         &self.path
     }
 
+    pub fn asset(&self) -> crate::project::Asset {
+        self.path().into()
+    }
+
     pub fn keep(self) {
         let _ = self.directory.keep();
     }
-}
-
-/// Keep intermediates out of mirror scans and preserve the encoder's .opus muxer hint.
-fn publish_opus<T>(
-    path: &Path,
-    encode: impl FnOnce(&Path) -> Result<T, String>,
-) -> Result<T, String> {
-    let parent = path
-        .parent()
-        .ok_or("audio destination has no parent directory")?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
-    let staging = tempfile::Builder::new()
-        .prefix(&format!(".incoming-{}", Uuid::new_v4()))
-        .rand_bytes(0)
-        .tempdir_in(parent)
-        .map_err(|error| format!("Could not stage audio: {error}"))?;
-    let encoded = staging.path().join("audio.opus");
-    let result = encode(&encoded)?;
-    tempfile::TempPath::try_from_path(encoded)
-        .map_err(|error| error.to_string())?
-        .persist_noclobber(path)
-        .map_err(|error| format!("Could not publish {}: {error}", path.display()))?;
-    Ok(result)
-}
-
-pub fn transcode_to_wav(input_path: &Path) -> Result<Vec<u8>, String> {
-    let source = Asset::new(input_path).snapshot()?;
-    if let Some(wav) = TTS_REFERENCE_WAV_CACHE
-        .lock()
-        .expect("TTS reference WAV cache lock is poisoned")
-        .cache_get(&source)
-        .cloned()
-    {
-        tracing::debug!(path = %input_path.display(), wav_bytes = wav.len(), "Using cached TTS reference WAV");
-        return Ok(wav);
-    }
-    let maximum_samples = TTS_REFERENCE_MAX_SECONDS * TTS_REFERENCE_RATE as usize * CHANNELS;
-    let (stereo, _) = decode_stereo(input_path, Some(TTS_REFERENCE_RATE), Some(maximum_samples))?;
-    let samples = stereo
-        .as_chunks::<CHANNELS>()
-        .0
-        .iter()
-        .map(|frame| (frame[0] + frame[1]) * 0.5)
-        .collect::<Vec<_>>();
-    let data_size = u32::try_from(samples.len().saturating_mul(size_of::<f32>()))
-        .map_err(|_| "reference audio is too large".to_string())?;
-    let riff_size = data_size
-        .checked_add((WAV_HEADER_BYTES - 8) as u32)
-        .ok_or_else(|| "reference audio is too large".to_string())?;
-    let mut wav = Vec::with_capacity(WAV_HEADER_BYTES + data_size as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&riff_size.to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16_u32.to_le_bytes());
-    wav.extend_from_slice(&WAV_FORMAT_FLOAT.to_le_bytes());
-    wav.extend_from_slice(&1_u16.to_le_bytes());
-    wav.extend_from_slice(&TTS_REFERENCE_RATE.to_le_bytes());
-    wav.extend_from_slice(&(TTS_REFERENCE_RATE * size_of::<f32>() as u32).to_le_bytes());
-    wav.extend_from_slice(&(size_of::<f32>() as u16).to_le_bytes());
-    wav.extend_from_slice(&WAV_BITS_PER_SAMPLE.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_size.to_le_bytes());
-    for sample in samples {
-        wav.extend_from_slice(&sample.to_le_bytes());
-    }
-    source.verify_current()?;
-    TTS_REFERENCE_WAV_CACHE
-        .lock()
-        .expect("TTS reference WAV cache lock is poisoned")
-        .cache_set(source, wav.clone());
-    Ok(wav)
-}
-
-fn decode_stereo(
-    input_path: &Path,
-    output_rate: Option<u32>,
-    maximum_samples: Option<usize>,
-) -> Result<(Vec<f32>, u32), String> {
-    ffmpeg::init().map_err(|error| error.to_string())?;
-    let mut input = shrimply_media_info::demux::open(input_path)
-        .map_err(|error| format!("could not open {}: {error}", input_path.display()))?;
-    let (stream_index, parameters) = {
-        let stream = input
-            .streams()
-            .find(|stream| stream.parameters().medium() == ffmpeg::media::Type::Audio)
-            .ok_or_else(|| format!("{} has no audio stream", input_path.display()))?;
-        (stream.index(), stream.parameters())
-    };
-    let context = ffmpeg::codec::context::Context::from_parameters(parameters)
-        .map_err(|error| error.to_string())?;
-    let mut decoder = context
-        .decoder()
-        .audio()
-        .map_err(|error| error.to_string())?;
-    if decoder.channel_layout().is_empty() {
-        decoder.set_channel_layout(ChannelLayout::default(decoder.channels() as i32));
-    }
-    let output_rate = output_rate.unwrap_or_else(|| decoder.rate().max(1));
-    let mut resampler = decoder
-        .resampler(
-            format::Sample::F32(format::sample::Type::Packed),
-            ChannelLayout::STEREO,
-            output_rate,
-        )
-        .map_err(|error| error.to_string())?;
-    let mut samples = Vec::new();
-
-    for (stream, packet) in input.packets() {
-        if stream.index() != stream_index {
-            continue;
-        }
-        decoder
-            .send_packet(&packet)
-            .map_err(|error| error.to_string())?;
-        receive_resampled_samples(&mut decoder, &mut resampler, &mut samples, maximum_samples)?;
-        if maximum_samples.is_some_and(|maximum| samples.len() >= maximum) {
-            break;
-        }
-    }
-    if maximum_samples.is_none_or(|maximum| samples.len() < maximum) {
-        decoder.send_eof().map_err(|error| error.to_string())?;
-        receive_resampled_samples(&mut decoder, &mut resampler, &mut samples, maximum_samples)?;
-    }
-    while maximum_samples.is_none_or(|maximum| samples.len() < maximum) {
-        let Some(delay_before) = resampler.delay() else {
-            break;
-        };
-        let capacity = (delay_before.output as usize).max(1);
-        let mut frame = frame::Audio::new(
-            format::Sample::F32(format::sample::Type::Packed),
-            capacity,
-            ChannelLayout::STEREO,
-        );
-        frame.set_rate(output_rate);
-        let delay = resampler
-            .flush(&mut frame)
-            .map_err(|error| format!("could not flush WAV resampler: {error}"))?;
-        append_frame_f32(&frame, &mut samples)?;
-        match delay {
-            Some(remaining) if remaining.output < delay_before.output => {}
-            Some(remaining) => {
-                tracing::debug!(
-                    before = delay_before.output,
-                    after = remaining.output,
-                    "WAV resampler retained a non-draining filter delay"
-                );
-                break;
-            }
-            None => break,
-        }
-    }
-    if samples.is_empty() {
-        return Err(format!("{} decoded no audio", input_path.display()));
-    }
-    if let Some(maximum) = maximum_samples {
-        samples.truncate(maximum);
-    }
-    Ok((samples, output_rate))
-}
-
-fn receive_resampled_samples(
-    decoder: &mut ffmpeg::decoder::Audio,
-    resampler: &mut ffmpeg::software::resampling::Context,
-    samples: &mut Vec<f32>,
-    maximum_samples: Option<usize>,
-) -> Result<(), String> {
-    let mut decoded = frame::Audio::empty();
-    while decoder.receive_frame(&mut decoded).is_ok() {
-        if decoded.channel_layout().is_empty() {
-            decoded.set_channel_layout(ChannelLayout::default(decoded.channels() as i32));
-        }
-        let mut stereo = frame::Audio::empty();
-        resampler
-            .run(&decoded, &mut stereo)
-            .map_err(|error| format!("could not convert generated WAV: {error}"))?;
-        append_frame_f32(&stereo, samples)?;
-        if maximum_samples.is_some_and(|maximum| samples.len() >= maximum) {
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn write_opus(path: &Path, samples: &[f32], input_rate: u32) -> Result<(), String> {
-    ffmpeg::init().map_err(|error| error.to_string())?;
-    let mut output = format::output(path)
-        .map_err(|error| format!("could not create {}: {error}", path.display()))?;
-    let codec = encoder::find_by_name("libopus")
-        .ok_or_else(|| "FFmpeg libopus encoder not found".to_string())?
-        .audio()
-        .map_err(|error| error.to_string())?;
-    let encoder_format = preferred_opus_format(codec)?;
-    let encoder_rate = preferred_opus_rate(codec);
-    let global = output
-        .format()
-        .flags()
-        .contains(format::flag::Flags::GLOBAL_HEADER);
-
-    let (stream_index, out_time_base, mut audio_encoder) = {
-        let mut stream = output
-            .add_stream(codec)
-            .map_err(|error| format!("could not add Opus stream: {error}"))?;
-        let context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
-            .map_err(|error| error.to_string())?;
-        let mut audio_encoder = context
-            .encoder()
-            .audio()
-            .map_err(|error| error.to_string())?;
-        if global {
-            audio_encoder.set_flags(codec::flag::Flags::GLOBAL_HEADER);
-        }
-        audio_encoder.set_rate(encoder_rate as i32);
-        audio_encoder.set_channel_layout(ChannelLayout::STEREO);
-        audio_encoder.set_format(encoder_format);
-        audio_encoder.set_bit_rate(96_000);
-        audio_encoder.set_time_base((1, encoder_rate as i32));
-        stream.set_time_base((1, encoder_rate as i32));
-        let audio_encoder = audio_encoder
-            .open_as(codec)
-            .map_err(|error| format!("could not open Opus encoder: {error}"))?;
-        stream.set_parameters(&audio_encoder);
-        (stream.index(), stream.time_base(), audio_encoder)
-    };
-
-    output
-        .write_header()
-        .map_err(|error| format!("could not write {} header: {error}", path.display()))?;
-
-    let mut resampler = ffmpeg::software::resampling::Context::get(
-        format::Sample::F32(format::sample::Type::Packed),
-        ChannelLayout::STEREO,
-        input_rate,
-        encoder_format,
-        ChannelLayout::STEREO,
-        encoder_rate,
-    )
-    .map_err(|error| error.to_string())?;
-    let frame_size = (audio_encoder.frame_size() as usize).max(960);
-    let mut pending = Vec::new();
-    let mut next_pts = 0_i64;
-
-    for chunk in samples.chunks(frame_size * CHANNELS) {
-        let mut input = frame::Audio::new(
-            format::Sample::F32(format::sample::Type::Packed),
-            chunk.len() / CHANNELS,
-            ChannelLayout::STEREO,
-        );
-        input.set_rate(input_rate);
-        fill_packed_f32_frame(&mut input, chunk);
-        let mut resampled = frame::Audio::new(
-            encoder_format,
-            resampled_capacity(input.samples(), input_rate, encoder_rate),
-            ChannelLayout::STEREO,
-        );
-        resampled.set_rate(encoder_rate);
-        resampler
-            .run(&input, &mut resampled)
-            .map_err(|error| format!("could not resample microphone audio: {error}"))?;
-        append_frame_f32(&resampled, &mut pending)?;
-        encode_pending(
-            &mut pending,
-            frame_size,
-            encoder_format,
-            &mut audio_encoder,
-            &mut output,
-            stream_index,
-            out_time_base,
-            &mut next_pts,
-            false,
-        )?;
-    }
-
-    while let Some(delay_before) = resampler.delay() {
-        let flush_samples = (delay_before.output as usize).max(frame_size);
-        let mut resampled = frame::Audio::new(encoder_format, flush_samples, ChannelLayout::STEREO);
-        resampled.set_rate(encoder_rate);
-        let delay = resampler
-            .flush(&mut resampled)
-            .map_err(|error| format!("could not flush microphone resampler: {error}"))?;
-        append_frame_f32(&resampled, &mut pending)?;
-        match delay {
-            Some(remaining) if remaining.output < delay_before.output => {}
-            Some(remaining) => {
-                tracing::debug!(
-                    before = delay_before.output,
-                    after = remaining.output,
-                    "Opus resampler retained a non-draining filter delay"
-                );
-                break;
-            }
-            None => break,
-        }
-    }
-    encode_pending(
-        &mut pending,
-        frame_size,
-        encoder_format,
-        &mut audio_encoder,
-        &mut output,
-        stream_index,
-        out_time_base,
-        &mut next_pts,
-        true,
-    )?;
-
-    audio_encoder
-        .send_eof()
-        .map_err(|error| error.to_string())?;
-    receive_packets(&mut audio_encoder, &mut output, stream_index, out_time_base)?;
-    output
-        .write_trailer()
-        .map_err(|error| format!("could not write {} trailer: {error}", path.display()))
-}
-
-fn resampled_capacity(input_samples: usize, input_rate: u32, output_rate: u32) -> usize {
-    let samples = input_samples as u128 * output_rate as u128;
-    samples
-        .div_ceil(input_rate.max(1) as u128)
-        .saturating_add(256)
-        .min(usize::MAX as u128) as usize
-}
-
-fn preferred_opus_format(codec: ffmpeg::codec::Audio) -> Result<format::Sample, String> {
-    let formats = codec
-        .formats()
-        .ok_or_else(|| "Opus encoder did not report supported sample formats".to_string())?
-        .collect::<Vec<_>>();
-    [
-        format::Sample::F32(format::sample::Type::Packed),
-        format::Sample::F32(format::sample::Type::Planar),
-        format::Sample::I16(format::sample::Type::Packed),
-        format::Sample::I16(format::sample::Type::Planar),
-    ]
-    .into_iter()
-    .find(|format| formats.contains(format))
-    .ok_or_else(|| "Opus encoder does not support f32 or i16 audio".to_string())
-}
-
-fn preferred_opus_rate(codec: ffmpeg::codec::Audio) -> u32 {
-    codec
-        .rates()
-        .and_then(|mut rates| rates.find(|rate| *rate == OPUS_RATE as i32))
-        .map(|rate| rate as u32)
-        .unwrap_or(OPUS_RATE)
-}
-
-fn fill_packed_f32_frame(frame: &mut frame::Audio, samples: &[f32]) {
-    for (dst, src) in frame
-        .plane_mut::<(f32, f32)>(0)
-        .iter_mut()
-        .zip(samples.as_chunks::<CHANNELS>().0.iter())
-    {
-        *dst = (src[0], src[1]);
-    }
-}
-
-fn append_frame_f32(frame: &frame::Audio, samples: &mut Vec<f32>) -> Result<(), String> {
-    match frame.format() {
-        format::Sample::F32(format::sample::Type::Packed) => {
-            for &(left, right) in frame.plane::<(f32, f32)>(0) {
-                samples.push(left);
-                samples.push(right);
-            }
-        }
-        format::Sample::F32(format::sample::Type::Planar) => {
-            let left = frame.plane::<f32>(0);
-            let right = frame.plane::<f32>(1);
-            for index in 0..frame.samples() {
-                samples.push(left[index]);
-                samples.push(right[index]);
-            }
-        }
-        format::Sample::I16(format::sample::Type::Packed) => {
-            for &(left, right) in frame.plane::<(i16, i16)>(0) {
-                samples.push(left as f32 / i16::MAX as f32);
-                samples.push(right as f32 / i16::MAX as f32);
-            }
-        }
-        format::Sample::I16(format::sample::Type::Planar) => {
-            let left = frame.plane::<i16>(0);
-            let right = frame.plane::<i16>(1);
-            for index in 0..frame.samples() {
-                samples.push(left[index] as f32 / i16::MAX as f32);
-                samples.push(right[index] as f32 / i16::MAX as f32);
-            }
-        }
-        other => return Err(format!("Unsupported resampled recording format {other:?}")),
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_pending(
-    pending: &mut Vec<f32>,
-    frame_size: usize,
-    encoder_format: format::Sample,
-    encoder: &mut ffmpeg::codec::encoder::audio::Encoder,
-    output: &mut format::context::Output,
-    stream_index: usize,
-    out_time_base: ffmpeg::Rational,
-    next_pts: &mut i64,
-    finish: bool,
-) -> Result<(), String> {
-    while pending.len() >= frame_size * CHANNELS {
-        encode_frame(
-            &pending[..frame_size * CHANNELS],
-            encoder_format,
-            encoder,
-            output,
-            stream_index,
-            out_time_base,
-            next_pts,
-        )?;
-        pending.drain(..frame_size * CHANNELS);
-    }
-
-    if finish && !pending.is_empty() {
-        let mut final_samples = std::mem::take(pending);
-        final_samples.resize(frame_size * CHANNELS, 0.0);
-        encode_frame(
-            &final_samples,
-            encoder_format,
-            encoder,
-            output,
-            stream_index,
-            out_time_base,
-            next_pts,
-        )?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_frame(
-    samples: &[f32],
-    encoder_format: format::Sample,
-    encoder: &mut ffmpeg::codec::encoder::audio::Encoder,
-    output: &mut format::context::Output,
-    stream_index: usize,
-    out_time_base: ffmpeg::Rational,
-    next_pts: &mut i64,
-) -> Result<(), String> {
-    let frame_samples = samples.len() / CHANNELS;
-    let mut frame = frame::Audio::new(encoder_format, frame_samples, ChannelLayout::STEREO);
-    frame.set_rate(encoder.rate());
-    frame.set_pts(Some(*next_pts));
-    fill_encoder_frame(&mut frame, samples)?;
-    *next_pts += frame_samples as i64;
-    encoder
-        .send_frame(&frame)
-        .map_err(|error| error.to_string())?;
-    receive_packets(encoder, output, stream_index, out_time_base)
-}
-
-fn fill_encoder_frame(frame: &mut frame::Audio, samples: &[f32]) -> Result<(), String> {
-    match frame.format() {
-        format::Sample::F32(format::sample::Type::Packed) => {
-            for (dst, src) in frame
-                .plane_mut::<(f32, f32)>(0)
-                .iter_mut()
-                .zip(samples.as_chunks::<CHANNELS>().0.iter())
-            {
-                *dst = (src[0], src[1]);
-            }
-        }
-        format::Sample::F32(format::sample::Type::Planar) => {
-            for (index, src) in samples.as_chunks::<CHANNELS>().0.iter().enumerate() {
-                frame.plane_mut::<f32>(0)[index] = src[0];
-                frame.plane_mut::<f32>(1)[index] = src[1];
-            }
-        }
-        format::Sample::I16(format::sample::Type::Packed) => {
-            for (dst, src) in frame
-                .plane_mut::<(i16, i16)>(0)
-                .iter_mut()
-                .zip(samples.as_chunks::<CHANNELS>().0.iter())
-            {
-                *dst = (f32_to_i16(src[0]), f32_to_i16(src[1]));
-            }
-        }
-        format::Sample::I16(format::sample::Type::Planar) => {
-            for (index, src) in samples.as_chunks::<CHANNELS>().0.iter().enumerate() {
-                frame.plane_mut::<i16>(0)[index] = f32_to_i16(src[0]);
-                frame.plane_mut::<i16>(1)[index] = f32_to_i16(src[1]);
-            }
-        }
-        other => return Err(format!("Unsupported Opus encoder format {other:?}")),
-    }
-    Ok(())
-}
-
-fn f32_to_i16(sample: f32) -> i16 {
-    (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-}
-
-fn receive_packets(
-    encoder: &mut ffmpeg::codec::encoder::audio::Encoder,
-    output: &mut format::context::Output,
-    stream_index: usize,
-    out_time_base: ffmpeg::Rational,
-) -> Result<(), String> {
-    let mut packet = ffmpeg::Packet::empty();
-    while encoder.receive_packet(&mut packet).is_ok() {
-        packet.set_stream(stream_index);
-        packet.rescale_ts((1, encoder.rate() as i32), out_time_base);
-        packet
-            .write_interleaved(output)
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
 }

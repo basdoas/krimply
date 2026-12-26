@@ -2,12 +2,14 @@ use panko::Vec2;
 use shrimply_project_document::{CanvasSize, ResolvedTransform, Transform, VideoItem};
 use shrimply_property_model::timeline_value::TimelineValue;
 
-use crate::{Element, child, is};
+use crate::{Element, child};
 
 pub fn audio_enabled(node: Element<'_>) -> bool {
     let mut channels = node
         .children()
-        .filter(|node| is(*node, "audio-channel-source") || is(*node, "audio-role-source"))
+        .filter(|node| {
+            node.has_tag_name("audio-channel-source") || node.has_tag_name("audio-role-source")
+        })
         .peekable();
     channels.peek().is_none()
         || channels.any(|channel| {
@@ -15,9 +17,12 @@ pub fn audio_enabled(node: Element<'_>) -> bool {
         })
 }
 
+fn enabled_child<'a>(node: Element<'a>, name: &str) -> Option<Element<'a>> {
+    child(node, name).filter(|n| n.attribute("enabled") != Some("0"))
+}
+
 pub fn volume(node: Element<'_>) -> f32 {
-    child(node, "adjust-volume")
-        .filter(|adjust| adjust.attribute("enabled") != Some("0"))
+    enabled_child(node, "adjust-volume")
         .and_then(|adjust| adjust.attribute("amount"))
         .and_then(|value| value.strip_suffix("dB"))
         .and_then(scalar)
@@ -40,16 +45,13 @@ pub fn visual(
     };
     item.source_width = size.width;
     item.source_height = size.height;
-    let conform = child(node, "adjust-conform").and_then(|adjust| adjust.attribute("type"));
-    let mut transform = match conform {
+    let mut transform = match child(node, "adjust-conform").and_then(|a| a.attribute("type")) {
         Some("fill") => ResolvedTransform::cover(canvas, size.width, size.height),
         Some("none") => ResolvedTransform::natural_size(canvas, size.width, size.height),
         _ => ResolvedTransform::contain(canvas, size.width, size.height),
     };
     item.default_transform = Some(Transform::from_resolved(transform));
-    if let Some(adjust) =
-        child(node, "adjust-transform").filter(|node| node.attribute("enabled") != Some("0"))
-    {
+    if let Some(adjust) = enabled_child(node, "adjust-transform") {
         let conformed_height = size.height as f32 * transform.scale.y;
         if let Some(scale) = adjust.attribute("scale").and_then(vector) {
             transform.scale *= scale;
@@ -65,8 +67,7 @@ pub fn visual(
         }
     }
     item.transform = Transform::from_resolved(transform);
-    if let Some(opacity) = child(node, "adjust-blend")
-        .filter(|adjust| adjust.attribute("enabled") != Some("0"))
+    if let Some(opacity) = enabled_child(node, "adjust-blend")
         .and_then(|adjust| adjust.attribute("amount"))
         .and_then(scalar)
     {

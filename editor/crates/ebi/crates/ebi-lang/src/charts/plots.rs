@@ -2,271 +2,116 @@
 use super::*;
 use ebi_core::math::chart::plot::{self, DensityOptions, Normalization};
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Range,
-    Line,
-    Area,
-    Band,
-    Histogram,
-    Density,
-    Normal,
-    Ecdf,
-    Legend,
+macro_rules! plots {
+    ($($kind:ident => $name:literal, $cost:literal, $doc:literal;)*) => {
+        #[derive(Clone, Copy)]
+        enum Kind { $($kind),* }
+        const PLOTS: &[(&str, &str, Kind, &str)] = &[$(($name, $doc, Kind::$kind, $cost)),*];
+    };
 }
-const PLOTS: &[(&str, &str, Kind)] = &[
-    (
-        "DataRange",
-        "Calculate a plotting domain covering the values, optionally padding it and including zero.",
-        Kind::Range,
-    ),
-    (
-        "LinePlot",
-        "Draw connected data points using quantitative scales.",
-        Kind::Line,
-    ),
-    (
-        "AreaPlot",
-        "Draw a filled area between a data series and a baseline.",
-        Kind::Area,
-    ),
-    (
-        "BandPlot",
-        "Draw the filled region between lower and upper series.",
-        Kind::Band,
-    ),
-    (
-        "Histogram",
-        "Group observations into numerical bins and draw their frequencies or densities.",
-        Kind::Histogram,
-    ),
-    (
-        "DensityPlot",
-        "Draw a kernel density estimate of the supplied observations.",
-        Kind::Density,
-    ),
-    (
-        "NormalCurve",
-        "Draw a normal distribution from its mean and spread.",
-        Kind::Normal,
-    ),
-    (
-        "ECDFPlot",
-        "Draw the empirical cumulative distribution of the supplied values.",
-        Kind::Ecdf,
-    ),
-    (
-        "Legend",
-        "Draw labeled swatches for plotted series.",
-        Kind::Legend,
-    ),
-];
+
+plots! {
+    Range     => "DataRange",   "statistical data processing",        "Calculate a plotting domain covering the values, optionally padding it and including zero.";
+    Line      => "LinePlot",    "curve/area geometry processing",     "Draw connected data points using quantitative scales.";
+    Area      => "AreaPlot",    "curve/area geometry processing",     "Draw a filled area between a data series and a baseline.";
+    Band      => "BandPlot",    "curve/area geometry processing",     "Draw the filled region between lower and upper series.";
+    ErrorBars => "ErrorBarPlot","interval geometry processing",       "Draw capped low to high intervals at each x coordinate.";
+    Stem      => "StemPlot",    "marker geometry processing",         "Draw discrete samples as markers with lines from a baseline.";
+    Violin    => "ViolinPlot",  "Gaussian kernel density estimation", "Mirror a kernel density around a single data axis.";
+    Stack     => "StackedAreaPlot", "stacked area geometry processing", "Fill cumulative bands for series with shared x coordinates.";
+    Pie       => "PieChart",    "sector geometry processing",        "Draw proportional circular sectors, optionally with an inner hole.";
+    Histogram => "Histogram",   "statistical data processing",        "Group observations into numerical bins and draw their frequencies or densities.";
+    Density   => "DensityPlot", "Gaussian kernel density estimation", "Draw a kernel density estimate of the supplied observations.";
+    Normal    => "NormalCurve", "curve/area geometry processing",     "Draw a normal distribution from its mean and spread.";
+    Ecdf      => "ECDFPlot",    "statistical data processing",        "Draw the empirical cumulative distribution of the supplied values.";
+    Legend    => "Legend",      "legend text shaping",                "Draw labeled swatches for plotted series.";
+}
 
 pub(super) fn expensive(name: &str) -> Option<&'static str> {
-    let kind = PLOTS
+    PLOTS
         .iter()
-        .find_map(|(candidate, _, kind)| (*candidate == name).then_some(*kind))?;
-    Some(match kind {
-        Kind::Density => "Gaussian kernel density estimation",
-        Kind::Histogram | Kind::Ecdf | Kind::Range => "statistical data processing",
-        Kind::Line | Kind::Area | Kind::Band | Kind::Normal => "curve/area geometry processing",
-        Kind::Legend => "legend text shaping",
-    })
+        .find_map(|&(candidate, _, _, cost)| (candidate == name).then_some(cost))
 }
 
 pub(super) fn builtins(common: &[Parameter]) -> Vec<Builtin> {
-    let num = Type::Numeric(Unit::Number);
-    let length = Type::Numeric(Unit::Length);
-    let list = |ty| Type::List(Box::new(ty), ebi_core::ListLength::Unknown);
-    let p = |name, ty, required| Parameter { name, ty, required };
+    let (num, len) = (Type::number(), Type::length());
+    let nums = Type::list(num.clone());
+    let axes = || params!["x_scale": scale_type(), "y_scale": scale_type()];
+    let scales = || params![..axes(), ?"width": len.clone()];
+    let intervals = || {
+        Type::list(Type::record([
+            ("x", num.clone()),
+            ("low", num.clone()),
+            ("high", num.clone()),
+        ]))
+    };
+    let colors = || Type::list(Type::Color);
+    let density =
+        || params!["values": nums.clone(), ?"bandwidth": num.clone(), ?"points": num.clone()];
+    let curve = || params![..scales(), "data": point_rows(), ?"interpolation": Type::string_choices(plot::INTERPOLATIONS), ?"subdivisions": num.clone()];
     PLOTS
         .iter()
-        .map(|&(name, documentation, kind)| {
-            let mut parameters = if matches!(kind, Kind::Range) {
-                Vec::new()
-            } else {
-                common
-                    .iter()
-                    .filter(|parameter| parameter.name != "scale")
-                    .cloned()
-                    .collect()
+        .map(|&(name, documentation, kind, _)| {
+            let extra = match kind {
+                Kind::Range => params!["values": nums.clone(), ?"padding": num.clone(), ?"include_zero": Type::Bool],
+                Kind::Legend => params![
+                    "labels": Type::list(Type::String), ?"colors": colors(),
+                    ?"font": Type::Font, ?"font_size": len.clone(), ?"gap": len.clone(),
+                    ?"swatch_width": len.clone(), ?"vertical": Type::Bool,
+                ],
+                Kind::Line => curve(),
+                Kind::Area => params![..curve(), ?"baseline": num.clone(), ?"fill_opacity": num.clone()],
+                Kind::Band => params![..scales(), "data": intervals(), ?"fill_opacity": num.clone()],
+                Kind::ErrorBars => params![..scales(), "data": intervals(), ?"cap_size": len.clone()],
+                Kind::Stem => params![..scales(), "data": point_rows(), ?"baseline": num.clone(), ?"radius": len.clone()],
+                Kind::Violin => params!["scale": scale_type(), ..density(), ?"width": len.clone(), ?"vertical": Type::Bool],
+                Kind::Stack => params![..axes(), "x": nums.clone(), "values": Type::list(nums.clone()), ?"colors": colors(), ?"baseline": num.clone(), ?"fill_opacity": num.clone()],
+                Kind::Pie => params!["values": nums.clone(), ?"radius": len.clone(), ?"inner_radius": len.clone(), ?"colors": colors()],
+                Kind::Histogram => params![..scales(), "values": nums.clone(), ?"bins": num.clone(), ?"edges": nums.clone(), ?"normalization": Type::string_choices(Normalization::names()), ?"gap": num.clone()],
+                Kind::Density => params![..scales(), ..density(), ?"shade": Type::Bool, ?"fill_opacity": num.clone()],
+                Kind::Normal => params![..scales(), ?"mean": num.clone(), ?"std_dev": num.clone(), ?"points": num.clone(), ?"shade": Type::Bool, ?"fill_opacity": num.clone()],
+                Kind::Ecdf => params![..scales(), "values": nums.clone()],
             };
-            match kind {
-                Kind::Range => parameters.extend([
-                    p("values", list(num.clone()), true),
-                    p("padding", num.clone(), false),
-                    p("include_zero", Type::Bool, false),
-                ]),
-                Kind::Legend => parameters.extend([
-                    p("labels", list(Type::String), true),
-                    p("colors", list(Type::Color), false),
-                    p("font", Type::Font, false),
-                    p("font_size", length.clone(), false),
-                    p("gap", length.clone(), false),
-                    p("swatch_width", length.clone(), false),
-                    p("vertical", Type::Bool, false),
-                ]),
-                _ => {
-                    parameters.extend([
-                        p("x_scale", scale_type(), true),
-                        p("y_scale", scale_type(), true),
-                        p("width", length.clone(), false),
-                    ]);
-                    match kind {
-                        Kind::Line | Kind::Area => {
-                            parameters.extend([
-                                p(
-                                    "data",
-                                    list(record([("x", num.clone()), ("y", num.clone())])),
-                                    true,
-                                ),
-                                p(
-                                    "interpolation",
-                                    Type::string_choices(plot::INTERPOLATIONS),
-                                    false,
-                                ),
-                                p("subdivisions", num.clone(), false),
-                            ]);
-                            if matches!(kind, Kind::Area) {
-                                parameters.extend([
-                                    p("baseline", num.clone(), false),
-                                    p("fill_opacity", num.clone(), false),
-                                ]);
-                            }
-                        }
-                        Kind::Band => parameters.extend([
-                            p(
-                                "data",
-                                list(record([
-                                    ("x", num.clone()),
-                                    ("low", num.clone()),
-                                    ("high", num.clone()),
-                                ])),
-                                true,
-                            ),
-                            p("fill_opacity", num.clone(), false),
-                        ]),
-                        Kind::Histogram => parameters.extend([
-                            p("values", list(num.clone()), true),
-                            p("bins", num.clone(), false),
-                            p("edges", list(num.clone()), false),
-                            p(
-                                "normalization",
-                                Type::string_choices(Normalization::names()),
-                                false,
-                            ),
-                            p("gap", num.clone(), false),
-                        ]),
-                        Kind::Density | Kind::Normal => {
-                            if matches!(kind, Kind::Density) {
-                                parameters.extend([
-                                    p("values", list(num.clone()), true),
-                                    p("bandwidth", num.clone(), false),
-                                ]);
-                            } else {
-                                parameters.extend([
-                                    p("mean", num.clone(), false),
-                                    p("std_dev", num.clone(), false),
-                                ]);
-                            }
-                            parameters.extend([
-                                p("points", num.clone(), false),
-                                p("shade", Type::Bool, false),
-                                p("fill_opacity", num.clone(), false),
-                            ]);
-                        }
-                        Kind::Ecdf => parameters.push(p("values", list(num.clone()), true)),
-                        _ => unreachable!("non-statistical constructor"),
-                    }
+            let (parameters, result) = if matches!(kind, Kind::Range) {
+                (extra, Type::vec(num.clone(), 2))
+            } else {
+                let mut parameters = chart_params(common, extra);
+                if matches!(kind, Kind::Stack | Kind::Pie) {
+                    parameters.retain(|p| p.name != "fill");
                 }
-            }
-            Builtin {
-                name,
-                documentation,
-                parameters,
-                result: if matches!(kind, Kind::Range) {
-                    Type::List(
-                        Box::new(Type::Numeric(Unit::Number)),
-                        ebi_core::ListLength::Exact(2),
-                    )
-                } else {
-                    Type::Element
-                },
-                state_effect: false,
-                timing: Default::default(),
-                content: Default::default(),
-                execute: Execution::Native(evaluate),
-                check: native_types::fixed,
-            }
+                (parameters, Type::Element)
+            };
+            Builtin::pure(name, documentation, parameters, result, evaluate)
         })
         .collect()
 }
 
-pub(super) fn numbers(args: &OrdMap<String, Value>, name: &str) -> Result<Vec<f64>, String> {
-    required(args, name)?
-        .list()?
-        .iter()
-        .map(|value| math::to_f64(value.number()?.value))
-        .collect()
+pub(super) fn row((i, row): (usize, &Value)) -> Result<[f64; 2], String> {
+    let r = Args::new(row.fields()?);
+    Ok([
+        r.f64("x").map_err(|e| format!("row {} x: {e}", i + 1))?,
+        r.f64("y").map_err(|e| format!("row {} y: {e}", i + 1))?,
+    ])
 }
-pub(super) fn integer(
-    args: &OrdMap<String, Value>,
-    name: &str,
-    default: usize,
-    max: usize,
-) -> Result<usize, String> {
-    let value = num(args, name, default as f64)?;
-    if !value.is_finite() || value.fract() != 0. || value < 1. || value > max as f64 {
-        return Err(format!("{name} must be an integer from 1 to {max}"));
-    }
-    Ok(value as usize)
+
+pub(super) fn rows(a: Args<'_>) -> Result<Vec<[f64; 2]>, String> {
+    a.list("data")?.iter().enumerate().map(row).collect()
 }
-pub(super) fn boolean(
-    args: &OrdMap<String, Value>,
-    name: &str,
-    default: bool,
-) -> Result<bool, String> {
-    args.get(name)
-        .map(Value::boolean)
-        .transpose()
-        .map(|value| value.unwrap_or(default))
+
+pub(super) fn map_point(
+    i: usize,
+    [x, y]: [f64; 2],
+    xs: LinearScale,
+    ys: LinearScale,
+) -> Result<[f64; 2], String> {
+    Ok([
+        xs.map(x)
+            .map_err(|e| format!("plot point {} x: {e}", i + 1))?,
+        ys.map(y)
+            .map_err(|e| format!("plot point {} y: {e}", i + 1))?,
+    ])
 }
-pub(super) fn text<'a>(
-    args: &'a OrdMap<String, Value>,
-    name: &str,
-    default: &'a str,
-) -> Result<&'a str, String> {
-    args.get(name)
-        .map(Value::string)
-        .transpose()
-        .map(|value| value.unwrap_or(default))
-}
-pub(super) fn fraction(
-    args: &OrdMap<String, Value>,
-    name: &str,
-    default: f64,
-) -> Result<f64, String> {
-    let value = num(args, name, default)?;
-    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-        return Err(format!("{name} must be finite and between 0 and 1"));
-    }
-    Ok(value)
-}
-fn rows(args: &OrdMap<String, Value>) -> Result<Vec<[f64; 2]>, String> {
-    required(args, "data")?
-        .list()?
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            Ok([
-                math::to_f64(field(row, "x")?.number()?.value)
-                    .map_err(|error| format!("row {} x: {error}", index + 1))?,
-                math::to_f64(field(row, "y")?.number()?.value)
-                    .map_err(|error| format!("row {} y: {error}", index + 1))?,
-            ])
-        })
-        .collect()
-}
+
 fn map_points(
     points: &[[f64; 2]],
     xs: LinearScale,
@@ -275,90 +120,28 @@ fn map_points(
     points
         .iter()
         .enumerate()
-        .map(|(index, point)| {
-            Ok([
-                xs.map(point[0])
-                    .map_err(|error| format!("plot point {} x: {error}", index + 1))?,
-                ys.map(point[1])
-                    .map_err(|error| format!("plot point {} y: {error}", index + 1))?,
-            ])
-        })
+        .map(|(i, &p)| map_point(i, p, xs, ys))
         .collect()
 }
 
-impl Chart<'_> {
-    /// Native geometry is centered once so each point keeps the same parent-local
-    /// scale coordinates as Scatter, regardless of asymmetric bounds.
-    pub(super) fn path(
-        &mut self,
-        key: &str,
-        points: &[[f64; 2]],
-        ink: &Value,
-        width: Option<f64>,
-        opacity: f64,
-    ) -> Result<(), String> {
-        let minimum = if width.is_some() { 2 } else { 3 };
-        if points.len() < minimum {
-            return Ok(());
-        }
-        if points.len() > plot::MAX_POINTS {
-            return Err(format!(
-                "plot exceeds {} vertices; reduce interpolation/sampling resolution",
-                plot::MAX_POINTS
-            ));
-        }
-        let mut low = points[0];
-        let mut high = low;
-        for point in points.iter().skip(1) {
-            for axis in 0..2 {
-                low[axis] = low[axis].min(point[axis]);
-                high[axis] = high[axis].max(point[axis]);
-            }
-        }
-        let center = [
-            math::float_arithmetic("+", low[0] / 2., high[0] / 2.)?,
-            math::float_arithmetic("+", low[1] / 2., high[1] / 2.)?,
-        ];
-        let vertices = points
-            .iter()
-            .map(|point| {
-                vec2(
-                    math::float_arithmetic("-", point[0], center[0])?,
-                    math::float_arithmetic("-", point[1], center[1])?,
-                )?
-                .vec2()
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let points = Arc::new(vertices);
-        let geometry = match width {
-            Some(width) => Geometry::Polyline {
-                points,
-                width: math::from_f64(positive(width, "width")?)?,
-            },
-            None => Geometry::Polygon { points },
-        };
-        self.shape(
-            "Path",
-            key,
-            [
-                ("position", vec2(center[0], center[1])?),
-                ("fill", ink.clone()),
-                ("opacity", scalar(opacity, Unit::Number)?),
-            ],
-            Some(geometry),
-        )
-    }
-}
-
-fn work_units(kind: Kind, args: &OrdMap<String, Value>) -> Result<usize, String> {
+fn work_units(kind: Kind, a: Args<'_>) -> Result<usize, String> {
     let count = match kind {
-        Kind::Range | Kind::Histogram | Kind::Density | Kind::Ecdf => {
-            required(args, "values")?.list()?.len()
+        Kind::Range | Kind::Histogram | Kind::Density | Kind::Ecdf | Kind::Violin | Kind::Pie => {
+            a.req("values")?.list()?.len()
         }
-        Kind::Line | Kind::Area | Kind::Band => required(args, "data")?.list()?.len(),
-        Kind::Normal => 0,
+        Kind::Line | Kind::Area | Kind::Band | Kind::ErrorBars | Kind::Stem => {
+            a.list("data")?.len()
+        }
+        Kind::Stack => a.list("x")?.len(),
+        Kind::Normal => {
+            return a
+                .usize_in("points", 1, plot::MAX_POINTS, 128)?
+                .checked_mul(4)
+                .ok_or_else(|| "NormalCurve work count overflow".into());
+        }
         Kind::Legend => {
-            return required(args, "labels")?
+            return a
+                .req("labels")?
                 .list()?
                 .iter()
                 .try_fold(0usize, |work, label| {
@@ -369,37 +152,31 @@ fn work_units(kind: Kind, args: &OrdMap<String, Value>) -> Result<usize, String>
     };
     let sorting = count.max(1).ilog2() as usize + 1;
     let multiplier = match kind {
-        Kind::Range => 4,
-        Kind::Line | Kind::Area => {
-            if text(args, "interpolation", "linear")? == "monotone" {
-                integer(args, "subdivisions", 8, 64)?.saturating_add(4)
-            } else {
-                2
-            }
-        }
-        Kind::Band => 4,
+        Kind::Range | Kind::Band | Kind::Stem | Kind::ErrorBars | Kind::Stack => 4,
+        Kind::Pie => 18,
+        Kind::Line | Kind::Area => match a.str_or("interpolation", "linear")? {
+            "monotone" => a.usize_in("subdivisions", 1, 64, 8)?.saturating_add(4),
+            "step_mid" => 4,
+            "linear" => 2,
+            _ => 3,
+        },
         Kind::Histogram => {
-            let bins = if let Some(edges) = args.get("edges") {
-                edges.list()?.len().saturating_sub(1)
-            } else {
-                integer(args, "bins", 20, plot::MAX_BINS)?
+            let bins = match a.opt("edges") {
+                Some(edges) => edges.list()?.len().saturating_sub(1),
+                None => a.usize_in("bins", 1, plot::MAX_BINS, 20)?,
             };
             bins.max(1).ilog2() as usize + 3
         }
         Kind::Ecdf => sorting.saturating_add(3),
-        Kind::Density => integer(args, "points", 128, plot::MAX_POINTS)?
-            .checked_add(if args.contains_key("bandwidth") {
+        Kind::Density | Kind::Violin => a
+            .usize_in("points", 1, plot::MAX_POINTS, 128)?
+            .checked_add(if a.opt("bandwidth").is_some() {
                 2
             } else {
                 sorting.saturating_add(4)
             })
             .ok_or("DensityPlot work count overflow")?,
-        Kind::Normal => {
-            return integer(args, "points", 128, plot::MAX_POINTS)?
-                .checked_mul(4)
-                .ok_or_else(|| "NormalCurve work count overflow".into());
-        }
-        Kind::Legend => unreachable!("legend handled above"),
+        Kind::Normal | Kind::Legend => unreachable!(),
     };
     count
         .checked_mul(multiplier)
@@ -413,108 +190,237 @@ fn evaluate(
 ) -> Result<Value, String> {
     let kind = PLOTS
         .iter()
-        .find_map(|(candidate, _, kind)| (*candidate == name).then_some(*kind))
+        .find_map(|&(candidate, _, kind, _)| (candidate == name).then_some(kind))
         .ok_or("unknown plot constructor")?;
+    let a = Args::new(args);
     let max_work = usize::try_from(context.remaining_work).unwrap_or(usize::MAX);
-    context.charge_work(work_units(kind, args)?)?;
+    context.charge_work(work_units(kind, a)?)?;
     if matches!(kind, Kind::Range) {
         let bounds = plot::extent(
-            &numbers(args, "values")?,
-            num(args, "padding", 0.05)?,
-            boolean(args, "include_zero", false)?,
+            &f64_list(a.req("values")?)?,
+            a.f64_or("padding", 0.05)?,
+            a.bool_or("include_zero", false)?,
         )?;
         return Value::from_vector(bounds.to_vec(), Unit::Number);
     }
     let max_values = context.limits.data.max_values;
     let mut chart = Chart::new(name, args, &context)?;
     if matches!(kind, Kind::Legend) {
-        legend(&mut chart, args)?;
+        legend(&mut chart, a)?;
         return chart.finish();
     }
-    let xs = parse_scale(required(args, "x_scale")?)?;
-    let ys = parse_scale(required(args, "y_scale")?)?;
-    let width = positive(num(args, "width", 2.5)?, "width")?;
-    let ink = color(args, "fill", "blue3")?;
+    let checked_values = |limit: usize, label: &str| -> Result<Vec<f64>, String> {
+        let values = f64_list(a.req("values")?)?;
+        if values.len() > limit {
+            return Err(format!(
+                "{label} exceeds the configured sample/operation budget"
+            ));
+        }
+        Ok(values)
+    };
+    if matches!(kind, Kind::Pie) {
+        let values = checked_values(chart.max_elements, "PieChart")?;
+        let colors = series_colors(a, values.len())?;
+        series::sectors(
+            &values,
+            a.positive_f64("radius", 80.)?,
+            a.f64_or("inner_radius", 0.)?,
+            |i, geometry, [x, y]| {
+                chart.shape(
+                    "Path",
+                    &format!("slice/{i}"),
+                    [("position", vec2(x, y)?), ("fill", colors[i].clone())],
+                    Some(geometry),
+                )
+            },
+        )?;
+        return chart.finish();
+    }
+    let ink = paint_or(a, "fill", "blue3")?;
+    let density_options = |scale: LinearScale, max| {
+        Ok::<_, String>(DensityOptions {
+            domain: scale.domain,
+            points: a.usize_in("points", 2, max, 128)?,
+            bandwidth: a.opt_f64("bandwidth")?,
+            max_work,
+        })
+    };
+    if matches!(kind, Kind::Violin) {
+        let axis = parse_scale(a.req("scale")?)?;
+        let samples = plot::density(
+            &checked_values(max_values, name)?,
+            density_options(axis, plot::MAX_POINTS / 2)?,
+        )?;
+        let polygon = series::violin(
+            &samples,
+            axis,
+            a.positive_f64("width", 48.)?,
+            a.bool_or("vertical", true)?,
+        )?;
+        chart.path("violin", &polygon, &ink, None, 1.)?;
+        return chart.finish();
+    }
+    let xs = parse_scale(a.req("x_scale")?)?;
+    let ys = parse_scale(a.req("y_scale")?)?;
+    let width = || a.positive_f64("width", 2.5);
+    let shade = |chart: &mut Chart<'_>, key, pts, upper, base, default_opacity| {
+        chart.filled_area(
+            key,
+            pts,
+            upper,
+            base,
+            &ink,
+            a.f64_in("fill_opacity", 0., 1., default_opacity)?,
+        )
+    };
     match kind {
         Kind::Line | Kind::Area => {
-            let data = rows(args)?;
             let points = plot::curve(
-                &data,
-                text(args, "interpolation", "linear")?,
-                integer(args, "subdivisions", 8, 64)?,
+                &rows(a)?,
+                a.str_or("interpolation", "linear")?,
+                a.usize_in("subdivisions", 1, 64, 8)?,
             )?;
-            let mut mapped = map_points(&points, xs, ys)?;
-            if matches!(kind, Kind::Area) && !points.is_empty() {
-                let baseline = ys.map(num(args, "baseline", 0.)?)?;
-                mapped.push([mapped.last().expect("nonempty curve")[0], baseline]);
-                mapped.push([mapped[0][0], baseline]);
-                chart.path(
+            let mapped = map_points(&points, xs, ys)?;
+            if matches!(kind, Kind::Area) {
+                shade(
+                    &mut chart,
                     "area",
                     &mapped,
-                    &ink,
                     None,
-                    fraction(args, "fill_opacity", 0.22)?,
+                    ys.map(a.f64_or("baseline", 0.)?)?,
+                    0.22,
                 )?;
             } else {
-                chart.path("curve", &mapped, &ink, Some(width), 1.)?;
+                chart.path("curve", &mapped, &ink, Some(width()?), 1.)?;
             }
         }
-        Kind::Band => {
-            let data = required(args, "data")?.list()?;
-            if data.len().saturating_mul(2) > plot::MAX_POINTS {
+        Kind::Band | Kind::ErrorBars => {
+            let data = a.list("data")?;
+            let width = width()?;
+            let band = matches!(kind, Kind::Band);
+            if band && data.len().saturating_mul(2) > plot::MAX_POINTS {
                 return Err("BandPlot has too many rows; reduce data before plotting".into());
             }
-            let mut lower = Vec::with_capacity(data.len());
-            let mut upper = Vec::with_capacity(data.len());
+            let mut lower = Vec::new();
+            let mut upper = Vec::new();
             let mut previous = None;
+            let half = a.nonnegative_f64_unit("cap_size", Unit::Length, 8.)? * 0.5;
             for (index, row) in data.iter().enumerate() {
-                let x = math::to_f64(field(row, "x")?.number()?.value)?;
-                let low = math::to_f64(field(row, "low")?.number()?.value)?;
-                let high = math::to_f64(field(row, "high")?.number()?.value)?;
-                if previous.is_some_and(|previous| x <= previous) || low > high {
-                    return Err(format!(
-                        "BandPlot row {} requires increasing x and low <= high",
-                        index + 1
-                    ));
+                let r = Args::new(row.fields()?);
+                let (x, low, high) = (r.f64("x")?, r.f64("low")?, r.f64("high")?);
+                if low > high {
+                    return Err(format!("{name} row {} requires low <= high", index + 1));
                 }
-                previous = Some(x);
-                lower.push([xs.map(x)?, ys.map(low)?]);
-                upper.push([xs.map(x)?, ys.map(high)?]);
+                let (px, lo, hi) = (xs.map(x)?, ys.map(low)?, ys.map(high)?);
+                if band {
+                    if previous.is_some_and(|p| x <= p) {
+                        return Err(format!("BandPlot row {} requires increasing x", index + 1));
+                    }
+                    previous = Some(x);
+                    lower.push([px, lo]);
+                    upper.push([px, hi]);
+                } else {
+                    if lo != hi {
+                        chart.line(&format!("bar/{index}"), [px, lo], [px, hi], &ink, width, 1.)?;
+                    }
+                    if half > 0. {
+                        for (end, y) in [("low", lo), ("high", hi)] {
+                            chart.line(
+                                &format!("{end}/{index}"),
+                                [px - half, y],
+                                [px + half, y],
+                                &ink,
+                                width,
+                                1.,
+                            )?;
+                            if lo == hi {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            lower.extend(upper.into_iter().rev());
-            chart.path(
-                "band",
-                &lower,
-                &ink,
-                None,
-                fraction(args, "fill_opacity", 0.20)?,
+            if band {
+                shade(&mut chart, "band", &lower, Some(&upper), 0., 0.20)?;
+            }
+        }
+        Kind::Stem => {
+            let width = width()?;
+            let baseline = ys.map(a.f64_or("baseline", 0.)?)?;
+            let radius = math::from_f64(a.positive_f64("radius", 3.)?)?;
+            let opacity = Value::scalar(1);
+            for (i, item) in a.list("data")?.iter().enumerate() {
+                let [x, y] = map_point(i, row((i, item))?, xs, ys)?;
+                if baseline != y {
+                    chart.line(&format!("stem/{i}"), [x, baseline], [x, y], &ink, width, 1.)?;
+                }
+                chart.dot(&format!("point/{i}"), [x, y], &ink, radius, &opacity)?;
+            }
+        }
+        Kind::Stack => {
+            let mut x = f64_list(a.req("x")?)?;
+            if !(2..=plot::MAX_POINTS / 2).contains(&x.len()) || x.windows(2).any(|w| w[0] >= w[1])
+            {
+                return Err(format!(
+                    "StackedAreaPlot requires 2 to {} strictly increasing x values",
+                    plot::MAX_POINTS / 2
+                ));
+            }
+            for value in &mut x {
+                *value = xs.map(*value)?;
+            }
+            let bands = intervals(
+                a.list("values")?,
+                a.f64_or("baseline", 0.)?,
+                true,
+                &mut context,
             )?;
+            if bands[0].len() != x.len() {
+                return Err("StackedAreaPlot requires one value per x in each series".into());
+            }
+            let colors = series_colors(a, bands.len())?;
+            let opacity = a.f64_in("fill_opacity", 0., 1., 1.)?;
+            let mut lower = Vec::with_capacity(x.len());
+            let mut upper = Vec::with_capacity(x.len());
+            for (i, band) in bands.iter().enumerate() {
+                lower.clear();
+                upper.clear();
+                for (&x, &[lo, hi]) in x.iter().zip(band) {
+                    if hi < lo {
+                        return Err("StackedAreaPlot values must be nonnegative".into());
+                    }
+                    lower.push([x, ys.map(lo)?]);
+                    upper.push([x, ys.map(hi)?]);
+                }
+                chart.filled_area(
+                    &format!("band/{i}"),
+                    &upper,
+                    Some(&lower),
+                    0.,
+                    &colors[i],
+                    opacity,
+                )?;
+            }
         }
         Kind::Histogram => {
-            let values = numbers(args, "values")?;
-            if values.len() > max_values || values.len() > max_work {
-                return Err(
-                    "Histogram input exceeds the configured sample/operation budget".into(),
-                );
-            }
-            if args.contains_key("bins") && args.contains_key("edges") {
+            let values = checked_values(max_values.min(max_work), "Histogram input")?;
+            if a.opt("bins").is_some() && a.opt("edges").is_some() {
                 return Err("Histogram accepts bins or explicit edges, not both".into());
             }
-            let edges = if args.contains_key("edges") {
-                numbers(args, "edges")?
-            } else {
-                plot::bin_edges(xs.domain, integer(args, "bins", 20, plot::MAX_BINS)?)?
+            let edges = match a.opt("edges") {
+                Some(edges) => f64_list(edges)?,
+                None => plot::bin_edges(xs.domain, a.usize_in("bins", 1, plot::MAX_BINS, 20)?)?,
             };
-            for edge in &edges {
-                xs.map(*edge)?;
+            for &edge in &edges {
+                xs.map(edge)?;
             }
             let heights = plot::histogram(
                 &values,
                 &edges,
-                Normalization::parse(text(args, "normalization", "count")?)?,
+                Normalization::parse(a.str_or("normalization", "count")?)?,
             )?;
             let baseline = ys.map(0.)?;
-            let gap = fraction(args, "gap", 0.08)?;
+            let gap = a.f64_in("gap", 0., 1., 0.08)?;
             if gap == 1. {
                 return Err("Histogram gap must be less than 1".into());
             }
@@ -525,7 +431,7 @@ fn evaluate(
                 let (left, right) = (xs.map(edges[index])?, xs.map(edges[index + 1])?);
                 let top = ys
                     .map(height)
-                    .map_err(|error| format!("Histogram bin {}: {error}", index + 1))?;
+                    .map_err(|e| format!("Histogram bin {}: {e}", index + 1))?;
                 if top == baseline {
                     continue;
                 }
@@ -539,9 +445,12 @@ fn evaluate(
                         ),
                         (
                             "width",
-                            scalar((right - left).abs() * (1. - gap), Unit::Length)?,
+                            Value::approx((right - left).abs() * (1. - gap), Unit::Length)?,
                         ),
-                        ("height", scalar((top - baseline).abs(), Unit::Length)?),
+                        (
+                            "height",
+                            Value::approx((top - baseline).abs(), Unit::Length)?,
+                        ),
                         ("fill", ink.clone()),
                     ],
                     None,
@@ -549,45 +458,20 @@ fn evaluate(
             }
         }
         Kind::Density | Kind::Normal => {
-            let options = DensityOptions {
-                domain: xs.domain,
-                points: integer(args, "points", 128, plot::MAX_POINTS)?,
-                bandwidth: args
-                    .get("bandwidth")
-                    .map(|value| math::to_f64(value.number()?.value))
-                    .transpose()?,
-                max_work,
-            };
+            let options = density_options(xs, plot::MAX_POINTS)?;
             let points = if matches!(kind, Kind::Density) {
-                let values = numbers(args, "values")?;
-                if values.len() > max_values {
-                    return Err("DensityPlot exceeds the configured sample budget".into());
-                }
-                plot::density(&values, options)?
+                plot::density(&checked_values(max_values, "DensityPlot")?, options)?
             } else {
-                plot::normal_density(num(args, "mean", 0.)?, num(args, "std_dev", 1.)?, options)?
+                plot::normal_density(a.f64_or("mean", 0.)?, a.f64_or("std_dev", 1.)?, options)?
             };
             let mapped = map_points(&points, xs, ys)?;
-            if boolean(args, "shade", true)? {
-                let baseline = ys.map(0.)?;
-                let mut area = mapped.clone();
-                area.push([area.last().expect("density points")[0], baseline]);
-                area.push([area[0][0], baseline]);
-                chart.path(
-                    "area",
-                    &area,
-                    &ink,
-                    None,
-                    fraction(args, "fill_opacity", 0.18)?,
-                )?;
+            if a.bool_or("shade", true)? {
+                shade(&mut chart, "area", &mapped, None, ys.map(0.)?, 0.18)?;
             }
-            chart.path("curve", &mapped, &ink, Some(width), 1.)?;
+            chart.path("curve", &mapped, &ink, Some(width()?), 1.)?;
         }
         Kind::Ecdf => {
-            let values = numbers(args, "values")?;
-            if values.len() > max_values || values.len() > max_work {
-                return Err("ECDFPlot exceeds the configured sample/operation budget".into());
-            }
+            let values = checked_values(max_values.min(max_work), "ECDFPlot")?;
             let mut points = plot::ecdf(&values)?;
             if !points.is_empty() {
                 if points[0][0] > xs.domain[0] {
@@ -601,35 +485,30 @@ fn evaluate(
                 "curve",
                 &map_points(&points, xs, ys)?,
                 &ink,
-                Some(width),
+                Some(width()?),
                 1.,
             )?;
         }
-        _ => unreachable!("handled constructor"),
+        Kind::Range | Kind::Legend | Kind::Pie | Kind::Violin => unreachable!(),
     }
     chart.finish()
 }
 
-fn legend(chart: &mut Chart<'_>, args: &OrdMap<String, Value>) -> Result<(), String> {
-    const PALETTE: [&str; 6] = ["blue3", "orange3", "green3", "purple3", "red3", "yellow3"];
-    let labels = required(args, "labels")?.list()?;
-    let colors = args.get("colors").map(Value::list).transpose()?;
-    if colors.is_some_and(|colors| colors.len() != labels.len()) {
-        return Err("Legend colors must have exactly one Color per label".into());
-    }
+fn legend(chart: &mut Chart<'_>, a: Args<'_>) -> Result<(), String> {
+    let labels = a.list("labels")?;
     if labels.len() > 100 {
         return Err("Legend supports at most 100 entries".into());
     }
-    let size = positive(num(args, "font_size", 14.)?, "font_size")?;
-    let gap = positive(num(args, "gap", 16.)?, "gap")?;
-    let swatch = positive(num(args, "swatch_width", 20.)?, "swatch_width")?;
-    let vertical = boolean(args, "vertical", false)?;
-    let font = required(args, "font")?;
+    let size = a.positive_f64("font_size", 14.)?;
+    let gap = a.positive_f64("gap", 16.)?;
+    let colors = series_colors(a, labels.len())?;
+    let swatch = a.positive_f64("swatch_width", 20.)?;
+    let vertical = a.bool_or("vertical", false)?;
+    let font = a.req("font")?;
+    let label_ink = paint_or(a, "fill", "light2")?;
     let mut cursor = 0.;
     for (index, label) in labels.iter().enumerate() {
-        let ink = colors
-            .map(|colors| Ok(colors[index].clone()))
-            .unwrap_or_else(|| color(&OrdMap::new(), "fill", PALETTE[index % PALETTE.len()]))?;
+        let ink = &colors[index];
         let (x, y) = if vertical {
             (0., index as f64 * (size + gap))
         } else {
@@ -639,33 +518,18 @@ fn legend(chart: &mut Chart<'_>, args: &OrdMap<String, Value>) -> Result<(), Str
             &format!("swatch/{index}"),
             [x - swatch / 2., y],
             [x + swatch / 2., y],
-            &ink,
+            ink,
             2.5,
             1.,
         )?;
-        chart.shape(
-            "Text",
+        let [text_width, _] = chart.text_measured(
             &format!("label/{index}"),
-            [
-                ("text", label.clone()),
-                ("font", font.clone()),
-                ("font_size", scalar(size, Unit::Length)?),
-                ("fill", color(args, "fill", "light2")?),
-            ],
-            None,
+            label.clone(),
+            font,
+            size,
+            &label_ink,
+            |[w, _]| [x + swatch / 2. + gap / 2. + w / 2., y],
         )?;
-        let Value::Element(element) = chart.children.last_mut().expect("legend label") else {
-            unreachable!()
-        };
-        let element = std::sync::Arc::make_mut(element);
-        let Geometry::Text { bounds, .. } = element.geometry.as_ref() else {
-            unreachable!()
-        };
-        let text_width = bounds.max.values[0] - bounds.min.values[0];
-        element.position = Vec2 {
-            values: [x + swatch / 2. + gap / 2. + text_width / 2., y],
-            unit: Unit::Length,
-        };
         cursor += swatch + gap + text_width + gap;
     }
     Ok(())

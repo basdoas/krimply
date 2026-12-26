@@ -5,47 +5,18 @@ pub mod graph;
 pub mod scroll;
 pub mod tree;
 
-use taffy::{Rect, prelude::*};
-
-struct Item {
-    position: [f64; 2],
-    size: [f64; 2],
+pub(crate) fn inset(len: f64, pad: f64) -> f64 {
+    (len - 2. * pad).max(0.)
 }
 
-struct Flow {
-    size: [f64; 2],
-    items: Vec<Item>,
+pub(crate) fn union_bounds(dst: &mut [f64; 4], src: [f64; 4]) {
+    for axis in 0..2 {
+        dst[axis] = dst[axis].min(src[axis]);
+        dst[axis + 2] = dst[axis + 2].max(src[axis + 2]);
+    }
 }
 
-/// Compute flat flex layout without rounding. Each child result uses input order.
-fn flex(
-    style: Style,
-    children: impl ExactSizeIterator<Item = Result<Style, String>>,
-    available: Size<AvailableSpace>,
-) -> Result<Flow, String> {
-    let mut tree: TaffyTree<()> = TaffyTree::with_capacity(children.len() + 1);
-    tree.disable_rounding();
-    let nodes = children
-        .map(|child| tree.new_leaf(child?).map_err(|error| error.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let root = tree
-        .new_with_children(style, &nodes)
-        .map_err(|error| error.to_string())?;
-    tree.compute_layout(root, available)
-        .map_err(|error| error.to_string())?;
-    let root = tree.layout(root).map_err(|error| error.to_string())?;
-    let size = [f64::from(root.size.width), f64::from(root.size.height)];
-    let items = nodes
-        .into_iter()
-        .map(|node| {
-            let layout = tree.layout(node).map_err(|error| error.to_string())?;
-            let position = [f64::from(layout.location.x), f64::from(layout.location.y)];
-            let size = [f64::from(layout.size.width), f64::from(layout.size.height)];
-            if position.iter().chain(size.iter()).any(|v| !v.is_finite()) {
-                return Err("Taffy layout overflow".into());
-            }
-            Ok(Item { position, size })
-        })
-        .collect::<Result<_, String>>()?;
-    Ok(Flow { size, items })
+pub(crate) fn resolve_len(dim: Option<impl tree::Dimension>) -> Result<Option<f64>, String> {
+    dim.map(|d| ika_animation::math::to_f64(d.value()))
+        .transpose()
 }

@@ -1,4 +1,4 @@
-# Ebi CLI
+# CLI
 
 The [desktop CLI installer](../editor/cli.md) adds both `ebi` and
 `shrimply`. Run Ebi tools directly with `ebi` or through `shrimply ebi`.
@@ -8,6 +8,8 @@ The standalone `ebi` binary also supports these tools.
 $ shrimply ebi check scene.ebi
 $ shrimply ebi watch scene.ebi --output preview.png
 $ shrimply ebi render scene.ebi --time 500ms --output frame.png
+$ shrimply ebi render deck.ebi --page 2 --output slide-02.png
+$ shrimply ebi pages deck.ebi --output slides/
 $ shrimply ebi video scene.ebi --output animation.mp4
 ```
 
@@ -50,16 +52,17 @@ under `shrimply ebi`.
   native geometry checks.
 * `fmt FILE`: prints canonical formatted source without evaluating it. Use
   `--check` to exit 1 if changes are needed, `--write` to update in place
-  atomically, or `-` for stdin. Layout flags: `--indent-width 4`,
-  `--line-width 100`, `--tabs`. Combine `lint`/`check --check-format`
+  atomically, or `-` for stdin. Layout flags: `--indent-width 2`,
+  `--line-width 80`, `--tabs`. Combine `lint`/`check --check-format`
   with `--deny-warnings` to enforce formatting (code `F101`).
 * `duration`: computes exact timeline duration without rendering. Reports
   `forever` (with the finite prefix) for explicit indefinite animations.
 * `inspect`: exports source dependencies, reflected inputs, resolved types
   and symbols, temporal layout, verification evidence, and diagnostics as JSON.
-* `render` / `video` / `watch`: render a single frame (`--time` or
-  `--frame`), export H.264 MP4 video, or watch for filesystem
-  changes and re-render automatically. Video export requires a finite
+* `render` / `pages` / `video` / `watch`: render a single frame (`--time`,
+  `--frame`, or 1-based `--page`), render every presentation page to an output
+  directory (`pages --output DIR`), export H.264 MP4 video, or watch for
+  filesystem changes and re-render automatically. Video export requires a finite
   `--duration` for indefinite scenes.
 * `profile`: measures preparation and cold/warm frame passes without
   rasterizing or encoding PNGs.

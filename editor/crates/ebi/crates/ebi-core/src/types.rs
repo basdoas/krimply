@@ -164,26 +164,15 @@ pub struct SignalRef {
     pub ty: Arc<Type>,
 }
 
-/// Explicit effects a function may observe. An empty set is a pure contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FnCapability {
-    Mut,
-    Sig,
-    Ref,
+// Explicit effects a function may observe. An empty set is a pure contract.
+define_string_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum FnCapability ("function capability") { Mut => "mut", Sig => "sig", Ref => "ref" }
 }
 impl FnCapability {
     pub const ALL: [Self; 3] = [Self::Mut, Self::Sig, Self::Ref];
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Mut => "mut",
-            Self::Sig => "sig",
-            Self::Ref => "ref",
-        }
-    }
     pub fn named(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|capability| capability.name() == name)
+        Self::parse(name).ok()
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,15 +198,12 @@ impl FnCapabilities {
 }
 impl std::fmt::Display for FnCapabilities {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut separator = "";
-        for capability in FnCapability::ALL
-            .into_iter()
-            .filter(|capability| self.contains(*capability))
-        {
-            write!(f, "{separator}{}", capability.name())?;
-            separator = ", ";
-        }
-        Ok(())
+        fmt_joined(
+            f,
+            FnCapability::ALL.into_iter().filter(|c| self.contains(*c)),
+            ", ",
+            |f, c| f.write_str(c.name()),
+        )
     }
 }
 
@@ -255,6 +241,51 @@ impl Signature {
 }
 
 impl Type {
+    pub fn num(unit: Unit) -> Self {
+        Self::Numeric(unit)
+    }
+    pub fn number() -> Self {
+        Self::Numeric(Unit::Number)
+    }
+    pub fn length() -> Self {
+        Self::Numeric(Unit::Length)
+    }
+    pub fn duration() -> Self {
+        Self::Numeric(Unit::Duration)
+    }
+    pub fn angle() -> Self {
+        Self::Numeric(Unit::Angle)
+    }
+    pub fn percent() -> Self {
+        Self::Numeric(Unit::Percent)
+    }
+    pub fn list(inner: Self) -> Self {
+        Self::List(Box::new(inner), ListLength::Unknown)
+    }
+    pub fn vec(inner: Self, len: usize) -> Self {
+        Self::List(Box::new(inner), ListLength::Exact(len))
+    }
+    pub fn opt(inner: Self) -> Self {
+        Self::Option(Box::new(inner))
+    }
+    pub fn array(inner: Self) -> Self {
+        Self::Array(Box::new(inner))
+    }
+    pub fn signal(inner: Self) -> Self {
+        Self::Signal(Box::new(inner))
+    }
+    pub fn curve(inner: Self) -> Self {
+        Self::Curve(Box::new(inner))
+    }
+    pub fn series(inner: Self) -> Self {
+        Self::Series(Box::new(inner))
+    }
+    pub fn record(fields: impl IntoIterator<Item = (impl Into<String>, Self)>) -> Self {
+        Self::Record(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+    pub fn union_of(types: impl IntoIterator<Item = Self>) -> Self {
+        Self::union(types).expect("nonempty union")
+    }
     pub(crate) fn accepts_union(alternatives: &[Self], actual: &Self) -> bool {
         match actual {
             Self::Union(types) => {
@@ -275,7 +306,11 @@ impl Type {
             Self::Record(fields) => fields.get(name).cloned().ok_or_else(|| {
                 format!(
                     "unknown field '{name}'; available fields: {}",
-                    fields.keys().cloned().collect::<Vec<_>>().join(", ")
+                    fields
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )
             }),
             Self::Union(alternatives) => Self::union(
@@ -571,17 +606,56 @@ impl Type {
     pub fn without_list_lengths(self) -> Self {
         self.widen(Widening::ListLengths)
     }
+    pub(crate) fn try_visit_children<E>(
+        &self,
+        f: &mut impl FnMut(&Type) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::List(t, _)
+            | Self::Option(t)
+            | Self::Array(t)
+            | Self::Series(t)
+            | Self::Signal(t)
+            | Self::Curve(t)
+            | Self::DataFrame { row: t, .. } => f(t),
+            Self::Record(fields) => fields.values().try_for_each(f),
+            Self::Union(alts) => alts.iter().try_for_each(f),
+            Self::Enum { variants, .. } => variants.values().flatten().try_for_each(f),
+            _ => Ok(()),
+        }
+    }
+    fn map_children(self, f: &mut impl FnMut(Type) -> Type) -> Self {
+        match self {
+            Self::List(t, length) => Self::List(Box::new(f(*t)), length),
+            Self::Option(t) => Self::Option(Box::new(f(*t))),
+            Self::Array(t) => Self::Array(Box::new(f(*t))),
+            Self::Signal(t) => Self::Signal(Box::new(f(*t))),
+            Self::Curve(t) => Self::Curve(Box::new(f(*t))),
+            Self::Series(t) => Self::Series(Box::new(f(*t))),
+            Self::DataFrame { row, groups } => Self::DataFrame {
+                row: Box::new(f(*row)),
+                groups,
+            },
+            Self::Union(alts) => {
+                Self::union(alts.into_iter().map(f)).expect("nonempty checked union")
+            }
+            Self::Record(fields) => {
+                Self::Record(fields.into_iter().map(|(k, v)| (k, f(v))).collect())
+            }
+            other => other,
+        }
+    }
     fn widen(self, mode: Widening) -> Self {
-        let editable = mode != Widening::Literals;
-        let literals = mode != Widening::ListLengths;
-        let live = mode == Widening::Signal;
+        let (editable, literals, live) = (
+            mode != Widening::Literals,
+            mode != Widening::ListLengths,
+            mode == Widening::Signal,
+        );
         match self {
             Self::StringLiteral(_) if literals => Self::String,
-            Self::RefinedNumeric(domain) if live || literals && domain.is_singleton() => {
-                Self::Numeric(domain.unit)
+            Self::RefinedNumeric(d) if live || literals && d.is_singleton() => {
+                Self::Numeric(d.unit)
             }
-            Self::Union(types) => Self::union(types.into_iter().map(|ty| ty.widen(mode)))
-                .expect("nonempty checked union"),
             Self::List(inner, length) => Self::List(
                 Box::new(inner.widen(mode)),
                 if editable {
@@ -590,17 +664,9 @@ impl Type {
                     length
                 },
             ),
-            Self::Option(inner) => Self::Option(Box::new(inner.widen(mode))),
-            Self::Array(inner) => Self::Array(Box::new(inner.widen(mode))),
-            Self::Signal(inner) => Self::Signal(Box::new(inner.widen(mode))),
             Self::Curve(inner) => Self::Curve(Box::new(inner.widen(Widening::Literals))),
-            Self::Record(fields) => Self::Record(
-                fields
-                    .into_iter()
-                    .map(|(name, ty)| (name, ty.widen(mode)))
-                    .collect(),
-            ),
-            ty => ty,
+            Self::Series(_) | Self::DataFrame { .. } => self,
+            other => other.map_children(&mut |ty| ty.widen(mode)),
         }
     }
     pub fn unresolved(&self) -> bool {
@@ -610,26 +676,15 @@ impl Type {
     pub fn is_concrete(&self) -> bool {
         !self.incomplete(false)
     }
+    fn any_child(&self, predicate: &impl Fn(&Type) -> bool) -> bool {
+        self.try_visit_children(&mut |ty| if predicate(ty) { Err(()) } else { Ok(()) })
+            .is_err()
+    }
     fn incomplete(&self, symbolic_parameters: bool) -> bool {
         match self {
             Self::Unknown => true,
             Self::Variable(_) | Self::BoundedVariable(..) => !symbolic_parameters,
-            Self::List(t, _)
-            | Self::Option(t)
-            | Self::Array(t)
-            | Self::Series(t)
-            | Self::Signal(t)
-            | Self::Curve(t) => t.incomplete(symbolic_parameters),
-            Self::DataFrame { row, .. } => row.incomplete(symbolic_parameters),
-            Self::Record(fields) => fields.values().any(|ty| ty.incomplete(symbolic_parameters)),
-            Self::Union(alternatives) => alternatives
-                .iter()
-                .any(|ty| ty.incomplete(symbolic_parameters)),
-            Self::Enum { variants, .. } => variants
-                .values()
-                .flatten()
-                .any(|ty| ty.incomplete(symbolic_parameters)),
-            _ => false,
+            _ => self.any_child(&|ty| ty.incomplete(symbolic_parameters)),
         }
     }
     pub fn contains_function(&self) -> bool {
@@ -651,24 +706,12 @@ impl Type {
             return true;
         }
         match self {
-            Self::List(t, _)
-            | Self::Option(t)
-            | Self::Array(t)
-            | Self::Series(t)
-            | Self::Signal(t)
-            | Self::Curve(t) => t.contains(predicate),
-            Self::DataFrame { row, .. } => row.contains(predicate),
-            Self::Record(fields) => fields.values().any(|ty| ty.contains(predicate)),
-            Self::Union(alternatives) => alternatives.iter().any(|ty| ty.contains(predicate)),
-            Self::Enum { variants, .. } => {
-                variants.values().flatten().any(|ty| ty.contains(predicate))
-            }
             // A callable's arguments and result are future values, not payloads it contains.
             Self::Function(_) | Self::Overloaded(_) => false,
             Self::BoundedVariable(_, bound) => {
                 matches!(bound.as_ref(), TypeBound::Type(ty) if ty.contains(predicate))
             }
-            _ => false,
+            _ => self.any_child(&|ty| ty.contains(predicate)),
         }
     }
     pub fn accepts(&self, actual: &Type) -> bool {
@@ -721,66 +764,41 @@ impl Type {
                 _ => false,
             }
     }
-    pub fn readable(&self) -> bool {
+    fn check_readable(&self, external: bool) -> bool {
         match self {
             Self::Bool
             | Self::String
             | Self::StringLiteral(_)
-            | Self::Code(_)
             | Self::Numeric(_)
             | Self::RefinedNumeric(_)
             | Self::Fraction
-            | Self::Color => true,
-            Self::Font => false,
-            Self::Texture => true,
+            | Self::Color
+            | Self::Data
+            | Self::Dict => true,
+            Self::Code(_) | Self::Texture => !external,
             Self::BoundedVariable(_, bound) => match bound.as_ref() {
-                TypeBound::Readable | TypeBound::Reflectable | TypeBound::Numeric => true,
-                TypeBound::Type(ty) => ty.readable(),
+                TypeBound::Reflectable | TypeBound::Numeric => true,
+                TypeBound::Readable => !external,
+                TypeBound::Type(ty) => ty.check_readable(external),
             },
-            Self::Data => true,
-            Self::Dict => true,
-            Self::Enum { variants, .. } => variants.values().flatten().all(Self::readable),
-            Self::List(t, _) | Self::Array(t) | Self::Option(t) => t.readable(),
-            Self::Record(fields) => fields.values().all(Self::readable),
-            Self::Union(alternatives) => {
-                !alternatives.is_empty() && alternatives.iter().all(Self::readable)
-            }
+            Self::Union(alts) if alts.is_empty() => false,
+            Self::Enum { .. }
+            | Self::List(..)
+            | Self::Array(_)
+            | Self::Option(_)
+            | Self::Record(_)
+            | Self::Union(_) => !self.any_child(&|ty| !ty.check_readable(external)),
             _ => false,
         }
     }
+    pub fn readable(&self) -> bool {
+        self.check_readable(false)
+    }
     pub fn data_convertible(&self) -> bool {
-        match self {
-            Self::Font | Self::Code(_) | Self::Texture => false,
-            Self::BoundedVariable(_, bound) => match bound.as_ref() {
-                TypeBound::Numeric | TypeBound::Reflectable => true,
-                TypeBound::Type(ty) => ty.data_convertible(),
-                TypeBound::Readable => false,
-            },
-            Self::List(t, _) | Self::Array(t) | Self::Option(t) => t.data_convertible(),
-            Self::Record(fields) => fields.values().all(Self::data_convertible),
-            Self::Enum { variants, .. } => variants.values().flatten().all(Self::data_convertible),
-            Self::Union(alternatives) => {
-                !alternatives.is_empty() && alternatives.iter().all(Self::data_convertible)
-            }
-            _ => self.readable(),
-        }
+        self.check_readable(true)
     }
     pub fn reflectable(&self) -> bool {
-        match self {
-            Self::Font | Self::Code(_) | Self::Texture => false,
-            Self::BoundedVariable(_, bound) => match bound.as_ref() {
-                TypeBound::Reflectable | TypeBound::Numeric => true,
-                TypeBound::Type(ty) => ty.reflectable(),
-                _ => false,
-            },
-            Self::Enum { variants, .. } => variants.values().flatten().all(Self::reflectable),
-            Self::List(t, _) | Self::Array(t) | Self::Option(t) => t.reflectable(),
-            Self::Record(fields) => fields.values().all(Self::reflectable),
-            Self::Union(alternatives) => {
-                !alternatives.is_empty() && alternatives.iter().all(Self::reflectable)
-            }
-            _ => self.readable(),
-        }
+        self.check_readable(true)
     }
     pub fn substitute(&self, bindings: &BTreeMap<String, Type>) -> Type {
         match self {
@@ -790,34 +808,13 @@ impl Type {
                     Self::BoundedVariable(name.clone(), Box::new(bound.substitute(bindings)))
                 })
             }
-            Self::Function(signature) => Self::Function(signature.substitute(bindings)),
-            Self::Overloaded(signatures) => Self::Overloaded(
-                signatures
-                    .iter()
-                    .map(|signature| signature.substitute(bindings))
-                    .collect(),
-            ),
-            Self::List(t, length) => Self::List(Box::new(t.substitute(bindings)), *length),
-            Self::Option(t) => Self::Option(Box::new(t.substitute(bindings))),
-            Self::Array(t) => Self::Array(Box::new(t.substitute(bindings))),
-            Self::Signal(t) => Self::Signal(Box::new(t.substitute(bindings))),
-            Self::Curve(t) => Self::Curve(Box::new(t.substitute(bindings))),
-            Self::Series(t) => Self::Series(Box::new(t.substitute(bindings))),
-            Self::DataFrame { row, groups } => Self::DataFrame {
-                row: Box::new(row.substitute(bindings)),
-                groups: groups.clone(),
-            },
-            Self::Union(alternatives) => {
-                Self::union(alternatives.iter().map(|ty| ty.substitute(bindings)))
-                    .expect("nonempty checked union")
+            Self::Function(sig) => Self::Function(sig.substitute(bindings)),
+            Self::Overloaded(sigs) => {
+                Self::Overloaded(sigs.iter().map(|s| s.substitute(bindings)).collect())
             }
-            Self::Record(fields) => Self::Record(
-                fields
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.substitute(bindings)))
-                    .collect(),
-            ),
-            _ => self.clone(),
+            other => other
+                .clone()
+                .map_children(&mut |ty| ty.substitute(bindings)),
         }
     }
 }
@@ -917,68 +914,59 @@ impl std::fmt::Display for Type {
             Self::Series(t) => write!(f, "Series<{t}>"),
             Self::List(t, ListLength::Unknown) => write!(f, "List<{t}>"),
             Self::List(t, ListLength::Exact(length)) => write!(f, "List<{t},{length}>"),
-            Self::Union(alternatives) => {
-                for (index, ty) in alternatives.iter().enumerate() {
-                    if index > 0 {
-                        write!(f, " | ")?;
-                    }
-                    write!(f, "{ty}")?;
-                }
-                Ok(())
-            }
+            Self::Union(alts) => fmt_joined(f, alts, " | ", |f, ty| write!(f, "{ty}")),
             Self::Option(t) => write!(f, "Option<{t}>"),
             Self::Array(t) => write!(f, "Array<{t}>"),
             Self::Record(fields) => {
                 write!(f, "{{ ")?;
-                for (i, (name, ty)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{name}: {ty}")?;
-                }
+                fmt_joined(f, fields, ", ", |f, (name, ty)| write!(f, "{name}: {ty}"))?;
                 write!(f, " }}")
             }
             Self::Enum { name, .. } | Self::Variable(name) | Self::BoundedVariable(name, _) => {
                 write!(f, "{name}")
             }
-            Self::Function(sig) => {
-                write!(f, "fn")?;
-                if !sig.capabilities.is_pure() {
-                    write!(f, "<{}>", sig.capabilities)?;
-                }
-                write!(f, "(")?;
-                for (i, parameter) in sig.parameters.iter().enumerate() {
-                    let name = &parameter.name;
-                    let ty = &parameter.ty;
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    if parameter.kind != BindingKind::Let {
-                        write!(
-                            f,
-                            "{} ",
-                            if parameter.kind == BindingKind::Sig {
-                                "sig"
-                            } else {
-                                "mut"
-                            }
-                        )?;
-                    }
-                    write!(f, "{name}: {ty}")?;
-                }
-                write!(f, "): {}", sig.result)
-            }
-            Self::Overloaded(signatures) => {
-                for (index, signature) in signatures.iter().enumerate() {
-                    if index > 0 {
-                        write!(f, " | ")?;
-                    }
-                    write!(f, "{}", Self::Function(signature.clone()))?;
-                }
-                Ok(())
-            }
+            Self::Function(sig) => fmt_signature(f, sig),
+            Self::Overloaded(sigs) => fmt_joined(f, sigs, " | ", fmt_signature),
         }
     }
+}
+
+fn fmt_joined<I: IntoIterator>(
+    f: &mut std::fmt::Formatter<'_>,
+    items: I,
+    sep: &str,
+    mut write_item: impl FnMut(&mut std::fmt::Formatter<'_>, I::Item) -> std::fmt::Result,
+) -> std::fmt::Result {
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            f.write_str(sep)?;
+        }
+        write_item(f, item)?;
+    }
+    Ok(())
+}
+
+fn fmt_signature(f: &mut std::fmt::Formatter<'_>, sig: &Signature) -> std::fmt::Result {
+    write!(f, "fn")?;
+    if !sig.capabilities.is_pure() {
+        write!(f, "<{}>", sig.capabilities)?;
+    }
+    write!(f, "(")?;
+    fmt_joined(f, &sig.parameters, ", ", |f, p| {
+        if p.kind != BindingKind::Let {
+            write!(
+                f,
+                "{} ",
+                if p.kind == BindingKind::Sig {
+                    "sig"
+                } else {
+                    "mut"
+                }
+            )?;
+        }
+        write!(f, "{}: {}", p.name, p.ty)
+    })?;
+    write!(f, "): {}", sig.result)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1062,6 +1050,15 @@ pub struct Vec2 {
     pub unit: Unit,
 }
 impl Vec2 {
+    pub fn new(x: f64, y: f64, unit: Unit) -> Self {
+        Self {
+            values: [x, y],
+            unit,
+        }
+    }
+    pub fn length(x: f64, y: f64) -> Self {
+        Self::new(x, y, Unit::Length)
+    }
     pub fn zero(unit: Unit) -> Self {
         Self {
             values: [0.0; 2],
@@ -1120,6 +1117,44 @@ pub enum Value {
 }
 
 impl Value {
+    pub fn num(value: Fraction, unit: Unit) -> Self {
+        Self::Number(Number { value, unit })
+    }
+    pub fn scalar(value: impl Into<Fraction>) -> Self {
+        Self::num(value.into(), Unit::Number)
+    }
+    pub fn length(value: impl Into<Fraction>) -> Self {
+        Self::num(value.into(), Unit::Length)
+    }
+    pub fn duration(value: impl Into<Fraction>) -> Self {
+        Self::num(value.into(), Unit::Duration)
+    }
+    pub fn approx(value: f64, unit: Unit) -> Result<Self, String> {
+        Ok(Self::num(crate::math::from_f64(value)?, unit))
+    }
+    pub fn some(value: Self) -> Self {
+        Self::Some(Arc::new(value))
+    }
+    pub fn opt(value: Option<Self>) -> Self {
+        value.map_or(Self::None, Self::some)
+    }
+    pub fn record(fields: impl IntoIterator<Item = (impl Into<String>, Self)>) -> Self {
+        Self::Record(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+    pub fn number(&self) -> Result<Number, String> {
+        self.as_number()
+            .ok_or_else(|| "expected a numeric value".into())
+    }
+    pub(crate) fn as_number(&self) -> Option<Number> {
+        match self {
+            Self::Number(n) => Some(*n),
+            Self::Fraction(value) => Some(Number {
+                value: *value,
+                unit: Unit::Number,
+            }),
+            _ => None,
+        }
+    }
     pub fn ty(&self) -> Type {
         match self {
             Self::Unit => Type::Unit,
@@ -1214,8 +1249,7 @@ impl Value {
                     list.values
                         .iter()
                         .map(|value| value.with_type(inner))
-                        .collect::<Result<Vec<_>, _>>()?
-                        .into()
+                        .collect::<Result<crate::Values, _>>()?
                 },
             )),
             (Type::Array(inner), Self::Array { shape, values, .. }) => Self::Array {
@@ -1238,35 +1272,6 @@ impl Value {
             _ => self.clone(),
         })
     }
-    pub fn number(&self) -> Result<Number, String> {
-        self.as_number()
-            .ok_or_else(|| "expected a numeric value".into())
-    }
-    pub(crate) fn as_number(&self) -> Option<Number> {
-        match self {
-            Self::Number(n) => Some(*n),
-            Self::Fraction(value) => Some(Number {
-                value: *value,
-                unit: Unit::Number,
-            }),
-            _ => None,
-        }
-    }
-    pub fn string(&self) -> Result<&str, String> {
-        if let Self::String(v) = self {
-            Ok(v)
-        } else {
-            Err("expected a string".into())
-        }
-    }
-    pub fn boolean(&self) -> Result<bool, String> {
-        if let Self::Bool(v) = self {
-            Ok(*v)
-        } else {
-            Err("expected Bool".into())
-        }
-    }
-    /// Convert canonical numeric Lists at the native geometry boundary only.
     pub fn vector(&self) -> Result<(Vec<f64>, Unit), String> {
         let values = self.list()?;
         let mut unit = None;
@@ -1283,23 +1288,30 @@ impl Value {
             .collect::<Result<Vec<_>, String>>()?;
         Ok((values, unit.unwrap_or(Unit::Number)))
     }
-    pub fn vec2(&self) -> Result<Vec2, String> {
+    pub fn fixed_vector<const N: usize>(&self) -> Result<([f64; N], Unit), String> {
         let values = self.list()?;
-        if values.len() != 2 {
+        if values.len() != N {
             return Err(format!(
-                "expected a numeric List of length 2, found {} items",
+                "expected a numeric List of length {N}, found {} items",
                 values.len()
             ));
         }
-        let x = values[0].number()?;
-        let y = values[1].number()?;
-        if x.unit != y.unit {
-            return Err("coordinate List components must have matching units".into());
+        let mut out = [0.0; N];
+        let mut unit = Unit::Number;
+        for (i, item) in values.iter().enumerate() {
+            let n = item.number()?;
+            if i == 0 {
+                unit = n.unit;
+            } else if n.unit != unit {
+                return Err("coordinate List components must have matching units".into());
+            }
+            out[i] = crate::math::to_f64(n.value)?;
         }
-        Ok(Vec2 {
-            values: [crate::math::to_f64(x.value)?, crate::math::to_f64(y.value)?],
-            unit: x.unit,
-        })
+        Ok((out, unit))
+    }
+    pub fn vec2(&self) -> Result<Vec2, String> {
+        let (values, unit) = self.fixed_vector::<2>()?;
+        Ok(Vec2 { values, unit })
     }
     pub fn from_vector(values: Vec<f64>, unit: Unit) -> Result<Self, String> {
         let values = values
@@ -1330,8 +1342,30 @@ impl Value {
             },
             _ => self.list()?.get(key.number()?.usize()?).cloned(),
         };
-        Ok(value.map(|v| Self::Some(Arc::new(v))).unwrap_or(Self::None))
+        Ok(Self::opt(value))
     }
+}
+
+macro_rules! value_accessors {
+    ($($fn:ident -> $ret:ty : $variant:ident ($val:ident => $out:expr, $err:literal)),* $(,)?) => {
+        impl Value {
+            $(pub fn $fn(&self) -> Result<$ret, String> {
+                match self {
+                    Self::$variant($val) => Ok($out),
+                    _ => Err($err.into()),
+                }
+            })*
+        }
+    };
+}
+value_accessors! {
+    fields  -> &imbl::OrdMap<String, Value>          : Record(v => v, "expected a record"),
+    color   -> &Color                                : Color(v => v, "expected Color"),
+    element -> &Arc<Element>                         : Element(v => v, "expected Element"),
+    texture -> &Arc<crate::math::texture::Texture>   : Texture(v => v, "expected Texture"),
+    curve   -> &Arc<crate::curve::Curve>             : Curve(v => v, "expected Curve"),
+    string  -> &str                                  : String(v => v, "expected a string"),
+    boolean -> bool                                  : Bool(v => *v, "expected Bool"),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1368,6 +1402,21 @@ pub trait NativeEnum: Copy + Sized + 'static {
                 .iter()
                 .map(|(name, _)| ((*name).into(), vec![]))
                 .collect(),
+        }
+    }
+    fn variant_value(self) -> Value
+    where
+        Self: PartialEq,
+    {
+        let tag = Self::VARIANTS
+            .iter()
+            .find(|(_, value)| *value == self)
+            .expect("registered native enum variant")
+            .0;
+        Value::Variant {
+            ty: Arc::new(Self::ty()),
+            tag: tag.into(),
+            fields: vec![].into(),
         }
     }
 }

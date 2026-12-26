@@ -1,114 +1,244 @@
 use super::*;
 use crate::project::ItemAddress;
-use crate::timeline_operation::{SequenceTimeline, TimelineOperationContext};
+use crate::timeline_operation::SequenceTimeline;
 
-pub enum KeyAction {
-    Cancel,
-    Copy,
-    Cut,
-    Paste,
-    ReplaceProperties,
-    Group,
-    Ungroup,
-    Split { select_left: bool },
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TimelineCommand {
+    Context(ContextMenuAction),
+    Tool(TimelineTool),
+    ToggleTool,
+    SplitAtCursor,
+    TrimStart,
+    TrimEnd,
+    Duplicate,
+    SelectAll,
+    Deselect,
+    SelectForward,
+    ToggleEnabled,
+    AddComment,
+    ApplyAudioTransition,
+    PreviousEdit,
+    NextEdit,
+    ClipStart,
+    ClipEnd,
+    ScrollUp,
+    ScrollDown,
+    Fit,
+    ZoomIn,
+    ZoomOut,
+    Split,
+    SplitLeft,
     RippleTrim,
-    Delete { ripple: bool },
-    ToggleZoom,
+    RippleTrimEnd,
+    Delete,
+    RippleCut,
+    Zoom,
 }
 
-/// An immutable selection captured before presenting a native confirmation dialog.
 pub struct TrackDeletion {
     tracks: Vec<project::TrackAddress>,
 }
 
-impl KeyAction {
-    pub fn from_shortcut(command: shrimply_preferences_core::shortcuts::Command) -> Self {
-        use shrimply_preferences_core::shortcuts::Command;
-        match command {
-            Command::Copy => Self::Copy,
-            Command::Cut => Self::Cut,
-            Command::Paste => Self::Paste,
-            Command::ReplaceProperties => Self::ReplaceProperties,
-            Command::Group => Self::Group,
-            Command::Ungroup => Self::Ungroup,
-            Command::Split | Command::SplitLeft => Self::Split {
-                select_left: command == Command::SplitLeft,
-            },
-            Command::RippleTrim => Self::RippleTrim,
-            Command::Delete | Command::RippleCut => Self::Delete {
-                ripple: command == Command::RippleCut,
-            },
-            Command::Zoom => Self::ToggleZoom,
-            _ => unreachable!("timeline shortcut"),
-        }
-    }
-}
-
 impl Scene {
-    pub fn key_action(&mut self, action: KeyAction) -> Result<Option<ContextMenuRequest>, String> {
-        self.pointer_cancelled();
-        if matches!(action, KeyAction::Cancel) {
-            return Ok(None);
+    pub fn key_action(
+        &mut self,
+        action: TimelineCommand,
+    ) -> Result<Option<ContextMenuRequest>, String> {
+        let keep_seek = self.view.drag_mode == DragMode::Seek
+            && !matches!(
+                action,
+                TimelineCommand::RippleCut
+                    | TimelineCommand::RippleTrim
+                    | TimelineCommand::RippleTrimEnd
+                    | TimelineCommand::PreviousEdit
+                    | TimelineCommand::NextEdit
+                    | TimelineCommand::ClipStart
+                    | TimelineCommand::ClipEnd
+                    | TimelineCommand::Context(
+                        ContextMenuAction::OpenSequence | ContextMenuAction::FoldSequence
+                    )
+            );
+        if keep_seek {
+            if let Some(time) = self.pending.seek.take() {
+                player_state::seek_time(&self.player, time);
+            }
+        } else {
+            self.pointer_cancelled();
         }
-        let project = self.project.borrow();
-        self.context.selected = selection_state::selected_item_addresses(&self.selection, &project);
-        self.context.focus = selection_state::focused_item_address(&self.selection, &project);
-        self.context.folded_track = None;
-        self.context.scope = selection_state::active_scope(&self.selection);
-        self.context.tracks = selection_state::selected_track_addresses(&self.selection, &project);
-        drop(project);
-        let context = match action {
-            KeyAction::Copy => Some(ContextMenuAction::Copy),
-            KeyAction::Cut => Some(ContextMenuAction::Cut),
-            KeyAction::Paste => Some(ContextMenuAction::Paste),
-            KeyAction::ReplaceProperties => Some(ContextMenuAction::ReplaceProperties),
-            KeyAction::Group => Some(ContextMenuAction::Group),
-            KeyAction::Ungroup => Some(ContextMenuAction::Ungroup),
-            _ => None,
+        let action = if action == TimelineCommand::ToggleTool {
+            TimelineCommand::Tool(match self.preferences.tools.get().cursor {
+                CursorTool::Pointer => TimelineTool::Cut,
+                CursorTool::Cut => TimelineTool::Pointer,
+            })
+        } else {
+            action
         };
-        if let Some(action) = context {
-            return self.dispatch_context_action(action);
+        match action {
+            TimelineCommand::Tool(tool) => {
+                tool.activate(
+                    &self.preferences.store,
+                    tool.active(self.preferences.tools.get()),
+                );
+                return Ok(None);
+            }
+            TimelineCommand::ScrollUp | TimelineCommand::ScrollDown => {
+                let viewport = self.track_viewport();
+                let max = max_scroll_y(viewport.track_content_height, viewport.height);
+                let delta = if action == TimelineCommand::ScrollUp {
+                    -TRACK_HEIGHT
+                } else {
+                    TRACK_HEIGHT
+                };
+                self.scroll.vertical.cancel_scroll();
+                self.scroll.cancel_edges();
+                self.view.scroll_y = (self.view.scroll_y + delta).clamp(0., max);
+                return Ok(None);
+            }
+            TimelineCommand::Fit
+            | TimelineCommand::Zoom
+            | TimelineCommand::ZoomIn
+            | TimelineCommand::ZoomOut => {
+                self.keyboard_zoom(action);
+                return Ok(None);
+            }
+            _ => {}
         }
-        if matches!(action, KeyAction::ToggleZoom) {
-            self.toggle_zoom();
-            return Ok(None);
-        }
-        let mut edited = self.project.borrow().clone();
+        self.context = Default::default();
+        self.capture_context_selection();
         let scope = SequenceTimeline::new(self.context.scope.clone());
         let position = player_state::current_time(&self.player);
+        self.context.split_time = Some(position);
+        match action {
+            TimelineCommand::SplitAtCursor
+            | TimelineCommand::Split
+            | TimelineCommand::SplitLeft => {
+                let all =
+                    action != TimelineCommand::SplitAtCursor || self.context.selected.is_empty();
+                self.split_context_items(all, action == TimelineCommand::SplitLeft)?;
+                return Ok(None);
+            }
+            TimelineCommand::Context(command) => {
+                self.context.track = self.context.tracks.first().cloned();
+                let request = self.dispatch_context_action(command)?;
+                if matches!(
+                    request,
+                    Some(
+                        ContextMenuRequest::CreateSequence
+                            | ContextMenuRequest::AdjustClipSpeed
+                            | ContextMenuRequest::DeleteTracks { .. }
+                    )
+                ) {
+                    self.pointer_cancelled();
+                }
+                return Ok(request);
+            }
+            TimelineCommand::Duplicate => {
+                self.duplicate_selection()?;
+                return Ok(None);
+            }
+            TimelineCommand::SelectAll
+            | TimelineCommand::Deselect
+            | TimelineCommand::SelectForward => {
+                let project = self.project.borrow();
+                let selected = match action {
+                    TimelineCommand::SelectAll => scope.items(&project),
+                    TimelineCommand::Deselect => Vec::new(),
+                    TimelineCommand::SelectForward => scope
+                        .items(&project)
+                        .into_iter()
+                        .filter(|a| {
+                            project
+                                .timeline_item_times(a)
+                                .is_some_and(|(start, _)| start >= position)
+                        })
+                        .collect(),
+                    _ => unreachable!(),
+                };
+                let focus = selected.first().cloned();
+                selection_state::set_selected_gap(&self.selection, None);
+                selection_state::set_selected_item_addresses(
+                    &self.selection,
+                    &project,
+                    selected,
+                    focus,
+                );
+                return Ok(None);
+            }
+            TimelineCommand::PreviousEdit
+            | TimelineCommand::NextEdit
+            | TimelineCommand::ClipStart
+            | TimelineCommand::ClipEnd => {
+                let project = self.project.borrow();
+                let next = match action {
+                    TimelineCommand::ClipStart | TimelineCommand::ClipEnd => self
+                        .context
+                        .focus
+                        .as_ref()
+                        .and_then(|a| scope.timeline_item_times(&project, a))
+                        .map(|(start, end)| {
+                            if action == TimelineCommand::ClipStart {
+                                start
+                            } else {
+                                end
+                            }
+                        }),
+                    _ => {
+                        let edges = scope
+                            .items(&project)
+                            .into_iter()
+                            .filter_map(|a| project.timeline_item_times(&a))
+                            .flat_map(|(start, end)| [start, end]);
+                        if action == TimelineCommand::PreviousEdit {
+                            edges.filter(|&t| t < position).max()
+                        } else {
+                            edges.filter(|&t| t > position).min()
+                        }
+                    }
+                };
+                drop(project);
+                if let Some(time) = next {
+                    player_state::seek_time(&self.player, time);
+                }
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let mut edited = self.project.borrow().clone();
         let mut seek = None;
         let (message, selected) = match action {
-            KeyAction::Split { select_left } => {
-                let addresses = scope
-                    .items(&edited)
-                    .into_iter()
-                    .filter(|address| {
-                        scope
-                            .timeline_item_times(&edited, address)
-                            .is_some_and(|(start, end)| start < position && position < end)
-                    })
-                    .collect::<Vec<_>>();
-                let (left, right) =
-                    items::split_item_addresses(&scope, &mut edited, &addresses, position);
-                let selected = if select_left { left } else { right };
-                if selected.is_empty() {
-                    return Ok(None);
-                }
-                ("split-timeline-item", selected)
-            }
-            KeyAction::RippleTrim => {
-                let Some(result) = items::ripple_trim_item_addresses(
+            TimelineCommand::RippleTrim
+            | TimelineCommand::RippleTrimEnd
+            | TimelineCommand::TrimStart
+            | TimelineCommand::TrimEnd => {
+                let ripple = matches!(
+                    action,
+                    TimelineCommand::RippleTrim | TimelineCommand::RippleTrimEnd
+                );
+                let Some(result) = items::trim_item_addresses(
                     &scope,
                     &mut edited,
                     &self.context.selected,
                     position,
+                    matches!(
+                        action,
+                        TimelineCommand::RippleTrimEnd | TimelineCommand::TrimEnd
+                    ),
+                    ripple,
                 ) else {
                     return Ok(None);
                 };
                 seek = Some(result.shifted_position);
-                ("ripple-trim-timeline-items", result.selection)
+                (
+                    if ripple {
+                        "ripple-trim-timeline-items"
+                    } else {
+                        "trim-timeline-items"
+                    },
+                    result.selection,
+                )
             }
-            KeyAction::Delete { ripple } => {
+            TimelineCommand::Delete | TimelineCommand::RippleCut => {
+                let ripple = action == TimelineCommand::RippleCut;
                 if let Some(gap) = selection_state::selected_gap(&self.selection) {
                     if items::delete_track_gap(&mut edited, gap).is_none() {
                         return Ok(None);
@@ -125,38 +255,196 @@ impl Scene {
                         };
                         seek = Some(result.shifted_position);
                     } else {
-                        for address in &self.context.selected {
-                            edited
-                                .take_item(address)
-                                .ok_or("Selected item no longer exists")?;
-                        }
+                        self.take_context_items(&mut edited, "Selected item no longer exists")?;
                     }
                 } else {
-                    let clip_count = self
+                    let clip_count: usize = self
                         .context
                         .tracks
                         .iter()
-                        .filter_map(|track| edited.track(track))
-                        .map(|track| match track {
-                            project::TrackRef::Comment(track) => track.items.len(),
-                            project::TrackRef::Caption(track) => track.items.len(),
-                            project::TrackRef::Video(track) => track.items.len(),
-                            project::TrackRef::Audio(track) => track.items.len(),
-                        })
+                        .filter_map(|t| edited.track(t))
+                        .map(|t| t.items().count())
                         .sum();
                     if clip_count > 0 {
+                        self.pointer_cancelled();
                         return Ok(Some(ContextMenuRequest::DeleteTracks { clip_count }));
                     }
-                    for track in &self.context.tracks {
-                        if !edited.remove_track(track) {
-                            return Err("Selected track no longer exists".into());
+                    let tracks = self.context.tracks.clone();
+                    self.remove_tracks_and_commit(&tracks, "Selected track no longer exists")?;
+                    selection_state::set_selected_gap(&self.selection, None);
+                    return Ok(None);
+                }
+                ("delete-timeline-selection", Vec::<ItemAddress>::new())
+            }
+            TimelineCommand::ToggleEnabled => {
+                use shrimply_property_model::timeline_value::{TimelineBase, TimelineBool};
+                let mut toggleable = Vec::new();
+                let mut any_disabled = false;
+                for address in &self.context.selected {
+                    match edited.item(address) {
+                        Some(project::ItemRef::Audio(item)) => {
+                            any_disabled |= !item.enabled;
+                            toggleable.push(address.clone());
+                        }
+                        Some(project::ItemRef::Video(item))
+                            if !item
+                                .visibility
+                                .expression
+                                .as_ref()
+                                .is_some_and(|e| e.enabled) =>
+                        {
+                            if let TimelineBase::Const(visible) = item.visibility.base {
+                                any_disabled |= !visible.get();
+                                toggleable.push(address.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if toggleable.is_empty() {
+                    return Ok(None);
+                }
+                let enable = any_disabled;
+                for address in &toggleable {
+                    match edited.item_mut(address) {
+                        Some(project::ItemMut::Audio(item)) => item.enabled = enable,
+                        Some(project::ItemMut::Video(item)) => {
+                            item.visibility.base = TimelineBase::Const(TimelineBool::from(enable));
+                        }
+                        _ => {}
+                    }
+                }
+                (
+                    "toggle-timeline-items-enabled",
+                    self.context.selected.clone(),
+                )
+            }
+            TimelineCommand::AddComment => {
+                let step = edited.frame_step();
+                let mut added_clip_marker = false;
+                for address in &self.context.selected {
+                    let track = address.track();
+                    let Some(local_pos) = edited
+                        .timeline_time_to_sequence(&track, position)
+                        .map(|t| t.snapped(step))
+                    else {
+                        continue;
+                    };
+                    match edited.item_mut(address) {
+                        Some(project::ItemMut::Video(item))
+                            if item.start <= local_pos
+                                && local_pos < item.end
+                                && !project::playback_speed_is_const_zero(&item.playback_speed) =>
+                        {
+                            let at = project::video_unwrapped_source_time(item, local_pos);
+                            item.markers
+                                .push(project::ClipMarker::new(at, String::new()));
+                            added_clip_marker = true;
+                        }
+                        Some(project::ItemMut::Audio(item))
+                            if item.start <= local_pos
+                                && local_pos < item.end
+                                && !project::playback_speed_is_const_zero(&item.playback_speed) =>
+                        {
+                            let at = project::audio_unwrapped_source_time(item, local_pos);
+                            item.markers
+                                .push(project::ClipMarker::new(at, String::new()));
+                            added_clip_marker = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if added_clip_marker {
+                    ("add-clip-marker", self.context.selected.clone())
+                } else {
+                    let key = crate::caption_creation::insert_comment_at(
+                        &mut edited,
+                        position,
+                        self.default_visual_duration(),
+                    );
+                    let address = selection_state::item_address(&edited, key)
+                        .expect("new comment item has an address");
+                    ("add-timeline-comment", vec![address])
+                }
+            }
+            TimelineCommand::ApplyAudioTransition => {
+                let target_dur = self
+                    .preferences
+                    .snapshot
+                    .with(|p| p.default_audio_transition_duration);
+                let step = edited.frame_step();
+                let selected_audio: Vec<_> = self
+                    .context
+                    .selected
+                    .iter()
+                    .filter(|a| a.kind() == project::ItemKind::Audio)
+                    .cloned()
+                    .collect();
+                let mut pairs = Vec::new();
+                for track_addr in scope.tracks(&edited) {
+                    if track_addr.kind() != project::ItemKind::Audio {
+                        continue;
+                    }
+                    let local_pos = edited
+                        .timeline_time_to_sequence(&track_addr, position)
+                        .map(|t| t.snapped(step));
+                    if selected_audio.is_empty() && local_pos.is_none() {
+                        continue;
+                    }
+                    let Some(project::TrackRef::Audio(track)) = edited.track(&track_addr) else {
+                        continue;
+                    };
+                    for pair in track.items.windows(2) {
+                        let (out_item, in_item) = (&pair[0], &pair[1]);
+                        if out_item.end != in_item.start
+                            || out_item.transitions.outro.is_some()
+                            || in_item.transitions.intro.is_some()
+                        {
+                            continue;
+                        }
+                        let out_addr = track_addr.item(out_item.id);
+                        let in_addr = track_addr.item(in_item.id);
+                        let include = if selected_audio.is_empty() {
+                            local_pos == Some(out_item.end)
+                        } else {
+                            selected_audio.contains(&out_addr) || selected_audio.contains(&in_addr)
+                        };
+                        if !include {
+                            continue;
+                        }
+                        let max_dur = panko_media::maximum_clip_transition_duration(
+                            out_item.end.saturating_sub(out_item.start),
+                            in_item.end.saturating_sub(in_item.start),
+                            out_item.transitions.intro.as_ref().map(|t| t.duration),
+                            in_item.transitions.outro.as_ref().map(|t| t.duration),
+                        );
+                        let dur = target_dur.min(max_dur).snapped(step).max(step).min(max_dur);
+                        let already_same =
+                            out_item.transitions.to_next.as_ref().is_some_and(|t| {
+                                t.target_item_id == in_item.id && t.duration == dur
+                            });
+                        if dur > Time::ZERO && !already_same {
+                            pairs.push((out_addr, in_addr, dur));
                         }
                     }
                 }
-                edited.prune_folded_sequences();
-                ("delete-timeline-selection", Vec::<ItemAddress>::new())
+                if pairs.is_empty() {
+                    return Ok(None);
+                }
+                let mut applied = false;
+                for (out_addr, in_addr, dur) in pairs {
+                    applied |=
+                        scope.apply_clip_transition(&mut edited, &out_addr, &in_addr, Some(dur));
+                }
+                if !applied {
+                    return Ok(None);
+                }
+                (
+                    "apply-default-audio-transition",
+                    self.context.selected.clone(),
+                )
             }
-            _ => unreachable!("context and zoom commands handled above"),
+            _ => unreachable!("non-editing commands handled above"),
         };
         self.commit_context_edit(edited, message, Some(selected))?;
         selection_state::set_selected_gap(&self.selection, None);
@@ -168,12 +456,7 @@ impl Scene {
 
     pub fn track_deletion(&self) -> TrackDeletion {
         TrackDeletion {
-            tracks: self
-                .context
-                .folded_track
-                .clone()
-                .map(|track| vec![track])
-                .unwrap_or_else(|| self.context.tracks.clone()),
+            tracks: self.context.tracks.clone(),
         }
     }
 
@@ -181,35 +464,39 @@ impl Scene {
         &mut self,
         deletion: TrackDeletion,
     ) -> Result<(), String> {
-        let mut edited = self.project.borrow().clone();
-        for track in &deletion.tracks {
-            if !edited.remove_track(track) {
-                return Err("Selected track no longer exists".into());
-            }
-        }
-        edited.prune_folded_sequences();
-        self.commit_context_edit(edited, "delete-selected-tracks", Some(Vec::new()))
+        self.remove_tracks_and_commit(&deletion.tracks, "Selected track no longer exists")
     }
 
-    fn toggle_zoom(&mut self) {
+    fn keyboard_zoom(&mut self, action: TimelineCommand) {
         let width = timeline_width(f64::from(self.viewport.width()), self.view);
         if width <= 0.0 {
             return;
         }
         let player = player_state::snapshot(&self.player);
         let project = self.project.borrow();
-        let duration = folded_sequence::expanded_timeline_end(&project)
-            .max(player.duration)
-            .max(Time::from_seconds(1));
         let minimum = min_seconds_per_pixel(frame_step_seconds(&project));
-        crate::math::toggle_timeline_zoom(
-            &mut self.view,
-            duration,
-            player.position,
-            width,
-            minimum,
-        );
-        self.horizontal_scrollbar.cancel_scroll();
+        if matches!(action, TimelineCommand::Zoom | TimelineCommand::Fit) {
+            let duration = timeline_end(&project)
+                .max(player.duration)
+                .max(Time::from_seconds(1));
+            crate::math::zoom_timeline(
+                &mut self.view,
+                duration,
+                (action == TimelineCommand::Zoom).then_some(player.position),
+                width,
+                minimum,
+            );
+        } else {
+            crate::math::step_timeline_zoom(
+                &mut self.view,
+                player.position,
+                width,
+                minimum,
+                action == TimelineCommand::ZoomIn,
+            );
+        }
+        self.scroll.horizontal.cancel_scroll();
+        self.scroll.cancel_edges();
         drop(project);
         self.save_zoom();
     }

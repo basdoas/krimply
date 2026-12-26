@@ -24,6 +24,8 @@ __pycache__/
 /shared.md
 *.automerge
 *.shrimp
+*.shrimplydb
+*.shrimplydb-*
 *.ptx
 *.ll
 *.o
@@ -37,9 +39,11 @@ __pycache__/
 !/flake.lock
 !/compute-server/uv.lock
 !/docs/bun.lock
+!/editor/crates/binaries/editor-nori/web/bun.lock
 !/editor/crates/media/visual/manim/manim-bridge/python/uv.lock
 /docs/build/
 /docs/node_modules/
+/editor/crates/binaries/editor-nori/web/node_modules/
 /.cloudflare/cache/
 *.options
 *.target
@@ -62,9 +66,10 @@ TODO-appkit-components.md
 /LOCAL.md
 
 # Android build products and local SDK configuration
-/android/.gradle/
-/android/.kotlin/
-/android/local.properties
-/android/app/build/
-/android/app/src/main/jniLibs/
-/android/build/
+/packaging/android/.gradle/
+/packaging/android/.kotlin/
+/packaging/android/local.properties
+/packaging/android/app/build/
+/packaging/android/nori-demo/build/
+/packaging/android/app/src/main/jniLibs/
+/packaging/android/build/

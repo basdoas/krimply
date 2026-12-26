@@ -1,78 +1,80 @@
-use super::Compositor;
-use ika_video_render::{Buffer, ExternalImage};
+use crate::sources::FrameCache;
+use ika_video_render::{Buffer, Renderer};
 use shrimply_preview_render_core::ManimFrame;
 use std::sync::Arc;
 
-pub(super) struct Slot {
-    pub id: usize,
-    image: ExternalImage,
+struct Slot {
+    id: usize,
     prepared: Arc<shrimply_manim_wgpu::PreparedAnimation>,
     frame: usize,
     buffer: Buffer,
 }
 
-impl Compositor {
-    pub(super) fn manim_frame(&mut self, frame: &ManimFrame) -> Result<Buffer, String> {
-        self.used_manim.insert(frame.item_id);
-        let result = self.render_manim(frame);
-        self.manim_updates
-            .push(frame.source.error(result.as_ref().err().cloned()));
-        result
+#[derive(Default)]
+pub(super) struct Cache {
+    renderer: Option<shrimply_manim_wgpu::Renderer>,
+    slots: FrameCache<uuid::Uuid, Slot>,
+    next_slot: usize,
+}
+
+impl Cache {
+    pub(super) fn begin_frame(&mut self) {
+        self.slots.begin_frame();
     }
 
-    fn render_manim(&mut self, frame: &ManimFrame) -> Result<Buffer, String> {
-        if let Some(slot) = self.manim_slots.get(&frame.item_id)
+    pub(super) fn invalidate(&mut self) {
+        self.slots.clear();
+        if let Some(manim) = &mut self.renderer {
+            manim.release_render_surfaces();
+            manim.release_gpu_animation_resources();
+        }
+    }
+
+    pub(super) fn retain_used(&mut self) {
+        let renderer = &mut self.renderer;
+        self.slots.retain_with(|_, slot, used| {
+            if !used && let Some(manim) = renderer {
+                manim.remove_target(slot.id);
+            }
+            used
+        });
+    }
+
+    pub(super) fn render(
+        &mut self,
+        gpu: &mut Renderer,
+        frame: &ManimFrame,
+    ) -> Result<Buffer, String> {
+        self.slots.mark(frame.item_id);
+        if let Some(slot) = self.slots.map.get(&frame.item_id)
             && Arc::ptr_eq(&slot.prepared, &frame.prepared)
             && slot.frame == frame.frame_index
         {
             return Ok(slot.buffer.clone());
         }
-        if self.manim.is_none() {
-            self.manim = Some(shrimply_manim_wgpu::vulkan::Renderer::new(
-                self.renderer.device_uuid(),
-            )?);
-        }
-        let renderer = self
-            .manim
-            .as_mut()
-            .expect("initialized Vulkan Manim renderer");
+        let manim = self.renderer.get_or_insert_with(|| {
+            shrimply_manim_wgpu::Renderer::from_device(gpu.device().clone(), gpu.queue().clone())
+        });
         let descriptor = shrimply_manim_wgpu::Renderer::external_frame_descriptor(&frame.prepared);
-        let slot_id = match self.manim_slots.get(&frame.item_id) {
-            Some(slot) if renderer.target_descriptor(slot.id) == Some(descriptor) => slot.id,
+        let slot_id = match self.slots.map.get(&frame.item_id) {
+            Some(slot) if manim.target_descriptor(slot.id) == Some(descriptor) => slot.id,
             _ => {
-                if let Some(old) = self.manim_slots.remove(&frame.item_id) {
-                    renderer.remove_target(old.id);
+                if let Some(old) = self.slots.map.remove(&frame.item_id) {
+                    manim.remove_target(old.id);
                 }
-                let id = self.next_manim_slot;
-                self.next_manim_slot = id.checked_add(1).expect("Manim render slot overflow");
+                let id = self.next_slot;
+                self.next_slot = id.checked_add(1).expect("Manim render slot overflow");
                 id
             }
         };
-        let rendered = renderer.render_shared(slot_id, &frame.prepared, frame.frame_index)?;
-        if let Some(slot) = self.manim_slots.get_mut(&frame.item_id) {
-            slot.buffer = self
-                .renderer
-                .copy_external(&slot.image, rendered.semaphore_value)?;
-            slot.prepared = frame.prepared.clone();
-            slot.frame = frame.frame_index;
-            return Ok(slot.buffer.clone());
-        }
-        let imported = ExternalImage::new(renderer.export_frame(slot_id)?);
-        let image = match imported {
-            Ok(image) => image,
-            Err(error) => {
-                renderer.remove_target(slot_id);
-                return Err(error);
-            }
-        };
-        let buffer = self
-            .renderer
-            .copy_external(&image, rendered.semaphore_value)?;
-        self.manim_slots.insert(
+        let view = manim.render_texture_view(slot_id, &frame.prepared, frame.frame_index)?;
+        let (buffer, submission) = gpu.pack_texture_view(&view)?;
+        let _ = gpu.flush_frame_encoder();
+        submission.wait()?;
+        self.slots.map.insert(
             frame.item_id,
             Slot {
                 id: slot_id,
-                image,
                 prepared: frame.prepared.clone(),
                 frame: frame.frame_index,
                 buffer: buffer.clone(),

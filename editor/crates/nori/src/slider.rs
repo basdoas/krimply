@@ -2,7 +2,7 @@ use crate::animation::{Instant, Transition};
 
 use super::{
     Rect, Vec2,
-    scrollbar::{self, Axis, RESIZE_TIMING, ScrollAnimation, Scrollbar, ScrollbarState},
+    scrollbar::{self, RESIZE_TIMING, SCROLL_TIMING, Scrollbar, ScrollbarState},
 };
 
 const SURFACE_SCROLL_FACTOR: f64 = 2.5;
@@ -21,20 +21,27 @@ pub enum Begin {
     Drag,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ScrollInput {
-    Wheel,
-    Surface,
-}
+use nori_input::ScrollUnit;
 
 #[derive(Clone, Copy)]
 pub struct Frame {
-    pub scrollbar: Option<Scrollbar>,
+    scrollbar: Option<Scrollbar>,
     pub animating: bool,
-    pub opacity: f32,
+    opacity: f32,
 }
 
-#[derive(Clone, Copy)]
+impl Frame {
+    pub fn paint(self, canvas: &ika::gpu::canvas::Canvas, theme: &impl nori_theme::Theme) {
+        if let Some(bar) = self.scrollbar
+            && self.opacity > 0.
+        {
+            let style = theme.scrollbar_style(bar.state.expansion, bar.state.active);
+            bar.paint(canvas, style.alpha_multiply(self.opacity));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 pub struct Event {
     pub handled: bool,
     pub animating: bool,
@@ -43,16 +50,13 @@ pub struct Event {
 #[derive(Clone, Copy, Default)]
 pub struct Lifecycle {
     resize: Transition,
-    scroll: ScrollState,
-    drag: Option<DragState>,
+    animation: Option<ValueAnimation>,
+    drag: Option<Drag>,
     last_value: Option<f64>,
     fade_at: Option<Instant>,
     was_over: bool,
-}
-
-#[derive(Clone, Copy, Default)]
-struct ScrollState {
-    animation: Option<ValueAnimation>,
+    fading: bool,
+    revealed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -63,37 +67,45 @@ struct ValueAnimation {
 }
 
 #[derive(Clone, Copy)]
-struct DragState {
-    source: f64,
+pub struct Drag {
+    pub source: f64,
     max_value: f64,
     max_travel: f64,
 }
 
 impl Lifecycle {
+    pub fn reveal(&mut self) {
+        self.revealed = true;
+    }
+
     pub fn frame(&mut self, scrollbar: Option<Scrollbar>, pointer: Option<Vec2>) -> Frame {
-        let over = self.drag.is_some() || scrollbar.is_some_and(|bar| hovered(bar, pointer));
-        let mut fading = false;
+        let active = self.drag.is_some();
+        let over = active || scrollbar.is_some_and(|bar| pointer.is_some_and(|p| hit_test(bar, p)));
+        let mut now = None;
+        let mut clock = || *now.get_or_insert_with(Instant::now);
+        self.fading = false;
         let opacity = if let Some((bar, fade)) =
             scrollbar.and_then(|bar| bar.layout.fade.map(|fade| (bar, fade)))
         {
-            let now = Instant::now();
-            let moved = self
-                .last_value
-                .replace(bar.value)
-                .is_some_and(|value| value != bar.value);
+            let now = clock();
+            let moved = std::mem::take(&mut self.revealed)
+                || self
+                    .last_value
+                    .replace(bar.value)
+                    .is_some_and(|value| value != bar.value);
             if over || self.was_over || moved {
                 self.fade_at = Some(now + fade.delay);
             }
             self.was_over = over;
             self.fade_at.map_or(0.0, |start| {
-                let elapsed = now.saturating_duration_since(start);
-                if elapsed.is_zero() {
+                if now < start {
                     return 1.0;
                 }
-                let progress = elapsed.as_secs_f32() / fade.duration.as_secs_f32();
-                fading = progress < 1.0;
-                if fading {
-                    1.0 - panko_interpolation::cubic_bezier(progress, 0.4, 0.0, 0.2, 1.0)
+                let elapsed = now.saturating_duration_since(start);
+                let progress = elapsed.as_secs_f64() / fade.duration.as_secs_f64();
+                if progress < 1.0 {
+                    self.fading = true;
+                    1.0 - panko_interpolation::ease_out_cubic(progress) as f32
                 } else {
                     self.fade_at = None;
                     0.0
@@ -103,19 +115,32 @@ impl Lifecycle {
             self.fade_at = None;
             self.last_value = None;
             self.was_over = false;
+            self.revealed = false;
             1.0
         };
-        let (scrollbar, resizing) =
-            update_resize(&mut self.resize, scrollbar, pointer, self.drag.is_some());
+        let target = f64::from(u8::from(over));
+        let resizing =
+            !self.resize.is_settled(target) && self.resize.advance(clock(), target, RESIZE_TIMING);
+        let scrollbar = scrollbar.map(|mut scrollbar| {
+            scrollbar.state = ScrollbarState {
+                expansion: self.resize.value() as f32,
+                active,
+            };
+            scrollbar
+        });
         Frame {
             scrollbar,
-            animating: resizing || fading,
+            animating: resizing || self.fading,
             opacity,
         }
     }
 
+    pub fn visible(&self) -> bool {
+        self.drag.is_some() || self.fade_at.is_some()
+    }
+
     pub fn fade_deadline(&self) -> Option<Instant> {
-        self.fade_at.filter(|_| !self.was_over)
+        self.fade_at.filter(|_| !self.was_over && !self.fading)
     }
 
     pub fn begin(
@@ -124,40 +149,20 @@ impl Lifecycle {
         pointer: Vec2,
         mut on_value: impl FnMut(f64),
     ) -> Begin {
-        let mut scrollbar = interaction_scrollbar(scrollbar);
-        let animated_value = animation_value(&mut self.scroll).map(|(value, _)| value);
-        if let Some(value) = animated_value {
-            scrollbar.value = value;
+        let animated_value = self.sample_animation().map(|(value, _)| value);
+        let scrollbar = Scrollbar {
+            value: animated_value.unwrap_or(scrollbar.value),
+            ..scrollbar
+        };
+        let Some(drag) = Drag::begin(scrollbar, pointer) else {
+            return Begin::None;
+        };
+        self.animation = None;
+        if drag.source != scrollbar.value || animated_value.is_some() {
+            on_value(drag.source);
         }
-        match action(scrollbar, pointer) {
-            Action::None => Begin::None,
-            Action::Drag { target } => {
-                cancel(&mut self.scroll);
-                let Some(metrics) = scrollbar::metrics(scrollbar) else {
-                    return Begin::None;
-                };
-                let (track_length, thumb_length) = match scrollbar.axis {
-                    Axis::Horizontal => (metrics.track.width(), metrics.thumb.width()),
-                    Axis::Vertical => (metrics.track.height(), metrics.thumb.height()),
-                };
-                let max_travel = f64::from(track_length - thumb_length).max(0.0);
-                if max_travel <= f64::EPSILON || metrics.max_value <= f64::EPSILON {
-                    return Begin::None;
-                }
-                let source = target
-                    .unwrap_or(scrollbar.value)
-                    .clamp(0.0, metrics.max_value);
-                if target.is_some() || animated_value.is_some() {
-                    on_value(source);
-                }
-                self.drag = Some(DragState {
-                    source,
-                    max_value: metrics.max_value,
-                    max_travel,
-                });
-                Begin::Drag
-            }
-        }
+        self.drag = Some(drag);
+        Begin::Drag
     }
 
     pub fn scroll_pages_at(
@@ -183,16 +188,15 @@ impl Lifecycle {
         on_value: impl FnMut(f64),
     ) -> Event {
         let scrollbar = interaction_scrollbar(scrollbar);
-        if !hovered(scrollbar, pointer) {
-            return Event {
-                handled: false,
-                animating: false,
-            };
+        if !pointer.is_some_and(|p| hit_test(scrollbar, p)) {
+            return Event::default();
         }
-
+        if units != 0.0 {
+            self.reveal();
+        }
         Event {
             handled: true,
-            animating: animate_by_units(&mut self.scroll, scrollbar, units, on_value),
+            animating: self.animate_by_units(scrollbar, units, on_value),
         }
     }
 
@@ -201,33 +205,32 @@ impl Lifecycle {
         scrollbar: Scrollbar,
         pointer: Option<Vec2>,
         delta: f64,
-        input: ScrollInput,
+        input: ScrollUnit,
         mut on_value: impl FnMut(f64),
     ) -> Event {
         let units = match input {
-            ScrollInput::Wheel => {
+            ScrollUnit::Line => {
                 let page_size = scrollbar.viewport_length;
                 delta
                     * page_size
                         .powf(WHEEL_SCROLL_EXPONENT)
                         .min(page_size * WHEEL_SCROLL_MAX_PAGE_FRACTION)
             }
-            ScrollInput::Surface => delta * SURFACE_SCROLL_FACTOR,
+            ScrollUnit::Pixel => delta * SURFACE_SCROLL_FACTOR,
         };
         let scrollbar = interaction_scrollbar(scrollbar);
-        if hovered(scrollbar, pointer) {
+        if units != 0.0 {
+            self.reveal();
+        }
+        if pointer.is_some_and(|p| hit_test(scrollbar, p)) {
             return Event {
                 handled: true,
-                animating: animate_by_units(&mut self.scroll, scrollbar, units, on_value),
+                animating: self.animate_by_units(scrollbar, units, on_value),
             };
         }
-
-        cancel(&mut self.scroll);
+        self.animation = None;
         let Some(value) = scroll_by_units(scrollbar, units) else {
-            return Event {
-                handled: false,
-                animating: false,
-            };
+            return Event::default();
         };
         on_value(value);
         Event {
@@ -240,14 +243,16 @@ impl Lifecycle {
         let Some(drag) = self.drag else {
             return false;
         };
-        let target =
-            (drag.source + delta * drag.max_value / drag.max_travel).clamp(0.0, drag.max_value);
-        on_value(target);
+        on_value(drag.target(delta));
         true
     }
 
-    pub fn apply_scroll(&mut self, on_value: impl FnMut(f64)) -> bool {
-        apply_animation(&mut self.scroll, on_value)
+    pub fn apply_scroll(&mut self, mut on_value: impl FnMut(f64)) -> bool {
+        let Some((value, active)) = self.sample_animation() else {
+            return false;
+        };
+        on_value(value);
+        active
     }
 
     pub fn end_drag(&mut self) {
@@ -255,7 +260,7 @@ impl Lifecycle {
     }
 
     pub fn cancel_scroll(&mut self) {
-        cancel(&mut self.scroll);
+        self.animation = None;
     }
 
     pub fn animating(&self) -> bool {
@@ -263,7 +268,49 @@ impl Lifecycle {
     }
 
     pub fn visual_animating(&self) -> bool {
-        self.resize.pending() || scroll_animating(self.scroll)
+        self.resize.pending() || self.animation.is_some() || self.fading
+    }
+
+    fn animate_by_units(
+        &mut self,
+        mut scrollbar: Scrollbar,
+        units: f64,
+        mut on_value: impl FnMut(f64),
+    ) -> bool {
+        if let Some(animation) = self.animation {
+            scrollbar.value = animation.target;
+        }
+        let Some(target) = scroll_by_units(scrollbar, units) else {
+            return false;
+        };
+        let source = self
+            .sample_animation()
+            .map_or(scrollbar.value, |(value, _)| value);
+        if (source - target).abs() <= f64::EPSILON {
+            self.animation = None;
+            on_value(target);
+            return false;
+        }
+        on_value(source);
+        self.animation = Some(ValueAnimation {
+            source,
+            target,
+            started_at: Instant::now(),
+        });
+        true
+    }
+
+    fn sample_animation(&mut self) -> Option<(f64, bool)> {
+        let animation = self.animation?;
+        let (value, active) = SCROLL_TIMING.sample(
+            animation.source,
+            animation.target,
+            animation.started_at.elapsed(),
+        );
+        if !active {
+            self.animation = None;
+        }
+        Some((value, active))
     }
 }
 
@@ -282,132 +329,41 @@ pub fn idle_state() -> ScrollbarState {
     }
 }
 
-fn update_resize(
-    state: &mut Transition,
-    scrollbar: Option<Scrollbar>,
-    pointer: Option<Vec2>,
-    active: bool,
-) -> (Option<Scrollbar>, bool) {
-    let over = active || scrollbar.is_some_and(|scrollbar| hovered(scrollbar, pointer));
-    let animating = state.advance(Instant::now(), f64::from(u8::from(over)), RESIZE_TIMING);
-    (
-        scrollbar.map(|mut scrollbar| {
-            scrollbar.state = ScrollbarState {
-                expansion: state.value() as f32,
-                active,
-            };
-            scrollbar
-        }),
-        animating,
-    )
-}
-
-fn cancel(state: &mut ScrollState) {
-    state.animation = None;
-}
-
-fn animate_to(
-    state: &mut ScrollState,
-    current_value: f64,
-    target: f64,
-    mut on_value: impl FnMut(f64),
-) -> bool {
-    let source = animation_value(state)
-        .map(|(value, _)| value)
-        .unwrap_or(current_value);
-    if (source - target).abs() <= f64::EPSILON {
-        state.animation = None;
-        on_value(target);
-        return false;
-    }
-
-    on_value(source);
-    state.animation = Some(ValueAnimation {
-        source,
-        target,
-        started_at: Instant::now(),
-    });
-    true
-}
-
-fn animate_by_units(
-    state: &mut ScrollState,
-    scrollbar: Scrollbar,
-    units: f64,
-    on_value: impl FnMut(f64),
-) -> bool {
-    let scrollbar = animation_base_scrollbar(state, scrollbar);
-    let Some(target) = scroll_by_units(scrollbar, units) else {
-        return false;
-    };
-    animate_to(state, scrollbar.value, target, on_value)
-}
-
-fn apply_animation(state: &mut ScrollState, mut on_value: impl FnMut(f64)) -> bool {
-    let Some((value, active)) = animation_value(state) else {
-        return false;
-    };
-    on_value(value);
-    active
-}
-
-fn scroll_animating(state: ScrollState) -> bool {
-    state.animation.is_some()
-}
-
 pub fn hit_test(scrollbar: Scrollbar, pointer: Vec2) -> bool {
     hit_rect(scrollbar).contains(pointer)
 }
 
-fn hovered(scrollbar: Scrollbar, pointer: Option<Vec2>) -> bool {
-    pointer.is_some_and(|pointer| hit_test(scrollbar, pointer))
+pub fn action(scrollbar: Scrollbar, pointer: Vec2) -> Action {
+    drag_target(scrollbar, pointer).map_or(Action::None, |(target, _)| Action::Drag { target })
 }
 
-pub fn action(scrollbar: Scrollbar, pointer: Vec2) -> Action {
-    if !hit_rect(scrollbar).contains(pointer) {
-        return Action::None;
+fn drag_target(
+    scrollbar: Scrollbar,
+    pointer: Vec2,
+) -> Option<(Option<f64>, scrollbar::ScrollbarMetrics)> {
+    if !hit_test(scrollbar, pointer) {
+        return None;
     }
-
-    let Some(metrics) = scrollbar::metrics(scrollbar) else {
-        return Action::None;
-    };
-    let pointer_on_thumb = match scrollbar.axis {
-        Axis::Horizontal => (metrics.thumb.left()..=metrics.thumb.right()).contains(&pointer.x),
-        Axis::Vertical => (metrics.thumb.top()..=metrics.thumb.bottom()).contains(&pointer.y),
-    };
-    if metrics.thumb.contains(pointer) || (scrollbar.layout.fade.is_some() && pointer_on_thumb) {
-        return Action::Drag { target: None };
+    let metrics = scrollbar::metrics(scrollbar)?;
+    let axis = scrollbar.axis.index();
+    let (position, start, length, thumb, size) = (
+        pointer[axis],
+        metrics.track.min[axis],
+        metrics.track.size()[axis],
+        metrics.thumb.min[axis],
+        metrics.thumb.size()[axis],
+    );
+    // The idle and expanded thumb have different insets. Use the whole
+    // interactive strip, including the end caps for jumps to either end.
+    if (thumb..=thumb + size).contains(&position) {
+        return Some((None, metrics));
     }
-
-    let target = match scrollbar.axis {
-        Axis::Horizontal
-            if pointer.x >= metrics.track.left() && pointer.x <= metrics.track.right() =>
-        {
-            let max_travel = f64::from(metrics.track.width() - metrics.thumb.width()).max(0.0);
-            (max_travel > f64::EPSILON).then(|| {
-                let track_offset = f64::from(pointer.x - metrics.track.left())
-                    - f64::from(metrics.thumb.width()) / 2.0;
-                track_offset / max_travel * metrics.max_value
-            })
-        }
-        Axis::Vertical
-            if pointer.y >= metrics.track.top() && pointer.y <= metrics.track.bottom() =>
-        {
-            let max_travel = f64::from(metrics.track.height() - metrics.thumb.height()).max(0.0);
-            (max_travel > f64::EPSILON).then(|| {
-                let track_offset = f64::from(pointer.y - metrics.track.top())
-                    - f64::from(metrics.thumb.height()) / 2.0;
-                track_offset / max_travel * metrics.max_value
-            })
-        }
-        _ => None,
-    };
-
-    target
-        .map(|target| Action::Drag {
-            target: Some(target.clamp(0.0, metrics.max_value)),
-        })
-        .unwrap_or(Action::None)
+    let travel = f64::from(length - size);
+    if travel <= f64::EPSILON {
+        return None;
+    }
+    let fraction = (f64::from(position - start - size / 2.) / travel).clamp(0., 1.);
+    Some((Some(fraction * metrics.max_value), metrics))
 }
 
 fn scroll_by_units(scrollbar: Scrollbar, units: f64) -> Option<f64> {
@@ -415,55 +371,46 @@ fn scroll_by_units(scrollbar: Scrollbar, units: f64) -> Option<f64> {
     Some((scrollbar.value + units).clamp(0.0, metrics.max_value))
 }
 
-pub fn drag_target(scrollbar: Scrollbar, source: f64, delta: f64) -> Option<f64> {
-    let metrics = scrollbar::metrics(scrollbar)?;
-    let (track_length, thumb_length) = match scrollbar.axis {
-        Axis::Horizontal => (metrics.track.width(), metrics.thumb.width()),
-        Axis::Vertical => (metrics.track.height(), metrics.thumb.height()),
+impl Drag {
+    /// Capture the range and track at press, including a jump to the pointer.
+    pub fn begin(scrollbar: Scrollbar, pointer: Vec2) -> Option<Self> {
+        let scrollbar = interaction_scrollbar(scrollbar);
+        let (target, metrics) = drag_target(scrollbar, pointer)?;
+        let axis = scrollbar.axis.index();
+        let max_travel = f64::from((metrics.track.size() - metrics.thumb.size())[axis]);
+        let max_value = metrics.max_value;
+        if max_travel <= f64::EPSILON || max_value <= f64::EPSILON {
+            return None;
+        }
+        Some(Self {
+            source: target.unwrap_or(scrollbar.value).clamp(0., max_value),
+            max_value,
+            max_travel,
+        })
+    }
+
+    pub fn target(self, delta: f64) -> f64 {
+        (self.source + delta * self.max_value / self.max_travel).clamp(0., self.max_value)
+    }
+}
+
+pub fn hover(bar: Scrollbar, pointer: Option<Vec2>) -> (bool, bool) {
+    let Some(point) = pointer.filter(|&point| hit_test(bar, point)) else {
+        return (false, false);
     };
-    let max_travel = f64::from(track_length - thumb_length).max(0.0);
-    if max_travel <= f64::EPSILON || metrics.max_value <= f64::EPSILON {
-        return None;
-    }
-
-    Some((source + delta * metrics.max_value / max_travel).clamp(0.0, metrics.max_value))
+    (
+        true,
+        scrollbar::metrics(bar).is_some_and(|m| m.thumb.expand(4.).contains(point)),
+    )
 }
 
-fn animation_base_scrollbar(state: &ScrollState, mut scrollbar: Scrollbar) -> Scrollbar {
-    if let Some(animation) = state.animation {
-        scrollbar.value = animation.target;
-    }
-    scrollbar
+pub fn hit_size(layout: scrollbar::ScrollbarLayout) -> f32 {
+    layout.thickness[1] + layout.edge_inset[1]
 }
 
-fn animation_value(state: &mut ScrollState) -> Option<(f64, bool)> {
-    let animation = state.animation?;
-    let (value, active) = scrollbar::animate_scroll(ScrollAnimation {
-        source: animation.source,
-        target: animation.target,
-        elapsed: animation.started_at.elapsed(),
-    });
-    if !active {
-        state.animation = None;
-    }
-    Some((value, active))
-}
-
-fn hit_rect(scrollbar: Scrollbar) -> Rect {
-    let hit_size = scrollbar::HOVER_HIT_SIZE
-        .max(scrollbar.layout.thickness[1] + scrollbar.layout.edge_inset[1]);
-    match scrollbar.axis {
-        Axis::Horizontal => Rect::from_xywh(
-            scrollbar.bounds.left(),
-            scrollbar.bounds.top() + (scrollbar.bounds.height() - hit_size).max(0.0),
-            scrollbar.bounds.width(),
-            scrollbar.bounds.height().min(hit_size),
-        ),
-        Axis::Vertical => Rect::from_xywh(
-            scrollbar.bounds.left() + (scrollbar.bounds.width() - hit_size).max(0.0),
-            scrollbar.bounds.top(),
-            scrollbar.bounds.width().min(hit_size),
-            scrollbar.bounds.height(),
-        ),
-    }
+pub fn hit_rect(scrollbar: Scrollbar) -> Rect {
+    let mut bounds = scrollbar.bounds;
+    let cross = scrollbar.axis.perp().index();
+    bounds.min[cross] = bounds.min[cross].max(bounds.max[cross] - hit_size(scrollbar.layout));
+    bounds
 }

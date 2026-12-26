@@ -36,9 +36,139 @@ const EMPHASIZED_JOIN: f64 = 0.166666;
 const EMPHASIZED_COMPLEMENT_JOIN: f64 = 0.1667;
 const ZOOM_FOCAL_LENGTH: f64 = 0.35;
 
+#[derive(Clone, Copy)]
+enum EaseDir {
+    In,
+    Out,
+    InOut,
+}
+
+#[derive(Clone, Copy)]
+enum Family {
+    Power(i32),
+    Expo,
+    Circ,
+    Back(f64),
+    Bounce,
+}
+
+impl Family {
+    fn value_in(self, x: f64) -> f64 {
+        match self {
+            Self::Power(power) => x.powi(power),
+            Self::Expo => {
+                if x == 0.0 {
+                    0.0
+                } else {
+                    2.0_f64.powf(10.0 * x - 10.0)
+                }
+            }
+            Self::Circ => 1.0 - (1.0 - x * x).max(0.0).sqrt(),
+            Self::Back(tension) => x * x * ((tension + 1.0) * x - tension),
+            Self::Bounce => 1.0 - bounce_out(1.0 - x),
+        }
+    }
+
+    fn slope_in(self, x: f64) -> Option<f64> {
+        match self {
+            Self::Power(power) => Some(power as f64 * x.powi(power - 1)),
+            Self::Expo => (x != 0.0).then(|| 10.0 * LN_2 * 2.0_f64.powf(10.0 * x - 10.0)),
+            Self::Circ => (x != 1.0).then(|| x / (1.0 - x * x).sqrt()),
+            Self::Back(tension) => Some(x * (3.0 * (tension + 1.0) * x - 2.0 * tension)),
+            Self::Bounce => bounce_out_derivative(1.0 - x),
+        }
+    }
+}
+
+fn curve_family(interpolation: Interpolation) -> Option<(Family, EaseDir)> {
+    use EaseDir::*;
+    use Family::*;
+    use Interpolation::*;
+    Some(match interpolation {
+        QuadIn => (Power(2), In),
+        QuadOut => (Power(2), Out),
+        QuadInOut => (Power(2), InOut),
+        CubicIn => (Power(3), In),
+        CubicOut => (Power(3), Out),
+        CubicInOut => (Power(3), InOut),
+        QuartIn => (Power(4), In),
+        QuartOut => (Power(4), Out),
+        QuartInOut => (Power(4), InOut),
+        QuintIn => (Power(5), In),
+        QuintOut => (Power(5), Out),
+        QuintInOut => (Power(5), InOut),
+        ExpoIn => (Expo, In),
+        ExpoOut => (Expo, Out),
+        ExpoInOut => (Expo, InOut),
+        CircIn => (Circ, In),
+        CircOut => (Circ, Out),
+        CircInOut => (Circ, InOut),
+        BackIn => (Back(BACK), In),
+        BackOut => (Back(BACK), Out),
+        BackInOut => (Back(BACK_IN_OUT), InOut),
+        Anticipate => (Back(2.0), In),
+        Overshoot => (Back(2.0), Out),
+        AnticipateOvershoot => (Back(3.0), InOut),
+        Overshoot075 => (Back(0.75), Out),
+        Overshoot12 => (Back(1.2), Out),
+        Overshoot17 => (Back(1.7), Out),
+        BounceIn => (Family::Bounce, In),
+        BounceOut => (Family::Bounce, Out),
+        BounceInOut => (Family::Bounce, InOut),
+        _ => return None,
+    })
+}
+
+fn elastic_params(interpolation: Interpolation, x: f64) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    use Interpolation::*;
+    let (scale, amp, rate, angle, freq, offset) = match interpolation {
+        ElasticIn => {
+            let freq = TAU / 3.0;
+            (
+                -1.0,
+                2.0_f64.powf(10.0 * x - 10.0),
+                10.0,
+                (10.0 * x - 10.75) * freq,
+                freq,
+                0.0,
+            )
+        }
+        ElasticOut => {
+            let freq = TAU / 3.0;
+            (
+                1.0,
+                2.0_f64.powf(-10.0 * x),
+                -10.0,
+                (10.0 * x - 0.75) * freq,
+                freq,
+                1.0,
+            )
+        }
+        ElasticInOut => {
+            let freq = TAU / 4.5;
+            let angle = (20.0 * x - 11.125) * freq;
+            if x < 0.5 {
+                (-0.5, 2.0_f64.powf(20.0 * x - 10.0), 20.0, angle, freq, 0.0)
+            } else {
+                (0.5, 2.0_f64.powf(-20.0 * x + 10.0), -20.0, angle, freq, 1.0)
+            }
+        }
+        _ => return None,
+    };
+    Some((scale, amp, rate, angle, freq, offset))
+}
+
 pub(crate) fn value(interpolation: Interpolation, progress: f64) -> f64 {
     use Interpolation::*;
     let x = progress.clamp(0.0, 1.0);
+    if let Some((family, dir)) = curve_family(interpolation) {
+        return match dir {
+            EaseDir::In => family.value_in(x),
+            EaseDir::Out => 1.0 - family.value_in(1.0 - x),
+            EaseDir::InOut if x < 0.5 => 0.5 * family.value_in(2.0 * x),
+            EaseDir::InOut => 1.0 - 0.5 * family.value_in(2.0 * (1.0 - x)),
+        };
+    }
     match interpolation {
         Linear => x,
         Instant => 1.0,
@@ -67,96 +197,10 @@ pub(crate) fn value(interpolation: Interpolation, progress: f64) -> f64 {
         SineIn => 1.0 - (x * FRAC_PI_2).cos(),
         SineOut => (x * FRAC_PI_2).sin(),
         SineInOut => -((PI * x).cos() - 1.0) * 0.5,
-        QuadIn => x * x,
-        QuadOut => 1.0 - (1.0 - x).powi(2),
-        QuadInOut => power_in_out(x, 2),
-        CubicIn => x.powi(3),
-        CubicOut => 1.0 - (1.0 - x).powi(3),
-        CubicInOut => power_in_out(x, 3),
-        QuartIn => x.powi(4),
-        QuartOut => 1.0 - (1.0 - x).powi(4),
-        QuartInOut => power_in_out(x, 4),
-        QuintIn => x.powi(5),
-        QuintOut => 1.0 - (1.0 - x).powi(5),
-        QuintInOut => power_in_out(x, 5),
-        ExpoIn => {
-            if x != 0.0 {
-                2.0_f64.powf(10.0 * x - 10.0)
-            } else {
-                0.0
-            }
-        }
-        ExpoOut => {
-            if x != 1.0 {
-                1.0 - 2.0_f64.powf(-10.0 * x)
-            } else {
-                1.0
-            }
-        }
-        ExpoInOut => {
-            if x == 0.0 || x == 1.0 {
-                x
-            } else if x < 0.5 {
-                2.0_f64.powf(20.0 * x - 10.0) * 0.5
-            } else {
-                (2.0 - 2.0_f64.powf(-20.0 * x + 10.0)) * 0.5
-            }
-        }
-        CircIn => 1.0 - (1.0 - x * x).max(0.0).sqrt(),
-        CircOut => (1.0 - (x - 1.0).powi(2)).max(0.0).sqrt(),
-        CircInOut => {
-            if x < 0.5 {
-                (1.0 - (1.0 - (2.0 * x).powi(2)).max(0.0).sqrt()) * 0.5
-            } else {
-                ((1.0 - (-2.0 * x + 2.0).powi(2)).max(0.0).sqrt() + 1.0) * 0.5
-            }
-        }
-        BackIn | Anticipate => back(x, back_tension(interpolation)),
-        BackOut | Overshoot | Overshoot075 | Overshoot12 | Overshoot17 => {
-            1.0 - back(1.0 - x, back_tension(interpolation))
-        }
-        BackInOut | AnticipateOvershoot => {
-            let tension = back_tension(interpolation);
-            if x < 0.5 {
-                0.5 * back(2.0 * x, tension)
-            } else {
-                1.0 - 0.5 * back(2.0 * (1.0 - x), tension)
-            }
-        }
-        ElasticIn => {
-            if x == 0.0 || x == 1.0 {
-                x
-            } else {
-                -2.0_f64.powf(10.0 * x - 10.0) * ((10.0 * x - 10.75) * (2.0 * PI / 3.0)).sin()
-            }
-        }
-        ElasticOut => {
-            if x == 0.0 || x == 1.0 {
-                x
-            } else {
-                2.0_f64.powf(-10.0 * x) * ((10.0 * x - 0.75) * (2.0 * PI / 3.0)).sin() + 1.0
-            }
-        }
-        ElasticInOut => {
-            if x == 0.0 || x == 1.0 {
-                x
-            } else if x < 0.5 {
-                -(2.0_f64.powf(20.0 * x - 10.0) * ((20.0 * x - 11.125) * (2.0 * PI / 4.5)).sin())
-                    * 0.5
-            } else {
-                (2.0_f64.powf(-20.0 * x + 10.0) * ((20.0 * x - 11.125) * (2.0 * PI / 4.5)).sin())
-                    * 0.5
-                    + 1.0
-            }
-        }
-        BounceIn => 1.0 - bounce_out(1.0 - x),
-        BounceOut => bounce_out(x),
-        BounceInOut => {
-            if x < 0.5 {
-                (1.0 - bounce_out(1.0 - 2.0 * x)) * 0.5
-            } else {
-                (1.0 + bounce_out(2.0 * x - 1.0)) * 0.5
-            }
+        ElasticIn | ElasticOut | ElasticInOut if x == 0.0 || x == 1.0 => x,
+        ElasticIn | ElasticOut | ElasticInOut => {
+            let (scale, amp, _, angle, _, offset) = elastic_params(interpolation, x).unwrap();
+            scale * amp * angle.sin() + offset
         }
         Spring => spring(x, 1.0),
         Jump => (x >= 1.0) as u8 as f64,
@@ -170,9 +214,16 @@ pub(crate) fn derivative(interpolation: Interpolation, progress: f64) -> Option<
     if derivative_breakpoints(interpolation).contains(&x) {
         return None;
     }
+    if let Some((family, dir)) = curve_family(interpolation) {
+        return match dir {
+            EaseDir::In => family.slope_in(x),
+            EaseDir::Out => family.slope_in(1.0 - x),
+            EaseDir::InOut => family.slope_in(2.0 * x.min(1.0 - x)),
+        };
+    }
     match interpolation {
         Linear => Some(1.0),
-        Instant => Some(0.0),
+        Instant | Jump => Some(0.0),
         Accelerate075 => Some(1.5 * x.sqrt()),
         Decelerate17 => Some(3.4 * (1.0 - x).powf(2.4)),
         Decelerate3 => Some(6.0 * (1.0 - x).powi(5)),
@@ -184,78 +235,17 @@ pub(crate) fn derivative(interpolation: Interpolation, progress: f64) -> Option<
         Bounce => Some(16.0 * ANDROID_BOUNCE_STRETCH * android_bounce_segment(x).0),
         Cycle => Some(TAU * (TAU * x).cos()),
         ManimSmooth => {
-            let error = sigmoid(-5.0);
-            let value = sigmoid(10.0 * (x - 0.5));
-            Some(10.0 * value * (1.0 - value) / (1.0 - 2.0 * error))
+            let s = sigmoid(10.0 * (x - 0.5));
+            Some(10.0 * s * (1.0 - s) / (1.0 - 2.0 * sigmoid(-5.0)))
         }
         SineIn => Some(FRAC_PI_2 * (x * FRAC_PI_2).sin()),
         SineOut => Some(FRAC_PI_2 * (x * FRAC_PI_2).cos()),
         SineInOut => Some(FRAC_PI_2 * (PI * x).sin()),
-        QuadIn => Some(2.0 * x),
-        QuadOut => Some(2.0 * (1.0 - x)),
-        QuadInOut => Some(power_in_out_derivative(x, 2)),
-        CubicIn => Some(3.0 * x.powi(2)),
-        CubicOut => Some(3.0 * (1.0 - x).powi(2)),
-        CubicInOut => Some(power_in_out_derivative(x, 3)),
-        QuartIn => Some(4.0 * x.powi(3)),
-        QuartOut => Some(4.0 * (1.0 - x).powi(3)),
-        QuartInOut => Some(power_in_out_derivative(x, 4)),
-        QuintIn => Some(5.0 * x.powi(4)),
-        QuintOut => Some(5.0 * (1.0 - x).powi(4)),
-        QuintInOut => Some(power_in_out_derivative(x, 5)),
-        ExpoIn if x == 0.0 => None,
-        ExpoIn => Some(10.0 * LN_2 * 2.0_f64.powf(10.0 * x - 10.0)),
-        ExpoOut if x == 1.0 => None,
-        ExpoOut => Some(10.0 * LN_2 * 2.0_f64.powf(-10.0 * x)),
-        ExpoInOut if x == 0.0 || x == 1.0 => None,
-        ExpoInOut if x < 0.5 => Some(10.0 * LN_2 * 2.0_f64.powf(20.0 * x - 10.0)),
-        ExpoInOut => Some(10.0 * LN_2 * 2.0_f64.powf(-20.0 * x + 10.0)),
-        CircIn if x == 1.0 => None,
-        CircIn => Some(x / (1.0 - x * x).sqrt()),
-        CircOut if x == 0.0 => None,
-        CircOut => Some((1.0 - x) / (1.0 - (x - 1.0).powi(2)).sqrt()),
-        CircInOut if x == 0.5 => None,
-        CircInOut if x < 0.5 => Some(2.0 * x / (1.0 - 4.0 * x * x).sqrt()),
-        CircInOut => Some(2.0 * (1.0 - x) / (1.0 - (-2.0 * x + 2.0).powi(2)).sqrt()),
-        BackIn | Anticipate => Some(back_slope(x, back_tension(interpolation))),
-        BackOut | Overshoot | Overshoot075 | Overshoot12 | Overshoot17 => {
-            Some(back_slope(1.0 - x, back_tension(interpolation)))
+        ElasticIn | ElasticOut | ElasticInOut if x == 0.0 || x == 1.0 => None,
+        ElasticIn | ElasticOut | ElasticInOut => {
+            let (scale, amp, rate, angle, freq, _) = elastic_params(interpolation, x)?;
+            Some(scale * amp * (rate * LN_2 * angle.sin() + rate.abs() * freq * angle.cos()))
         }
-        BackInOut | AnticipateOvershoot => Some(back_slope(
-            2.0 * x.min(1.0 - x),
-            back_tension(interpolation),
-        )),
-        ElasticIn if x == 0.0 || x == 1.0 => None,
-        ElasticIn => {
-            let frequency = 2.0 * PI / 3.0;
-            let angle = (10.0 * x - 10.75) * frequency;
-            let amplitude = 2.0_f64.powf(10.0 * x - 10.0);
-            Some(-amplitude * (10.0 * LN_2 * angle.sin() + 10.0 * frequency * angle.cos()))
-        }
-        ElasticOut if x == 0.0 || x == 1.0 => None,
-        ElasticOut => {
-            let frequency = 2.0 * PI / 3.0;
-            let angle = (10.0 * x - 0.75) * frequency;
-            let amplitude = 2.0_f64.powf(-10.0 * x);
-            Some(amplitude * (-10.0 * LN_2 * angle.sin() + 10.0 * frequency * angle.cos()))
-        }
-        ElasticInOut if x == 0.0 || x == 1.0 => None,
-        ElasticInOut if x < 0.5 => {
-            let frequency = 2.0 * PI / 4.5;
-            let angle = (20.0 * x - 11.125) * frequency;
-            let amplitude = 2.0_f64.powf(20.0 * x - 10.0);
-            Some(-0.5 * amplitude * (20.0 * LN_2 * angle.sin() + 20.0 * frequency * angle.cos()))
-        }
-        ElasticInOut => {
-            let frequency = 2.0 * PI / 4.5;
-            let angle = (20.0 * x - 11.125) * frequency;
-            let amplitude = 2.0_f64.powf(-20.0 * x + 10.0);
-            Some(0.5 * amplitude * (-20.0 * LN_2 * angle.sin() + 20.0 * frequency * angle.cos()))
-        }
-        BounceIn => bounce_out_derivative(1.0 - x),
-        BounceOut => bounce_out_derivative(x),
-        BounceInOut if x < 0.5 => bounce_out_derivative(1.0 - 2.0 * x),
-        BounceInOut => bounce_out_derivative(2.0 * x - 1.0),
         Spring => {
             let (window, window_slope) = spring_window(x);
             let phase = SPRING_FREQUENCY * x;
@@ -263,7 +253,6 @@ pub(crate) fn derivative(interpolation: Interpolation, progress: f64) -> Option<
                 (-phase).exp() * (SPRING_FREQUENCY * phase * window - (1.0 + phase) * window_slope),
             )
         }
-        Jump => Some(0.0),
         path => path_segment(path, x).derivative(x),
     }
 }
@@ -280,6 +269,78 @@ pub(crate) fn derivative_breakpoints(interpolation: Interpolation) -> &'static [
         Interpolation::Jump => &JUMP_BREAKS,
         _ => &[],
     }
+}
+
+const GAUSS_LEGENDRE_16: [(f64, f64); 8] = [
+    (0.09501250983763744, 0.18945061045506847),
+    (0.28160355077925892, 0.18260341504492361),
+    (0.45801677765722737, 0.16915651939500256),
+    (0.61787624440264377, 0.14959598881657682),
+    (0.75540440835500300, 0.12462897125553395),
+    (0.86563120238783176, 0.09515851168249290),
+    (0.94457502307323260, 0.06225352393864778),
+    (0.98940093499164994, 0.02715245941175406),
+];
+
+const BOUNCE_IN_OUT_INTEGRAL_SPLITS: [f64; 7] = [
+    BOUNCE_IN_FIRST * 0.5,
+    BOUNCE_IN_SECOND * 0.5,
+    BOUNCE_IN_THIRD * 0.5,
+    0.5,
+    (1.0 + BOUNCE_FIRST) * 0.5,
+    (1.0 + BOUNCE_SECOND) * 0.5,
+    (1.0 + BOUNCE_THIRD) * 0.5,
+];
+
+fn integral_splits(interpolation: Interpolation) -> &'static [f64] {
+    use Interpolation::*;
+    match interpolation {
+        QuadInOut | CubicInOut | QuartInOut | QuintInOut | ExpoInOut | CircInOut | BackInOut
+        | AnticipateOvershoot => &[0.5],
+        BounceInOut => &BOUNCE_IN_OUT_INTEGRAL_SPLITS,
+        ElasticIn | ElasticOut | ElasticInOut | Cycle => &[0.25, 0.5, 0.75],
+        Spring => &[SPRING_SETTLE_START],
+        other => derivative_breakpoints(other),
+    }
+}
+
+fn integrate_smooth(interpolation: Interpolation, lo: f64, hi: f64) -> f64 {
+    let half = 0.5 * (hi - lo);
+    let mid = 0.5 * (lo + hi);
+    let sum: f64 = GAUSS_LEGENDRE_16
+        .iter()
+        .map(|&(node, weight)| {
+            let offset = half * node;
+            weight * (value(interpolation, mid - offset) + value(interpolation, mid + offset))
+        })
+        .sum();
+    half * sum
+}
+
+pub(crate) fn integral(interpolation: Interpolation, from: f64, to: f64) -> f64 {
+    let a = from.clamp(0.0, 1.0);
+    let b = to.clamp(0.0, 1.0);
+    if a == b {
+        return 0.0;
+    }
+    let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
+    let area = match interpolation {
+        Interpolation::Linear => 0.5 * (hi * hi - lo * lo),
+        Interpolation::Jump => 0.0,
+        Interpolation::Instant => hi - lo,
+        _ => {
+            let mut cursor = lo;
+            let mut total = 0.0;
+            for &split in integral_splits(interpolation) {
+                if split > cursor && split < hi {
+                    total += integrate_smooth(interpolation, cursor, split);
+                    cursor = split;
+                }
+            }
+            total + integrate_smooth(interpolation, cursor, hi)
+        }
+    };
+    sign * area
 }
 
 pub(crate) fn spring(time: f64, damping_ratio: f64) -> f64 {
@@ -307,72 +368,26 @@ fn sigmoid(value: f64) -> f64 {
     1.0 / (1.0 + (-value).exp())
 }
 
-fn power_in_out(x: f64, power: i32) -> f64 {
-    if x < 0.5 {
-        (2.0 * x).powi(power) * 0.5
-    } else {
-        1.0 - (-2.0 * x + 2.0).powi(power) * 0.5
-    }
-}
-
-fn power_in_out_derivative(x: f64, power: i32) -> f64 {
-    let coefficient = power as f64;
-    if x < 0.5 {
-        coefficient * (2.0 * x).powi(power - 1)
-    } else {
-        coefficient * (-2.0 * x + 2.0).powi(power - 1)
-    }
-}
-
-fn bounce_out(mut x: f64) -> f64 {
+fn bounce_segment(x: f64) -> (f64, f64) {
     if x < BOUNCE_FIRST {
-        BOUNCE_SCALE * x * x
+        (0.0, 0.0)
     } else if x < BOUNCE_SECOND {
-        x -= 1.5 / BOUNCE_DIVISOR;
-        BOUNCE_SCALE * x * x + 0.75
+        (1.5 / BOUNCE_DIVISOR, 0.75)
     } else if x < BOUNCE_THIRD {
-        x -= 2.25 / BOUNCE_DIVISOR;
-        BOUNCE_SCALE * x * x + 0.9375
+        (2.25 / BOUNCE_DIVISOR, 0.9375)
     } else {
-        x -= 2.625 / BOUNCE_DIVISOR;
-        BOUNCE_SCALE * x * x + 0.984375
+        (2.625 / BOUNCE_DIVISOR, 0.984375)
     }
+}
+
+fn bounce_out(x: f64) -> f64 {
+    let (offset, height) = bounce_segment(x);
+    let t = x - offset;
+    BOUNCE_SCALE * t * t + height
 }
 
 fn bounce_out_derivative(x: f64) -> Option<f64> {
-    if BOUNCE_OUT_BREAKS.contains(&x) {
-        return None;
-    }
-    let offset = if x < BOUNCE_FIRST {
-        0.0
-    } else if x < BOUNCE_SECOND {
-        1.5 / BOUNCE_DIVISOR
-    } else if x < BOUNCE_THIRD {
-        2.25 / BOUNCE_DIVISOR
-    } else {
-        2.625 / BOUNCE_DIVISOR
-    };
-    Some(2.0 * BOUNCE_SCALE * (x - offset))
-}
-
-fn back_tension(interpolation: Interpolation) -> f64 {
-    match interpolation {
-        Interpolation::Anticipate | Interpolation::Overshoot => 2.0,
-        Interpolation::AnticipateOvershoot => 3.0,
-        Interpolation::Overshoot075 => 0.75,
-        Interpolation::Overshoot12 => 1.2,
-        Interpolation::Overshoot17 => 1.7,
-        Interpolation::BackInOut => BACK_IN_OUT,
-        _ => BACK,
-    }
-}
-
-fn back(x: f64, tension: f64) -> f64 {
-    x * x * ((tension + 1.0) * x - tension)
-}
-
-fn back_slope(x: f64, tension: f64) -> f64 {
-    x * (3.0 * (tension + 1.0) * x - 2.0 * tension)
+    (!BOUNCE_OUT_BREAKS.contains(&x)).then(|| 2.0 * BOUNCE_SCALE * (x - bounce_segment(x).0))
 }
 
 fn zoom_out(x: f64) -> f64 {
@@ -486,8 +501,7 @@ impl Bezier {
             let indices = if t == 0.0 { [0, 1, 2, 3] } else { [3, 2, 1, 0] };
             let start = indices[0];
             for index in indices.into_iter().skip(1) {
-                let dx = self.x[index] - self.x[start];
-                let dy = self.y[index] - self.y[start];
+                let (dx, dy) = (self.x[index] - self.x[start], self.y[index] - self.y[start]);
                 if dx != 0.0 || dy != 0.0 {
                     return (dx != 0.0).then_some(dy / dx);
                 }

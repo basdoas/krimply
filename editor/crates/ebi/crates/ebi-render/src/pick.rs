@@ -1,16 +1,18 @@
 //! Hit-test the same tessellated commands passed to WebGPU.
 use crate::{
     Options, Recording, Renderer, Scene,
-    draw::{Command, Image, Primitive},
+    draw::{Command, Image, Payload, Primitive},
 };
 use ebi_core::Fraction;
 use panko::Vec2;
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
     pub id: String,
     pub kind: &'static str,
+    pub text: Option<Arc<str>>,
+    pub opacity: f32,
     /// Outer to inner container identities, excluding this element.
     pub ancestors: Vec<String>,
     /// Full geometry bounds transformed to source canvas pixels, clockwise.
@@ -19,7 +21,9 @@ pub struct Hit {
 
 impl Hit {
     pub(crate) fn bytes(&self) -> usize {
-        self.id.len() + self.ancestors.iter().map(String::len).sum::<usize>()
+        self.id.len()
+            + self.text.as_deref().map_or(0, str::len)
+            + self.ancestors.iter().map(String::len).sum::<usize>()
     }
 }
 
@@ -27,8 +31,44 @@ impl Hit {
 pub struct RenderedElement {
     pub id: String,
     pub kind: Option<&'static str>,
+    pub text: Option<Arc<str>>,
     pub depth: usize,
+    pub opacity: Option<f32>,
+    /// Unpremultiplied sRGB stops (RGBA and offset) from the painted geometry.
+    pub fill: Box<[[f32; 5]]>,
+    pub stroke: Box<[[f32; 5]]>,
     pub quad: [[f32; 2]; 4],
+}
+
+fn marker(
+    root: &str,
+    transform: panko::Affine2,
+    disc: &ika::draw::Disc,
+    depth: usize,
+) -> RenderedElement {
+    let center = Vec2::from_array(disc.center);
+    let radius = Vec2::splat(disc.radius);
+    let bounds = ika::draw::Rect::new(
+        (center - radius).to_array().into(),
+        (center + radius).to_array().into(),
+    );
+    RenderedElement {
+        id: format!("{root}/point/{}", disc.index),
+        kind: Some("Circle"),
+        text: None,
+        depth,
+        opacity: None,
+        fill: Box::new([[
+            disc.color[0],
+            disc.color[1],
+            disc.color[2],
+            disc.color[3],
+            0.,
+        ]]),
+        stroke: Box::default(),
+        quad: crate::geometry::corners(bounds)
+            .map(|p| transform.transform_point2(Vec2::from_array(p)).to_array()),
+    }
 }
 
 impl Recording {
@@ -40,24 +80,14 @@ impl Recording {
                 struct Node<'a> {
                     id: &'a str,
                     kind: Option<&'static str>,
+                    text: Option<&'a Arc<str>>,
                     children: Vec<usize>,
+                    markers: Option<(panko::Affine2, &'a [ika::draw::Disc])>,
                     bounds: Option<[Vec2; 2]>,
                     quad: Option<[[f32; 2]; 4]>,
-                }
-
-                fn visit<'a>(commands: &'a [Command], emit: &mut impl FnMut(&'a Hit)) {
-                    for command in commands {
-                        match command {
-                            Command::Draw(draw) => {
-                                if let Some(hit) = draw.hit.as_deref() {
-                                    emit(hit);
-                                }
-                            }
-                            Command::Canvas { hit, .. } | Command::Mesh(_, _, hit) => emit(hit),
-                            Command::Layer { commands, .. } => visit(commands, emit),
-                            Command::Replay(recording) => visit(&recording.commands, emit),
-                        }
-                    }
+                    opacity: Option<f32>,
+                    fill: &'a [[f32; 5]],
+                    stroke: &'a [[f32; 5]],
                 }
 
                 fn flatten(
@@ -68,34 +98,63 @@ impl Recording {
                 ) {
                     for &index in &nodes[parent].children {
                         let node = &nodes[index];
+                        let quad = node.quad.unwrap_or_else(|| {
+                            let [min, max] = node.bounds.expect("rendered element bounds");
+                            crate::geometry::corners(crate::geometry::rect([
+                                min.x, min.y, max.x, max.y,
+                            ]))
+                        });
                         out.push(RenderedElement {
                             id: node.id.to_owned(),
                             kind: node.kind,
+                            text: None,
                             depth,
-                            quad: node.quad.unwrap_or_else(|| {
-                                let [min, max] = node.bounds.expect("rendered element bounds");
-                                [
-                                    min.to_array(),
-                                    [max.x, min.y],
-                                    max.to_array(),
-                                    [min.x, max.y],
-                                ]
-                            }),
+                            opacity: node.opacity,
+                            fill: node.fill.into(),
+                            stroke: node.stroke.into(),
+                            quad,
                         });
+                        if let Some(text) = node.text {
+                            out.push(RenderedElement {
+                                id: format!("{}/text", node.id),
+                                kind: None,
+                                text: Some(Arc::clone(text)),
+                                depth: depth + 1,
+                                opacity: node.opacity,
+                                fill: node.fill.into(),
+                                stroke: node.stroke.into(),
+                                quad,
+                            });
+                        }
                         flatten(nodes, index, depth + 1, out);
+                        if let Some((transform, discs)) = node.markers {
+                            out.extend(
+                                discs
+                                    .iter()
+                                    .map(|disc| marker(node.id, transform, disc, depth + 1)),
+                            );
+                        }
                     }
                 }
 
                 let mut nodes = vec![Node::default()];
                 let mut indices = HashMap::new();
-                visit(&self.commands, &mut |hit| {
+                Command::visit(&self.commands, &|_| true, &mut |cmd| {
+                    let hit = match cmd {
+                        Command::Draw(draw) => draw.hit.as_deref(),
+                        Command::Canvas { hit, .. } | Command::Mesh(_, _, hit) => {
+                            Some(hit.as_ref())
+                        }
+                        _ => None,
+                    };
+                    let Some(hit) = hit else {
+                        return;
+                    };
                     let mut parent = 0;
                     let points = hit.quad.map(Vec2::from_array);
                     let [min, max] = points
                         .into_iter()
-                        .fold([points[0]; 2], |[min, max], point| {
-                            [min.min(point), max.max(point)]
-                        });
+                        .fold([points[0]; 2], |[lo, hi], p| [lo.min(p), hi.max(p)]);
                     for id in hit.ancestors.iter().chain(std::iter::once(&hit.id)) {
                         parent = *indices.entry((parent, id.as_str())).or_insert_with(|| {
                             let index = nodes.len();
@@ -109,8 +168,24 @@ impl Recording {
                         let bounds = nodes[parent].bounds.get_or_insert([min, max]);
                         *bounds = [bounds[0].min(min), bounds[1].max(max)];
                     }
-                    nodes[parent].kind = Some(hit.kind);
-                    nodes[parent].quad.get_or_insert(hit.quad);
+                    let node = &mut nodes[parent];
+                    node.opacity = Some(hit.opacity);
+                    if let Command::Draw(draw) = cmd {
+                        if let Payload::Discs(discs) = &draw.payload {
+                            node.markers = Some((draw.geometry.transform, discs));
+                            return;
+                        }
+                        if draw.stroke_hit {
+                            node.stroke = &draw.geometry.brush.stops;
+                        } else if !matches!(draw.payload, Payload::Image(_) | Payload::Surface(_)) {
+                            node.fill = &draw.geometry.brush.stops;
+                        }
+                    }
+                    node.kind = Some(hit.kind);
+                    if hit.text.is_some() {
+                        node.text = hit.text.as_ref();
+                    }
+                    node.quad.get_or_insert(hit.quad);
                 });
                 let mut elements = Vec::with_capacity(nodes.len() - 1);
                 flatten(&nodes, 0, 0, &mut elements);
@@ -120,84 +195,100 @@ impl Recording {
     }
 }
 
-fn hit(commands: &[Command], point: Vec2, tolerance: f32) -> Result<Option<&Hit>, String> {
+fn hit(
+    commands: &[Command],
+    point: Vec2,
+    tolerance: f32,
+    depth_test: bool,
+) -> Result<Option<Cow<'_, Hit>>, String> {
+    let (mut nearest, mut best_z) = (None, f32::INFINITY);
     for command in commands.iter().rev() {
         let candidate = match command {
             Command::Mesh(..) => None,
-            Command::Replay(recording) => hit(&recording.commands, point, tolerance)?,
-            Command::Canvas { list, hit } => list.depth_at(point).map(|_| hit.as_ref()),
+            Command::Replay(rec) if !depth_test => {
+                hit(&rec.commands, point, tolerance, false)?.map(|h| (h, 0.))
+            }
             Command::Layer {
                 commands, depth, ..
-            } => {
-                if *depth {
-                    hit_depth(commands, point, tolerance)
-                } else {
-                    hit(commands, point, tolerance)?
-                }
-            }
+            } if !depth_test => hit(commands, point, tolerance, *depth)?.map(|h| (h, 0.)),
+            Command::Canvas { list, hit } => list
+                .depth_at(point)
+                .map(|z| (Cow::Borrowed(hit.as_ref()), z)),
             Command::Draw(draw) => {
-                let Some((candidate, _)) = pick_primitive(draw, point, tolerance) else {
+                let Some((candidate, z, local)) = pick_primitive(draw, point, tolerance) else {
                     continue;
                 };
-                let pixels;
-                let image = match &draw.image {
-                    Some(Image::Bitmap(image)) => image.as_ref(),
-                    Some(Image::Shader(image)) => {
-                        pixels = image.pixels()?;
-                        pixels.as_ref()
+                if !depth_test {
+                    let pixels;
+                    let image = match &draw.payload {
+                        Payload::Image(Image::Bitmap(image)) => Some(image.as_ref()),
+                        Payload::Image(Image::Shader(image)) => {
+                            pixels = image.pixels()?;
+                            Some(pixels.as_ref())
+                        }
+                        _ => None,
+                    };
+                    if let Some(image) = image
+                        && !draw
+                            .geometry
+                            .bitmap_pixel(local, [image.width(), image.height()], image.pixels())
+                            .is_some_and(|pixel| pixel[3] != 0)
+                    {
+                        continue;
                     }
-                    #[cfg(target_arch = "wasm32")]
-                    Some(Image::WebVideo(_)) => return Ok(Some(candidate)),
-                    #[cfg(not(target_arch = "wasm32"))]
-                    Some(Image::NativeVideo(_)) => return Ok(Some(candidate)),
-                    None => return Ok(Some(candidate)),
-                };
-                let local = draw.geometry.transform.inverse().transform_point2(point);
-                draw.geometry
-                    .bitmap_pixel(local, [image.width(), image.height()], image.pixels())
-                    .is_some_and(|pixel| pixel[3] != 0)
-                    .then_some(candidate)
+                }
+                Some((candidate, z))
             }
-        };
-        if candidate.is_some() {
-            return Ok(candidate);
-        }
-    }
-    Ok(None)
-}
-
-fn hit_depth(commands: &[Command], point: Vec2, tolerance: f32) -> Option<&Hit> {
-    let mut nearest = None;
-    let mut depth = f32::INFINITY;
-    for command in commands.iter().rev() {
-        let candidate = match command {
-            Command::Draw(draw) => pick_primitive(draw, point, tolerance),
-            Command::Canvas { list, hit } => list.depth_at(point).map(|z| (hit.as_ref(), z)),
             _ => None,
         };
-        let Some((candidate, z)) = candidate else {
-            continue;
-        };
-        let z = z.clamp(0., 1.);
-        if z < depth {
-            depth = z;
-            nearest = Some(candidate);
+        if let Some((candidate, z)) = candidate {
+            if !depth_test {
+                return Ok(Some(candidate));
+            }
+            let z = z.clamp(0., 1.);
+            if z < best_z {
+                (best_z, nearest) = (z, Some(candidate));
+            }
         }
     }
-    nearest
+    Ok(nearest)
 }
 
-fn pick_primitive(draw: &Primitive, point: Vec2, tolerance: f32) -> Option<(&Hit, f32)> {
-    let hit = draw.hit.as_deref()?;
+fn pick_primitive(
+    draw: &Primitive,
+    point: Vec2,
+    tolerance: f32,
+) -> Option<(Cow<'_, Hit>, f32, Vec2)> {
+    let hit = Cow::Borrowed(draw.hit.as_deref()?);
     let local = draw.geometry.visible_local(point)?;
-    if let Some((stroke, width)) = &draw.stroke {
-        let inverse = draw.geometry.transform.inverse();
-        let margin = tolerance
-            * inverse
-                .matrix2
-                .x_axis
-                .length()
-                .max(inverse.matrix2.y_axis.length());
+    if let Payload::Discs(discs) = &draw.payload {
+        if !draw.geometry.bounds.contains(local.to_array().into()) {
+            return None;
+        }
+        // Projection omits fully transparent markers. Later discs cover earlier ones.
+        let disc = discs
+            .iter()
+            .rev()
+            .find(|d| local.distance_squared(Vec2::from_array(d.center)) <= d.radius * d.radius)?;
+        let item = marker(&hit.id, draw.geometry.transform, disc, 0);
+        let mut ancestors = hit.ancestors.clone();
+        ancestors.push(hit.id.clone());
+        return Some((
+            Cow::Owned(Hit {
+                id: item.id,
+                kind: "Circle",
+                text: None,
+                opacity: hit.opacity,
+                ancestors,
+                quad: item.quad,
+            }),
+            0.,
+            local,
+        ));
+    }
+    if let Payload::Stroke(stroke, width) = &draw.payload {
+        let inv = draw.geometry.transform.inverse().matrix2;
+        let margin = tolerance * inv.x_axis.length().max(inv.y_axis.length());
         if !draw
             .geometry
             .bounds
@@ -208,14 +299,13 @@ fn pick_primitive(draw: &Primitive, point: Vec2, tolerance: f32) -> Option<(&Hit
         }
         return stroke
             .depth_at(local, width * 0.5 + margin)
-            .map(|z| (hit, z));
+            .map(|z| (hit, z, local));
     }
     let [x, y, offset] = draw.geometry.depth.unwrap_or_default();
-    let hit = (hit, x * local.x + y * local.y + offset);
     let tolerance = if draw.stroke_hit { tolerance } else { 0. };
     draw.geometry
         .mesh_contains(point, local, tolerance)
-        .then_some(hit)
+        .then_some((hit, x * local.x + y * local.y + offset, local))
 }
 
 impl Renderer {
@@ -228,21 +318,28 @@ impl Renderer {
         point: [f32; 2],
         tolerance: f32,
     ) -> Result<Option<Hit>, String> {
-        if point.iter().any(|value| !value.is_finite()) || !tolerance.is_finite() || tolerance < 0.
-        {
+        let recording = self.record(scene, time, options)?;
+        recording.pick(point, tolerance)
+    }
+}
+
+impl Recording {
+    /// Hit-test the presented sample without evaluating or recording the scene again.
+    pub fn pick(&self, point: [f32; 2], tolerance: f32) -> Result<Option<Hit>, String> {
+        if point.iter().any(|v| !v.is_finite()) || !tolerance.is_finite() || tolerance < 0. {
             return Err("pick point and nonnegative tolerance must be finite".into());
         }
-        if options.width == 0 || options.height == 0 {
+        if self.width == 0 || self.height == 0 {
             return Err("pick canvas dimensions must be positive".into());
         }
         if point[0] < 0.
             || point[1] < 0.
-            || point[0] >= options.width as f32
-            || point[1] >= options.height as f32
+            || point[0] >= self.width as f32
+            || point[1] >= self.height as f32
         {
             return Ok(None);
         }
-        let recording = self.record(scene, time, options)?;
-        Ok(hit(&recording.commands, Vec2::from_array(point), tolerance)?.cloned())
+        hit(&self.commands, Vec2::from_array(point), tolerance, false)
+            .map(|hit| hit.map(Cow::into_owned))
     }
 }

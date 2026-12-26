@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 pub(super) fn execute(
     name: &str,
-    args: &imbl::OrdMap<String, Value>,
+    args: &crate::prelude::ArgMap,
     mut context: Context<'_>,
 ) -> Result<Value, String> {
     let Some(Value::Element(view)) = args.get("view") else {
@@ -16,11 +16,9 @@ pub(super) fn execute(
         return Err(format!("'{name}' requires a Code"));
     }
     math::temporal::writer_end(*context.cursor, context.duration)?;
-    let Some(interval) = (math::temporal::Window {
-        cycle: context.cycle,
-        clip: context.clip,
-    })
-    .interval(*context.cursor, context.duration)?
+    let Some(interval) = context
+        .window()
+        .interval(*context.cursor, context.duration)?
     else {
         return Ok(Value::Unit);
     };
@@ -93,27 +91,14 @@ pub(super) fn execute(
     } else {
         Property::Code
     };
-    if edit
-        && context
-            .animation
-            .reactive
-            .binding(&view.id, property)
-            .is_some()
-    {
+    if edit && context.is_reactive(&view.id, property) {
         return Err("edit cannot target signal-controlled text; assign its mutable input".into());
     }
     if name == "Code.style"
-        && let Some((argument, _)) =
-            ebi_core::code::view::INPUTS
-                .iter()
-                .find(|(argument, property)| {
-                    args.contains_key(*argument)
-                        && context
-                            .animation
-                            .reactive
-                            .binding(&view.id, *property)
-                            .is_some()
-                })
+        && let Some(argument) = args.keys().find(|arg| {
+            Property::from_name(arg)
+                .is_some_and(|p| p.code_input_type().is_some() && context.is_reactive(&view.id, p))
+        })
     {
         return Err(format!(
             "Code.style cannot also write signal-controlled {argument}; change the corresponding mutable signal input"
@@ -168,12 +153,7 @@ pub(super) fn execute(
                 }
             }
             if let Some(Value::Font(font)) = args.get("font") {
-                if context
-                    .animation
-                    .reactive
-                    .binding(&view.id, Property::Font)
-                    .is_some()
-                {
+                if context.is_reactive(&view.id, Property::Font) {
                     return Err("edit cannot change a signal-controlled font".into());
                 }
                 Arc::make_mut(&mut state.options).font = font.clone();
@@ -193,29 +173,8 @@ pub(super) fn execute(
         }
         "Code.style" => {
             let mut options = state.options.as_ref().clone();
-            if let Some(value) = args.get("spans") {
-                context.created.push(value.clone());
-                options.spans = spans(value)?;
-            }
-            if let Some(value) = args.get("theme") {
-                context.created.push(value.clone());
-                options.theme = Arc::new(theme(value)?);
-            }
-            if let Some(value) = args.get("line_numbers") {
-                options.line_numbers = value.boolean()?;
-            }
-            if let Some(value) = args.get("scope_indicators") {
-                options.scope_indicators = value.boolean()?;
-            }
-            ebi_core::code::view::validate_ranges(
-                &view.id,
-                &state.document,
-                &options
-                    .spans
-                    .iter()
-                    .map(|span| span.range.clone())
-                    .collect::<Vec<_>>(),
-            )?;
+            apply_style_options(&mut options, args, Some(&mut context.created))?;
+            validate_override_ranges(&view.id, &state.document, &options.spans)?;
             state.options = Arc::new(options);
         }
         "Code.fold" | "Code.unfold" => {
@@ -241,7 +200,7 @@ pub(super) fn execute(
         }
         _ => return Err(format!("unknown code operation '{name}'")),
     }
-    let animation = args.get("animation").map(Value::string).transpose()?;
+    let animation = Args::new(args).opt_str("animation")?;
     let animation = match name {
         "Code.patch" => PatchAnimation::parse(animation.unwrap_or("morph"))?,
         "Code.fold" | "Code.unfold" => {

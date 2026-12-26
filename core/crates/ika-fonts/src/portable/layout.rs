@@ -1,5 +1,4 @@
 //! Shared horizontal Parley layout and live font registration.
-
 use crate::{Font, FontEpoch};
 use parley::{
     Brush, FontContext, FontFamily, FontFamilyName, Layout, LayoutContext, RangedBuilder,
@@ -18,7 +17,100 @@ use std::{
 type Faces = Vec<([u8; 32], Arc<Vec<u8>>)>;
 static FACES: Mutex<Faces> = Mutex::new(Vec::new());
 static DEFAULTS: OnceLock<(String, String)> = OnceLock::new();
+static LOCALE: Mutex<Option<String>> = Mutex::new(None);
 static REVISION: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(feature = "system", not(target_arch = "wasm32")))]
+static SYSTEM_FONTS: std::sync::LazyLock<Collection> = std::sync::LazyLock::new(|| {
+    #[cfg(target_os = "linux")]
+    {
+        linux_fonts()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Collection::default()
+    }
+});
+
+#[cfg(all(feature = "system", target_os = "linux"))]
+fn linux_fonts() -> Collection {
+    use std::{env, path::PathBuf};
+    // Read the host's font directories and preferred families without linking
+    // libfontconfig, FreeType or a desktop toolkit into the renderer.
+    let mut config = fontconfig_parser::FontConfig::default();
+    let file = env::var_os("FONTCONFIG_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/etc/fonts/fonts.conf".into());
+    let _ = config.merge_config(&file);
+    let mut dirs = config
+        .dirs
+        .into_iter()
+        .map(|dir| dir.path)
+        .collect::<std::collections::BTreeSet<_>>();
+    if dirs.is_empty() {
+        dirs.extend([
+            PathBuf::from("/usr/share/fonts"),
+            PathBuf::from("/usr/local/share/fonts"),
+        ]);
+        if let Some(home) = env::home_dir() {
+            dirs.insert(home.join(".fonts"));
+            dirs.insert(
+                env::var_os("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".local/share"))
+                    .join("fonts"),
+            );
+        }
+    }
+    let mut collection = Collection::default();
+    collection.load_fonts_from_paths(dirs);
+    let sans = ["Noto Sans", "DejaVu Sans", "Liberation Sans"];
+    for (generic, name, fallback) in [
+        (GenericFamily::SystemUi, "system-ui", sans.as_slice()),
+        (GenericFamily::SansSerif, "sans-serif", &sans),
+        (
+            GenericFamily::Serif,
+            "serif",
+            &["Noto Serif", "DejaVu Serif", "Liberation Serif"],
+        ),
+        (
+            GenericFamily::Monospace,
+            "monospace",
+            &["Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"],
+        ),
+        (GenericFamily::Emoji, "emoji", &["Noto Color Emoji"]),
+    ] {
+        let mut names: Vec<_> = config
+            .aliases
+            .iter()
+            .filter(|a| a.alias == name)
+            .flat_map(|a| a.prefer.iter().chain(&a.accept))
+            .map(String::as_str)
+            .collect();
+        names.extend_from_slice(fallback);
+        set_generic(&mut collection, generic, &names, &[]);
+    }
+    collection
+}
+
+#[cfg(all(feature = "system", not(target_arch = "wasm32")))]
+pub fn preload_system_fonts() {
+    std::sync::LazyLock::force(&SYSTEM_FONTS);
+}
+
+pub(crate) fn font_context() -> FontContext {
+    #[cfg(all(feature = "system", not(target_arch = "wasm32")))]
+    {
+        FontContext {
+            collection: SYSTEM_FONTS.clone(),
+            source_cache: Default::default(),
+        }
+    }
+    #[cfg(any(not(feature = "system"), target_arch = "wasm32"))]
+    {
+        FontContext::new()
+    }
+}
 
 struct Context {
     fonts: FontContext,
@@ -33,7 +125,7 @@ struct Context {
 thread_local! {
     static LAYOUT: RefCell<LayoutContext<()>> = RefCell::default();
     static CONTEXT: RefCell<Context> = RefCell::new(Context {
-        fonts: FontContext::new(),
+        fonts: font_context(),
         faces: 0,
         #[cfg(not(target_arch = "wasm32"))]
         files: 0,
@@ -45,7 +137,8 @@ thread_local! {
 
 pub fn epoch() -> FontEpoch {
     FontEpoch {
-        revision: REVISION.load(Ordering::Acquire) + crate::application_font_revision(),
+        revision: REVISION.load(Ordering::Acquire)
+            + crate::APPLICATION_REVISION.load(Ordering::Acquire),
         serial: 0,
     }
 }
@@ -64,10 +157,7 @@ fn register(context: &mut FontContext, bytes: Arc<Vec<u8>>) -> Result<(), String
 pub fn register_font_faces(faces: &[Arc<Vec<u8>>], max_bytes: usize) -> Result<(), String> {
     let mut registered = FACES.lock().expect("font registry poisoned");
     let mut isolated = isolated_fonts();
-    let mut total = registered
-        .iter()
-        .map(|(_, bytes)| bytes.len())
-        .sum::<usize>();
+    let mut total: usize = registered.iter().map(|(_, b)| b.len()).sum();
     let mut new = Vec::new();
     for bytes in faces {
         let key = shrimply_resource_pipeline::fingerprint::digest_bytes(bytes);
@@ -94,12 +184,61 @@ pub fn register_font_faces(faces: &[Arc<Vec<u8>>], max_bytes: usize) -> Result<(
     Ok(())
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn configure_web_fonts(sans: &str, monospace: &str) {
+pub fn configure_default_families(sans: &str, monospace: &str) {
     DEFAULTS.get_or_init(|| {
         REVISION.fetch_add(1, Ordering::Release);
         (sans.to_owned(), monospace.to_owned())
     });
+}
+
+fn normalize_bcp47(locale: &str) -> Option<String> {
+    let tag = locale.trim().replace('_', "-");
+    if tag.is_empty() {
+        return None;
+    }
+    let lower = tag.to_ascii_lowercase();
+    if lower == "zh-cn" || lower == "zh-sg" {
+        return Some("zh-Hans".to_owned());
+    }
+    if lower == "zh-tw" || lower == "zh-hk" || lower == "zh-mo" {
+        return Some("zh-Hant".to_owned());
+    }
+    Some(tag)
+}
+
+/// Set the default BCP-47 locale used for OpenType `locl` glyph selection and CJK fallback.
+pub fn configure_locale(locale: &str) {
+    let normalized = normalize_bcp47(locale);
+    let mut slot = LOCALE.lock().expect("font locale poisoned");
+    if *slot != normalized {
+        *slot = normalized;
+        REVISION.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn effective_locale(text: &str) -> Option<String> {
+    let configured = LOCALE.lock().expect("font locale poisoned").clone();
+    if let Some(ref tag) = configured {
+        let lower = tag.to_ascii_lowercase();
+        if lower.starts_with("ja") || lower.starts_with("zh") || lower.starts_with("ko") {
+            return configured;
+        }
+    }
+    for ch in text.chars() {
+        match ch {
+            '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => return Some("ja".to_owned()),
+            '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => {
+                return Some("ko".to_owned());
+            }
+            _ => {}
+        }
+    }
+    configured
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn configure_web_fonts(sans: &str, monospace: &str) {
+    configure_default_families(sans, monospace);
 }
 
 fn usable_family_id(collection: &mut Collection, family: &str) -> Option<FamilyId> {
@@ -108,6 +247,32 @@ fn usable_family_id(collection: &mut Collection, family: &str) -> Option<FamilyI
         .family(id)
         .filter(|info| !info.fonts().is_empty())
         .map(|_| id)
+}
+
+fn set_generic(
+    collection: &mut Collection,
+    generic: GenericFamily,
+    names: &[&str],
+    extra: &[FamilyId],
+) -> bool {
+    let mut ids = Vec::new();
+    for name in names {
+        if let Some(id) = usable_family_id(collection, name)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    for &id in extra {
+        if collection.family(id).is_some_and(|i| !i.fonts().is_empty()) && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return false;
+    }
+    collection.set_generic_families(generic, ids.into_iter());
+    true
 }
 
 pub fn family_available(family: &str) -> Result<bool, String> {
@@ -140,83 +305,65 @@ impl Context {
         }
         drop(faces);
         #[cfg(not(target_arch = "wasm32"))]
-        if !self.host_directories_loaded
-            && let Some(directories) = crate::system_font_directories()
         {
-            self.fonts.collection.load_fonts_from_paths(directories);
-            self.host_directories_loaded = true;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        for path in crate::application_font_files(self.files) {
-            register(
-                &mut self.fonts,
-                Arc::new(std::fs::read(path).map_err(|error| error.to_string())?),
-            )?;
-            self.files += 1;
-        }
-        if let Some((sans, _)) = DEFAULTS.get() {
-            for (generic, family) in [
-                (GenericFamily::SystemUi, sans),
-                (GenericFamily::Serif, sans),
-            ] {
-                if let Some(id) = usable_family_id(&mut self.fonts.collection, family) {
-                    self.fonts
-                        .collection
-                        .set_generic_families(generic, [id].into_iter());
-                }
+            if !self.host_directories_loaded
+                && let Some(directories) = crate::SYSTEM_DIRECTORIES.get()
+            {
+                self.fonts.collection.load_fonts_from_paths(directories);
+                self.host_directories_loaded = true;
+            }
+            let files = crate::APPLICATION_FILES
+                .read()
+                .expect("application font registry poisoned")[self.files..]
+                .to_vec();
+            for path in files {
+                register(
+                    &mut self.fonts,
+                    Arc::new(std::fs::read(path).map_err(|e| e.to_string())?),
+                )?;
+                self.files += 1;
             }
         }
         let collection = &mut self.fonts.collection;
-        let sans = [
-            usable_family_id(collection, Font::DEFAULT_SANS_SERIF_FAMILY),
-            DEFAULTS
-                .get()
-                .and_then(|(fallback, _)| usable_family_id(collection, fallback)),
-        ];
-        if sans.iter().any(Option::is_some) {
-            collection.set_generic_families(GenericFamily::SansSerif, sans.into_iter().flatten());
-        }
-        let mut mono = Vec::new();
-        for family in [
-            Some(Font::DEFAULT_MONOSPACE_FAMILY),
-            DEFAULTS.get().map(|(_, fallback)| fallback.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Some(id) = usable_family_id(collection, family)
-                && !mono.contains(&id)
-            {
-                mono.push(id);
+        #[cfg(target_arch = "wasm32")]
+        if let Some(id) = collection.family_id("Noto Sans JP") {
+            for tag in [*b"Hani", *b"Hira", *b"Kana", *b"Zyyy"] {
+                let script = parley::fontique::Script::from_bytes(tag);
+                collection.set_fallbacks(script, [id].into_iter());
+                collection.set_fallbacks((script, "ja"), [id].into_iter());
             }
+        }
+        let defaults = DEFAULTS.get();
+        if let Some((sans, _)) = defaults {
+            set_generic(collection, GenericFamily::SystemUi, &[sans.as_str()], &[]);
+            set_generic(collection, GenericFamily::Serif, &[sans.as_str()], &[]);
+        }
+        let mut sans = vec![Font::DEFAULT_SANS_SERIF_FAMILY];
+        if let Some((fallback, _)) = defaults {
+            sans.push(fallback.as_str());
+        }
+        let existing_sans: Vec<_> = collection
+            .generic_families(GenericFamily::SansSerif)
+            .collect();
+        set_generic(collection, GenericFamily::SansSerif, &sans, &existing_sans);
+        let mut mono = vec![Font::DEFAULT_MONOSPACE_FAMILY];
+        if let Some((_, fallback)) = defaults {
+            mono.push(fallback.as_str());
         }
         let existing_mono: Vec<_> = collection
             .generic_families(GenericFamily::Monospace)
             .collect();
-        for id in existing_mono {
-            if collection
-                .family(id)
-                .is_some_and(|info| !info.fonts().is_empty())
-                && !mono.contains(&id)
-            {
-                mono.push(id);
-            }
-        }
-        if mono.is_empty() {
-            for fallback in [
+        if !set_generic(collection, GenericFamily::Monospace, &mono, &existing_mono)
+            && let Some(id) = [
                 "Droid Sans Mono",
                 "DejaVu Sans Mono",
                 "Roboto Mono",
                 "Cutive Mono",
-            ] {
-                if let Some(id) = usable_family_id(collection, fallback) {
-                    mono.push(id);
-                    break;
-                }
-            }
-        }
-        if !mono.is_empty() {
-            collection.set_generic_families(GenericFamily::Monospace, mono.into_iter());
+            ]
+            .into_iter()
+            .find_map(|fallback| usable_family_id(collection, fallback))
+        {
+            collection.set_generic_families(GenericFamily::Monospace, [id].into_iter());
         }
         self.epoch = Some(epoch);
         Ok(())
@@ -252,9 +399,7 @@ pub fn layout_with<B: Brush>(
     font.validate()?;
     if !options.size.is_finite()
         || options.size <= 0.
-        || options
-            .width
-            .is_some_and(|width| !width.is_finite() || width < 0.)
+        || options.width.is_some_and(|w| !w.is_finite() || w < 0.)
     {
         return Err("text size or wrapping width is outside Parley's layout range".into());
     }
@@ -278,32 +423,42 @@ pub fn layout_with<B: Brush>(
             }
             Font::Family(families) => {
                 context.sync()?;
-                let names = families
+                let names: Vec<_> = families
                     .iter()
                     .filter_map(|name| FontFamilyName::parse(name).map(FontFamilyName::into_owned))
-                    .collect::<Vec<_>>();
+                    .collect();
                 (&mut context.fonts, FontFamily::List(names.into()))
             }
         };
-        let layout = build_layout(fonts, scratch, text, Some(family), options, style);
-        if unavailable(&layout, text) {
-            return Err("no font is available to shape this text".into());
-        }
-        Ok(layout)
+        build_checked_layout(
+            fonts,
+            scratch,
+            text,
+            Some(family),
+            options,
+            style,
+            "no font is available to shape this text",
+        )
     })
 }
 
-fn build_layout<B: Brush>(
+fn build_checked_layout<B: Brush>(
     fonts: &mut FontContext,
     context: &mut LayoutContext<B>,
     text: &str,
     family: Option<FontFamily<'_>>,
     options: LayoutOptions,
     style: impl FnOnce(&mut RangedBuilder<'_, B>),
-) -> Layout<B> {
+    unavailable_error: &str,
+) -> Result<Layout<B>, String> {
     let mut builder = context.ranged_builder(fonts, text, 1., true);
     if let Some(family) = family {
         builder.push_default(StyleProperty::FontFamily(family));
+    }
+    if let Some(tag) = effective_locale(text)
+        && let Ok(lang) = parley::style::Language::parse(&tag)
+    {
+        builder.push_default(StyleProperty::Locale(Some(lang)));
     }
     builder.push_default(StyleProperty::FontSize(options.size));
     style(&mut builder);
@@ -312,36 +467,46 @@ fn build_layout<B: Brush>(
     }
     let mut layout = builder.build(text);
     layout.break_all_lines(options.width);
-    layout
+    if !text.trim().is_empty() && !layout.lines().any(|line| line.runs().next().is_some()) {
+        return Err(unavailable_error.into());
+    }
+    Ok(layout)
 }
 
-fn unavailable<B: Brush>(layout: &Layout<B>, text: &str) -> bool {
-    !text.trim().is_empty() && !layout.lines().any(|line| line.runs().next().is_some())
-}
-
-#[cfg(all(feature = "system", not(target_arch = "wasm32")))]
+#[cfg(feature = "system")]
 pub fn system_outlines(
     text: &str,
-    font_size: f32,
+    size: f32,
     max_bytes: usize,
 ) -> Result<Arc<crate::ShapedText>, String> {
-    thread_local! {
-        static SYSTEM: RefCell<(FontContext, LayoutContext<()>)> = RefCell::default();
-    }
-    if !font_size.is_finite() || font_size <= 0. || text.len() > max_bytes {
-        return Err("text size or source exceeds the glyph layout budget".into());
-    }
-    SYSTEM.with_borrow_mut(|(fonts, context)| {
-        let options = LayoutOptions {
-            size: font_size,
-            width: None,
-            overflow_wrap: None,
-            max_bytes,
-        };
-        let layout = build_layout(fonts, context, text, None, options, |_| {});
-        if unavailable(&layout, text) {
-            return Err("no system font is available to shape this text".into());
+    let options = LayoutOptions {
+        size,
+        width: None,
+        overflow_wrap: None,
+        max_bytes,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let shaped = {
+        thread_local! {
+            static SYSTEM: RefCell<(FontContext, LayoutContext<()>)> =
+                RefCell::new((font_context(), LayoutContext::default()));
         }
-        super::outlines(&layout, max_bytes)
-    })
+        if !size.is_finite() || size <= 0. || text.len() > max_bytes {
+            return Err("text size or source exceeds the glyph layout budget".into());
+        }
+        SYSTEM.with_borrow_mut(|(fonts, context)| {
+            build_checked_layout(
+                fonts,
+                context,
+                text,
+                None,
+                options,
+                |_| {},
+                "no system font is available to shape this text",
+            )
+        })?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let shaped = layout(&Font::default(), text, options, |_| {})?;
+    super::outlines(&shaped, max_bytes)
 }

@@ -12,18 +12,18 @@ use shrimply_property_model::timeline_value::{
 };
 use uuid::Uuid;
 
+use super::item_address::{SequenceTrack, TimelineItem, interval_projection, map_sequence_time};
 use super::{
-    AudioItem, AudioSource, CanvasSize, ItemAddress, ItemKind, ItemRef, Project, Transform,
-    VideoItemContent, VisualItem, VisualSource, playback_speed_or_default,
+    AudioItem, AudioSource, AudioTrack, CanvasSize, ItemAddress, PlaybackSpeed, Project,
+    VisualItem, VisualSource, VisualTrack, playback_speed_const, playback_speed_or_default,
 };
 
-pub const DEFAULT_LIVE_CLIP_DURATION_SECONDS: i64 = 5;
-
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LiveDeviceRef {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
 }
 
@@ -48,13 +48,10 @@ impl LiveDeviceRef {
     }
 
     pub fn decode_key(raw: &str) -> Self {
-        if let Some((host, id)) = raw.split_once('\t') {
-            Self {
-                host_id: (!host.is_empty()).then(|| host.to_owned()),
-                device_id: (!id.is_empty()).then(|| id.to_owned()),
-            }
-        } else {
-            Self::local((!raw.is_empty()).then(|| raw.to_owned()))
+        let nonempty = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+        match raw.split_once('\t') {
+            Some((host, id)) => Self::hosted(nonempty(host), nonempty(id)),
+            None => Self::local(nonempty(raw)),
         }
     }
 
@@ -66,13 +63,14 @@ impl LiveDeviceRef {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LiveInput {
     pub device: LiveDeviceRef,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: LiveTelemetryMap,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub automation: BTreeMap<String, LiveAutomation>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub automatic: BTreeSet<String>,
 }
 
@@ -128,38 +126,46 @@ impl LiveInput {
         device
             .features
             .iter()
-            .filter(|feature| {
-                feature.is_adjustable()
-                    && !device.is_linked_auto(&feature.id)
-                    && !self.automatic.contains(&feature.id)
+            .filter(|f| {
+                f.is_adjustable()
+                    && !device.is_linked_auto(&f.id)
+                    && !self.automatic.contains(&f.id)
             })
-            .filter_map(|feature| {
-                let value = if let Some(curve) = self.manual_curve(&feature.id)
-                    && feature.supports_automation()
+            .filter_map(|f| {
+                let value = if let Some(curve) = self.manual_curve(&f.id)
+                    && f.supports_automation()
                 {
-                    evaluate(curve, &feature.kind)
-                } else if !feature.keyframeable
-                    || matches!(feature.kind, DeviceFeatureKind::Bool { .. })
-                {
-                    self.settings.get(&feature.id)?.validated_for(&feature.kind)
+                    evaluate(curve, &f.kind)
+                } else if !f.keyframeable || matches!(f.kind, DeviceFeatureKind::Bool { .. }) {
+                    self.settings.get(&f.id)?.validated_for(&f.kind)
                 } else {
                     None
                 }?;
-                Some((feature.id.clone(), value))
+                Some((f.id.clone(), value))
             })
             .collect()
     }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LiveClip {
     pub source: LiveInput,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub recorded_settings_hash: Option<u64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_frame: Option<RecordedFrame>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     recorded_telemetry: RecordedFeatureTelemetry,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub recorded_controls: BTreeMap<String, RecordedControl>,
+}
+
+/// Capture geometry is independent of the live slot and its animated transform.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct RecordedFrame {
+    pub size: [u32; 2],
+    pub rotation_degrees: i32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,89 +183,69 @@ impl RecordedControl {
         time: impl Fn(Time) -> Time,
     ) -> Option<Self> {
         let (_, initial) = samples.first()?;
-        let key_id = |index| {
-            let mut hash = Fnv1a64(FNV_OFFSET_BASIS);
-            serde_json::to_writer(&mut hash, &(id, index))
-                .expect("recorded control key is serializable");
-            Uuid::from_u128(item_id.as_u128() ^ u128::from(hash.0))
-        };
+        let key_id =
+            |index| Uuid::from_u128(item_id.as_u128() ^ u128::from(fnv1a_json(&(id, index))));
+        fn keyframes<T: shrimply_property_model::timeline_value::TimelineValueType>(
+            id: Uuid,
+            base: Vec<T::Keyframe>,
+        ) -> TimelineValue<T> {
+            TimelineValue {
+                id,
+                base: TimelineBase::Keyframes(base),
+                expression: None,
+            }
+        }
         let (curve, fallback) = if let DeviceFeatureValue::Bool(default) = initial {
             let keys = samples
                 .iter()
                 .enumerate()
-                .filter_map(|(index, (sample_time, value))| {
+                .filter_map(|(i, (t, v))| {
                     Some(TimelineStepKeyframe {
-                        id: key_id(index + 1),
-                        time: time(*sample_time),
-                        value: TimelineBool::from(value.as_bool()?),
+                        id: key_id(i + 1),
+                        time: time(*t),
+                        value: TimelineBool::from(v.as_bool()?),
                     })
                 })
                 .collect();
             (
-                LiveAutomation::Boolean(TimelineValue {
-                    id: key_id(0),
-                    base: TimelineBase::Keyframes(keys),
-                    expression: None,
-                }),
+                LiveAutomation::Boolean(keyframes(key_id(0), keys)),
                 DeviceFeatureKind::Bool { default: *default },
             )
         } else {
-            let default = initial.as_f32().filter(|value| value.is_finite())?;
+            let default = initial.as_f32().filter(|v| v.is_finite())?;
             let keys = samples
                 .iter()
                 .enumerate()
-                .filter_map(|(index, (sample_time, value))| {
-                    let value = value.as_f32().filter(|value| value.is_finite())?;
+                .filter_map(|(i, (t, v))| {
                     Some(TimelineCurveKeyframe {
-                        id: key_id(index + 1),
-                        time: time(*sample_time),
-                        value,
+                        id: key_id(i + 1),
+                        time: time(*t),
+                        value: v.as_f32().filter(|v| v.is_finite())?,
                         interpolation_to_next: Interpolation::Jump,
                     })
                 })
                 .collect();
-            let kind = if let DeviceFeatureValue::Int(default) = initial {
-                DeviceFeatureKind::Int {
+            let kind = match initial {
+                DeviceFeatureValue::Int(default) => DeviceFeatureKind::Int {
                     min: i64::MIN,
                     max: i64::MAX,
                     step: 1,
                     default: *default,
                     unit: None,
-                }
-            } else {
-                DeviceFeatureKind::Float {
+                },
+                _ => DeviceFeatureKind::Float {
                     min: f64::from(f32::MIN),
                     max: f64::from(f32::MAX),
                     step: 0.01,
                     default: f64::from(default),
                     unit: None,
-                }
+                },
             };
-            (
-                LiveAutomation::Number(TimelineValue {
-                    id: key_id(0),
-                    base: TimelineBase::Keyframes(keys),
-                    expression: None,
-                }),
-                kind,
-            )
+            (LiveAutomation::Number(keyframes(key_id(0), keys)), kind)
         };
         let mut feature = feature.cloned().unwrap_or_else(|| DeviceFeatureDescriptor {
             id: id.into(),
-            label: id
-                .split('_')
-                .filter(|word| !word.is_empty())
-                .map(|word| {
-                    let mut chars = word.chars();
-                    chars
-                        .next()
-                        .into_iter()
-                        .flat_map(char::to_uppercase)
-                        .chain(chars)
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
+            label: title_case_id(id),
             kind: fallback.clone(),
             current: None,
             keyframeable: true,
@@ -277,6 +263,22 @@ impl RecordedControl {
     }
 }
 
+fn title_case_id(id: &str) -> String {
+    id.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            chars
+                .next()
+                .into_iter()
+                .flat_map(char::to_uppercase)
+                .chain(chars)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LiveClipState {
     Live,
@@ -291,23 +293,11 @@ impl LiveClipState {
 }
 
 impl LiveClip {
-    fn settings_hash(&self, playback_speed: Fraction, duration: Time) -> u64 {
-        let mut hash = Fnv1a64(FNV_OFFSET_BASIS);
-        serde_json::to_writer(
-            &mut hash,
-            &(
-                &self.source,
-                Time {
-                    seconds: playback_speed,
-                },
-                duration,
-            ),
-        )
-        .expect("live capture settings are serializable");
-        hash.0
+    fn settings_hash(&self, playback_speed: &PlaybackSpeed, duration: Time) -> u64 {
+        fnv1a_json(&(&self.source, playback_speed, duration))
     }
 
-    fn state(&self, has_media: bool, speed: Fraction, duration: Time) -> LiveClipState {
+    fn state(&self, has_media: bool, speed: &PlaybackSpeed, duration: Time) -> LiveClipState {
         if !has_media {
             LiveClipState::Live
         } else if self.recorded_settings_hash == Some(self.settings_hash(speed, duration)) {
@@ -319,13 +309,14 @@ impl LiveClip {
 
     fn clear_recording(&mut self) {
         self.recorded_settings_hash = None;
+        self.recorded_frame = None;
         self.recorded_telemetry.clear();
         self.recorded_controls.clear();
     }
 
     fn mark_recorded(
         &mut self,
-        speed: Fraction,
+        speed: &PlaybackSpeed,
         duration: Time,
         telemetry: RecordedFeatureTelemetry,
     ) {
@@ -337,12 +328,17 @@ impl LiveClip {
     fn convert_recorded_controls(
         &mut self,
         item_id: Uuid,
-        speed: Fraction,
+        speed: &PlaybackSpeed,
         source_offset: Time,
         animation_offset: Time,
         features: &[DeviceFeatureDescriptor],
     ) {
-        if super::playback_speed_is_zero(speed) || super::playback_speed_is_negative(speed) {
+        let Some(const_speed) = playback_speed_const(speed) else {
+            return;
+        };
+        if super::playback_speed_is_zero(const_speed)
+            || super::playback_speed_is_negative(const_speed)
+        {
             return;
         }
         self.recorded_telemetry.retain(|id, samples| {
@@ -354,7 +350,7 @@ impl LiveClip {
                 |time| {
                     animation_offset.saturating_add(super::unscaled_time_delta(
                         time.signed_sub(source_offset),
-                        speed,
+                        const_speed,
                     ))
                 },
             );
@@ -366,16 +362,128 @@ impl LiveClip {
             }
         });
     }
+}
 
-    pub(super) fn ensure_recorded_control_ids(&mut self, seen: &mut super::HashSet<Uuid>) {
-        for control in self.recorded_controls.values_mut() {
-            match &mut control.curve {
-                LiveAutomation::Number(curve) => super::ensure_timeline_value_ids(curve, seen),
-                LiveAutomation::Boolean(curve) => super::ensure_timeline_value_ids(curve, seen),
-            }
+impl super::VisitTimelines for LiveAutomation {
+    fn visit_timelines<'a, V: super::TimelineVisitor<'a>>(&'a self, v: &mut V) {
+        match self {
+            Self::Number(c) => c.visit_timelines(v),
+            Self::Boolean(c) => c.visit_timelines(v),
+        }
+    }
+    fn visit_timelines_mut<'a, V: super::TimelineVisitorMut<'a>>(&'a mut self, v: &mut V) {
+        match self {
+            Self::Number(c) => c.visit_timelines_mut(v),
+            Self::Boolean(c) => c.visit_timelines_mut(v),
         }
     }
 }
+
+impl super::VisitTimelines for LiveClip {
+    fn visit_timelines<'a, V: super::TimelineVisitor<'a>>(&'a self, v: &mut V) {
+        self.recorded_controls
+            .values()
+            .for_each(|c| c.curve.visit_timelines(v));
+    }
+    fn visit_timelines_mut<'a, V: super::TimelineVisitorMut<'a>>(&'a mut self, v: &mut V) {
+        self.recorded_controls
+            .values_mut()
+            .for_each(|c| c.curve.visit_timelines_mut(v));
+    }
+}
+
+macro_rules! impl_live_media_item {
+    ($ty:ty, $field:ident, $variant:path, $anim_offset:expr, $on_clear:expr) => {
+        impl $ty {
+            pub fn is_live(&self) -> bool {
+                matches!(self.$field, $variant(_))
+            }
+
+            pub fn live_item(&self) -> Option<&LiveClip> {
+                match &self.$field {
+                    $variant(live) => Some(live),
+                    _ => None,
+                }
+            }
+
+            pub fn live_item_mut(&mut self) -> Option<&mut LiveClip> {
+                match &mut self.$field {
+                    $variant(live) => Some(live),
+                    _ => None,
+                }
+            }
+
+            pub fn has_recorded_live_media(&self) -> bool {
+                self.is_live() && !self.file.as_os_str().is_empty()
+            }
+
+            pub fn live_state(&self) -> Option<LiveClipState> {
+                Some(self.live_item()?.state(
+                    !self.file.as_os_str().is_empty(),
+                    &self.playback_speed,
+                    self.end.saturating_sub(self.start),
+                ))
+            }
+
+            pub fn clear_live_recording(&mut self) -> bool {
+                let $variant(live) = &mut self.$field else {
+                    return false;
+                };
+                let had_file =
+                    !self.file.as_os_str().is_empty() || live.recorded_settings_hash.is_some();
+                self.file = Default::default();
+                self.source_duration = Time::ZERO;
+                self.time_offset = Time::ZERO;
+                live.clear_recording();
+                ($on_clear)(self);
+                had_file
+            }
+
+            pub fn mark_live_recorded(
+                &mut self,
+                telemetry: RecordedFeatureTelemetry,
+                features: &[DeviceFeatureDescriptor],
+            ) {
+                let (duration, speed) = (
+                    self.end.saturating_sub(self.start),
+                    self.playback_speed.clone(),
+                );
+                if let Some(live) = self.live_item_mut() {
+                    live.mark_recorded(&speed, duration, telemetry);
+                }
+                self.convert_recorded_controls(features);
+            }
+
+            fn convert_recorded_controls(&mut self, features: &[DeviceFeatureDescriptor]) {
+                let (id, speed, offset, animation) = (
+                    self.id,
+                    self.playback_speed.clone(),
+                    self.time_offset,
+                    ($anim_offset)(self),
+                );
+                if let Some(live) = self.live_item_mut() {
+                    live.convert_recorded_controls(id, &speed, offset, animation, features);
+                }
+            }
+        }
+    };
+}
+
+impl_live_media_item!(
+    VisualItem,
+    content,
+    VisualSource::Live,
+    |item: &VisualItem| item.animation_time_offset,
+    |item: &mut VisualItem| item.alpha_mask_video = None
+);
+
+impl_live_media_item!(
+    AudioItem,
+    source,
+    AudioSource::Live,
+    |_: &AudioItem| Time::ZERO,
+    |_: &mut AudioItem| {}
+);
 
 impl VisualItem {
     pub fn live_video_item(
@@ -384,84 +492,15 @@ impl VisualItem {
         end: Time,
         source: LiveInput,
     ) -> Self {
-        let mut item = Self::shape_item(canvas_size, start, end);
-        item.transform = Transform::fill(canvas_size);
-        item.modifiers.clear();
-        item.source_width = canvas_size.width.max(1);
-        item.source_height = canvas_size.height.max(1);
-        item.content = VisualSource::Live(Box::new(LiveClip {
-            source,
-            ..LiveClip::default()
-        }));
-        item
-    }
-
-    pub fn is_live(&self) -> bool {
-        matches!(self.content, VisualSource::Live(_))
-    }
-
-    pub fn live_item(&self) -> Option<&LiveClip> {
-        match &self.content {
-            VisualSource::Live(live) => Some(live),
-            _ => None,
-        }
-    }
-
-    pub fn live_item_mut(&mut self) -> Option<&mut LiveClip> {
-        match &mut self.content {
-            VisualSource::Live(live) => Some(live),
-            _ => None,
-        }
-    }
-
-    pub fn has_recorded_live_media(&self) -> bool {
-        self.is_live() && !self.file.as_os_str().is_empty()
-    }
-
-    pub fn live_state(&self) -> Option<LiveClipState> {
-        Some(self.live_item()?.state(
-            !self.file.as_os_str().is_empty(),
-            self.playback_speed,
-            self.end.saturating_sub(self.start),
-        ))
-    }
-
-    pub fn clear_live_recording(&mut self) -> bool {
-        let VisualSource::Live(live) = &mut self.content else {
-            return false;
-        };
-        let had_file = !self.file.as_os_str().is_empty() || live.recorded_settings_hash.is_some();
-        self.file = Default::default();
-        self.source_duration = Time::ZERO;
-        self.time_offset = Time::ZERO;
-        self.alpha_mask_video = None;
-        live.clear_recording();
-        had_file
-    }
-
-    pub fn mark_live_recorded(
-        &mut self,
-        telemetry: RecordedFeatureTelemetry,
-        features: &[DeviceFeatureDescriptor],
-    ) {
-        let duration = self.end.saturating_sub(self.start);
-        let speed = self.playback_speed;
-        if let Some(live) = self.live_item_mut() {
-            live.mark_recorded(speed, duration, telemetry);
-        }
-        self.convert_recorded_controls(features);
-    }
-
-    fn convert_recorded_controls(&mut self, features: &[DeviceFeatureDescriptor]) {
-        let (id, speed, offset, animation) = (
-            self.id,
-            self.playback_speed,
-            self.time_offset,
-            self.animation_time_offset,
-        );
-        if let Some(live) = self.live_item_mut() {
-            live.convert_recorded_controls(id, speed, offset, animation, features);
-        }
+        Self::canvas_item(
+            canvas_size,
+            start,
+            end,
+            VisualSource::Live(Box::new(LiveClip {
+                source,
+                ..LiveClip::default()
+            })),
+        )
     }
 }
 
@@ -473,68 +512,6 @@ impl AudioItem {
                 ..LiveClip::default()
             })))
             .build()
-    }
-
-    pub fn is_live(&self) -> bool {
-        matches!(self.source, AudioSource::Live(_))
-    }
-
-    pub fn live_item(&self) -> Option<&LiveClip> {
-        match &self.source {
-            AudioSource::Live(live) => Some(live),
-            _ => None,
-        }
-    }
-
-    pub fn live_item_mut(&mut self) -> Option<&mut LiveClip> {
-        match &mut self.source {
-            AudioSource::Live(live) => Some(live),
-            _ => None,
-        }
-    }
-
-    pub fn has_recorded_live_media(&self) -> bool {
-        self.is_live() && !self.file.as_os_str().is_empty()
-    }
-
-    pub fn live_state(&self) -> Option<LiveClipState> {
-        Some(self.live_item()?.state(
-            !self.file.as_os_str().is_empty(),
-            self.playback_speed,
-            self.end.saturating_sub(self.start),
-        ))
-    }
-
-    pub fn clear_live_recording(&mut self) -> bool {
-        let AudioSource::Live(live) = &mut self.source else {
-            return false;
-        };
-        let had_file = !self.file.as_os_str().is_empty() || live.recorded_settings_hash.is_some();
-        self.file = Default::default();
-        self.source_duration = Time::ZERO;
-        self.time_offset = Time::ZERO;
-        live.clear_recording();
-        had_file
-    }
-
-    pub fn mark_live_recorded(
-        &mut self,
-        telemetry: RecordedFeatureTelemetry,
-        features: &[DeviceFeatureDescriptor],
-    ) {
-        let duration = self.end.saturating_sub(self.start);
-        let speed = self.playback_speed;
-        if let Some(live) = self.live_item_mut() {
-            live.mark_recorded(speed, duration, telemetry);
-        }
-        self.convert_recorded_controls(features);
-    }
-
-    fn convert_recorded_controls(&mut self, features: &[DeviceFeatureDescriptor]) {
-        let (id, speed, offset) = (self.id, self.playback_speed, self.time_offset);
-        if let Some(live) = self.live_item_mut() {
-            live.convert_recorded_controls(id, speed, offset, Time::ZERO, features);
-        }
     }
 }
 
@@ -550,141 +527,130 @@ pub struct LiveClipPlacement<'a> {
     pub forward: bool,
 }
 
+trait LiveSequenceTrack: SequenceTrack {
+    fn item_enabled(item: &Self::Item) -> bool;
+    fn live_info(item: &Self::Item) -> (Option<&LiveClip>, bool, &PlaybackSpeed);
+    fn item_address(sequence_path: Vec<Uuid>, track_id: Uuid, item_id: Uuid) -> ItemAddress;
+}
+
+impl LiveSequenceTrack for VisualTrack {
+    fn item_enabled(_: &VisualItem) -> bool {
+        true
+    }
+    fn live_info(item: &VisualItem) -> (Option<&LiveClip>, bool, &PlaybackSpeed) {
+        (
+            item.live_item(),
+            item.has_recorded_live_media(),
+            &item.playback_speed,
+        )
+    }
+    fn item_address(sequence_path: Vec<Uuid>, track_id: Uuid, item_id: Uuid) -> ItemAddress {
+        ItemAddress::Video {
+            sequence_path,
+            track_id,
+            item_id,
+        }
+    }
+}
+
+impl LiveSequenceTrack for AudioTrack {
+    fn item_enabled(item: &AudioItem) -> bool {
+        item.enabled
+    }
+    fn live_info(item: &AudioItem) -> (Option<&LiveClip>, bool, &PlaybackSpeed) {
+        (
+            item.live_item(),
+            item.has_recorded_live_media(),
+            &item.playback_speed,
+        )
+    }
+    fn item_address(sequence_path: Vec<Uuid>, track_id: Uuid, item_id: Uuid) -> ItemAddress {
+        ItemAddress::Audio {
+            sequence_path,
+            track_id,
+            item_id,
+        }
+    }
+}
+
 impl Project {
     pub fn upgrade_recorded_controls(mut self) -> Self {
         for item in self.video_items_mut() {
             item.convert_recorded_controls(&[]);
         }
-        for track in self.audio_tracks.iter_mut().chain(
-            self.folded_sequences
-                .iter_mut()
-                .flat_map(|sequence| &mut sequence.audio_tracks),
-        ) {
-            for item in &mut track.items {
-                item.convert_recorded_controls(&[]);
-            }
+        for item in self.audio_items_mut() {
+            item.convert_recorded_controls(&[]);
         }
         self
     }
 
-    pub fn live_clip_placements(&self) -> Vec<LiveClipPlacement<'_>> {
-        let mut clips = Vec::new();
-        for kind in [ItemKind::Video, ItemKind::Audio] {
-            let mut scopes = vec![(Vec::new(), Vec::new())];
-            while let Some((path, sequence_ids)) = scopes.pop() {
-                let items: Vec<_> = match kind {
-                    ItemKind::Video => self
-                        .video_tracks_for_path(&path)
-                        .into_iter()
-                        .flatten()
-                        .filter(|track| track.enabled)
-                        .flat_map(|track| {
-                            track
-                                .items
-                                .iter()
-                                .map(|item| (track.id, item.id, ItemRef::Video(item)))
-                        })
-                        .collect(),
-                    ItemKind::Audio => self
-                        .audio_tracks_for_path(&path)
-                        .into_iter()
-                        .flatten()
-                        .filter(|track| track.enabled)
-                        .flat_map(|track| {
-                            track
-                                .items
-                                .iter()
-                                .filter(|item| item.enabled)
-                                .map(|item| (track.id, item.id, ItemRef::Audio(item)))
-                        })
-                        .collect(),
-                    _ => unreachable!(),
-                };
-                for (track_id, item_id, item) in items {
-                    let (nested, live, has_recording, speed, local_start, local_end) = match item {
-                        ItemRef::Video(item) => (
-                            match &item.content {
-                                VideoItemContent::FoldedSequence(reference) => Some(reference),
-                                _ => None,
-                            },
-                            item.live_item(),
-                            item.has_recorded_live_media(),
-                            item.playback_speed,
-                            item.start,
-                            item.end,
-                        ),
-                        ItemRef::Audio(item) => (
-                            match &item.source {
-                                AudioSource::FoldedSequence(reference) => Some(reference),
-                                _ => None,
-                            },
-                            item.live_item(),
-                            item.has_recorded_live_media(),
-                            item.playback_speed,
-                            item.start,
-                            item.end,
-                        ),
-                        _ => unreachable!(),
-                    };
-                    if let Some(reference) = nested
+    fn collect_live_placements<'a, T: LiveSequenceTrack + 'a>(
+        &'a self,
+        clips: &mut Vec<LiveClipPlacement<'a>>,
+    ) {
+        let mut scopes = vec![(Vec::new(), Vec::new())];
+        while let Some((path, sequence_ids)) = scopes.pop() {
+            let Some(tracks) = self.tracks_for_path::<T>(&path) else {
+                continue;
+            };
+            let Some(hosts) = self.collect_hosts::<T>(&path) else {
+                continue;
+            };
+            let Some(project) = interval_projection(hosts.clone()) else {
+                continue;
+            };
+            for track in tracks.iter().filter(|track| track.enabled()) {
+                for item in track.items().iter().filter(|item| T::item_enabled(item)) {
+                    if let Some(reference) = T::sequence_reference(item)
                         && !sequence_ids.contains(&reference.sequence_id)
                     {
                         let mut child = path.clone();
-                        child.push(item_id);
+                        child.push(item.id());
                         let mut ancestors = sequence_ids.clone();
                         ancestors.push(reference.sequence_id);
                         scopes.push((child, ancestors));
                     }
-                    if let Some(live) = live {
-                        let address = match kind {
-                            ItemKind::Video => ItemAddress::Video {
-                                sequence_path: path.clone(),
-                                track_id,
-                                item_id,
-                            },
-                            ItemKind::Audio => ItemAddress::Audio {
-                                sequence_path: path.clone(),
-                                track_id,
-                                item_id,
-                            },
-                            _ => unreachable!(),
-                        };
-                        let track = address.track();
-                        if let (Some(mapped_start), Some(mapped_end)) = (
-                            self.sequence_time_to_timeline(&track, local_start),
-                            self.sequence_time_to_timeline(&track, local_end),
-                        ) && mapped_start != mapped_end
-                            && let Some((visible_start, visible_end)) =
-                                self.projected_item_times(&address)
-                        {
-                            let state = live.state(
-                                has_recording,
-                                speed,
-                                local_end.saturating_sub(local_start),
-                            );
-                            let forward =
-                                mapped_end > mapped_start && speed > panko_core::FRACTION_ZERO;
-                            let start = mapped_start.min(mapped_end);
-                            let end = mapped_start.max(mapped_end);
-                            let speed = playback_speed_or_default(speed)
-                                * (local_end.saturating_sub(local_start).seconds
-                                    / end.saturating_sub(start).seconds);
-                            clips.push(LiveClipPlacement {
-                                address,
-                                live,
-                                state,
-                                visible_start,
-                                visible_end,
-                                start,
-                                end,
-                                speed,
-                                forward,
-                            });
-                        }
+                    let (Some(live), has_recording, speed) = T::live_info(item) else {
+                        continue;
+                    };
+                    let (local_start, local_end) = (item.start(), item.end());
+                    let (Some(mapped_start), Some(mapped_end), Some((visible_start, visible_end))) = (
+                        map_sequence_time(&hosts, local_start),
+                        map_sequence_time(&hosts, local_end),
+                        project((local_start, local_end)),
+                    ) else {
+                        continue;
+                    };
+                    if mapped_start == mapped_end {
+                        continue;
                     }
+                    let start = mapped_start.min(mapped_end);
+                    let end = mapped_start.max(mapped_end);
+                    let local_duration = local_end.saturating_sub(local_start);
+                    let nominal_speed = playback_speed_const(speed)
+                        .unwrap_or_else(|| super::playback_speed_at(speed, Time::ZERO));
+                    clips.push(LiveClipPlacement {
+                        address: T::item_address(path.clone(), track.id(), item.id()),
+                        live,
+                        state: live.state(has_recording, speed, local_duration),
+                        visible_start,
+                        visible_end,
+                        start,
+                        end,
+                        speed: playback_speed_or_default(nominal_speed)
+                            * (local_duration.seconds / end.saturating_sub(start).seconds),
+                        forward: mapped_end > mapped_start
+                            && nominal_speed > panko_core::FRACTION_ZERO,
+                    });
                 }
             }
         }
+    }
+
+    pub fn live_clip_placements(&self) -> Vec<LiveClipPlacement<'_>> {
+        let mut clips = Vec::new();
+        self.collect_live_placements::<VisualTrack>(&mut clips);
+        self.collect_live_placements::<AudioTrack>(&mut clips);
         clips
     }
 
@@ -695,20 +661,20 @@ impl Project {
     }
 }
 
-const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-
-struct Fnv1a64(u64);
-
-impl std::io::Write for Fnv1a64 {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        for &byte in bytes {
-            self.0 ^= u64::from(byte);
-            self.0 = self.0.wrapping_mul(0x00000100000001b3);
+fn fnv1a_json(value: &impl Serialize) -> u64 {
+    struct Fnv1a64(u64);
+    impl std::io::Write for Fnv1a64 {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            for &byte in bytes {
+                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x00000100000001b3);
+            }
+            Ok(bytes.len())
         }
-        Ok(bytes.len())
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    let mut hash = Fnv1a64(0xcbf29ce484222325);
+    serde_json::to_writer(&mut hash, value).expect("value is serializable");
+    hash.0
 }

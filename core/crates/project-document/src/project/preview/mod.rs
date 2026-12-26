@@ -1,27 +1,232 @@
 use std::any::Any;
 
-use panko::Vec2;
-pub use shrimply_paint_edit_nori::{
-    DEFAULT_PAINT_ERASER_SCALE, PAINT_PREVIEW_STATE, PaintPreviewState,
-};
+use panko::{Mat3, Vec2, Vec3};
+pub use shrimply_paint_edit_nori::{PAINT_PREVIEW_FACET, PaintPreviewState};
 use shrimply_paint_edit_nori::{
-    PAINT_PREVIEW_FACET, PaintOnionFrame, PaintPreviewRender, ResolvedPathOffset,
-    ResolvedShakyPath, preview_provider as paint_preview_provider, resolve_onion_frame,
+    PaintOnionFrame, PaintPreviewRender, ResolvedPathOffset, ResolvedShakyPath,
+    preview_provider as paint_preview_provider, resolve_onion_frame,
 };
 use shrimply_preview_provider_nori::drawing::CanvasOperation;
+use shrimply_preview_provider_nori::math::{angle_delta_degrees, inverse_point};
 use shrimply_preview_provider_nori::{
-    PreviewBuilder, PreviewContext, PreviewExtensionKey, PreviewItemGeometry, PreviewProvider,
-    PreviewTarget, PreviewViewport, Rect, SnapProvider2d, SnapScene, SnapTarget2d,
+    Color, DragPreview, DragProvider, PreviewBuilder, PreviewCanvas, PreviewContext,
+    PreviewItemGeometry, PreviewProvider, PreviewTarget, PreviewViewport, Rect, SnapProvider2d,
+    SnapScene, SnapTarget2d, draw_control_line, draw_control_rect, draw_keypoint, editable,
+    target_mut,
 };
 use shrimply_property_model::timeline_value::{
-    TimelineBase, TimelineExpressionValue, TimelineKeyframe, TimelineValue,
+    CurveEditPolicy, CurveKeyframeInsert, TimelineBase, TimelineCurveKeyframe, TimelineKeyframe,
+    TimelineValue, TimelineValueType, edit_curve_value,
 };
 use uuid::Uuid;
 
 use super::{PaintDrawingKeyframe, PaintItem, Project, Time, VisualItem, VisualSource};
 
+pub(super) const UNIT_SQUARE_CORNERS: [Vec2; 4] = [
+    Vec2::new(-0.5, -0.5),
+    Vec2::new(0.5, -0.5),
+    Vec2::new(0.5, 0.5),
+    Vec2::new(-0.5, 0.5),
+];
+
+pub(super) fn decorated_bounds(
+    bounds: Rect,
+    outline_width: f32,
+    shadow_offset: Vec2,
+    shadow_width: f32,
+    shadow_blur: f32,
+    padding: Vec2,
+) -> Rect {
+    let footprint = shadow_width.max(0.0) + shadow_blur.max(0.0);
+    bounds
+        .expand(outline_width.max(0.0))
+        .union(bounds.expand(footprint).translated(shadow_offset))
+        .union(bounds.outset(padding.max(Vec2::ZERO)))
+}
+
+pub(super) fn screen_map(geometry: PreviewItemGeometry, context: &dyn PreviewContext) -> Mat3 {
+    context.viewport().canvas_to_screen * geometry.local_to_canvas
+}
+
+pub(super) fn screen_to_local(
+    geometry: PreviewItemGeometry,
+    context: &dyn PreviewContext,
+    point: Vec2,
+) -> Option<Vec2> {
+    inverse_point(screen_map(geometry, context), point)
+}
+
+pub(super) fn shadow_offset(
+    direction_degrees: f32,
+    item_rotation_degrees: f32,
+    distance: f32,
+) -> Vec2 {
+    let angle = (direction_degrees - item_rotation_degrees).to_radians();
+    Vec2::new(angle.cos(), angle.sin()) * distance.max(0.0)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AppearanceControls {
+    pub outline_width: f32,
+    pub shadow_distance: f32,
+    pub shadow_direction_degrees: f32,
+    pub shadow_width: f32,
+    pub shadow_blur: f32,
+    pub distance_editable: bool,
+    pub direction_editable: bool,
+}
+
+impl AppearanceControls {
+    pub(super) fn resolve(
+        outline_width: &TimelineValue<f32>,
+        shadow_distance: &TimelineValue<f32>,
+        shadow_direction_degrees: &TimelineValue<f32>,
+        shadow_width: &TimelineValue<f32>,
+        shadow_blur: &TimelineValue<f32>,
+        builder: &impl PreviewBuilder,
+    ) -> Self {
+        Self {
+            outline_width: builder.resolve(outline_width).max(0.0),
+            shadow_distance: builder.resolve(shadow_distance).max(0.0),
+            shadow_direction_degrees: builder.resolve(shadow_direction_degrees),
+            shadow_width: builder.resolve(shadow_width).max(0.0),
+            shadow_blur: builder.resolve(shadow_blur).max(0.0),
+            distance_editable: editable(shadow_distance),
+            direction_editable: editable(shadow_direction_degrees),
+        }
+    }
+
+    pub(super) fn shadow_offset(&self, rotation_degrees: f32) -> Vec2 {
+        shadow_offset(
+            self.shadow_direction_degrees,
+            rotation_degrees,
+            self.shadow_distance,
+        )
+    }
+
+    pub(super) fn shadow_editable(&self) -> bool {
+        self.distance_editable || self.direction_editable
+    }
+
+    pub(super) fn draw(
+        &self,
+        painter: &PreviewCanvas,
+        map: Mat3,
+        content_bounds: Rect,
+        rotation_degrees: f32,
+        footprint_alpha: f32,
+        require_positive_footprint: bool,
+    ) {
+        let pad = Vec2::splat(self.outline_width);
+        draw_control_rect(
+            painter,
+            map,
+            Rect {
+                min: content_bounds.min - pad,
+                max: content_bounds.max + pad,
+            },
+            shrimply_preview_provider_nori::selection_color(),
+        );
+        let offset = self.shadow_offset(rotation_degrees);
+        let footprint = self.shadow_width + self.shadow_blur;
+        let shadow_color = Color::PURPLE2;
+        let center = map.transform_point2(content_bounds.center());
+        let shadow = map.transform_point2(content_bounds.center() + offset);
+        if !require_positive_footprint || footprint > 0.0 {
+            let pad = Vec2::splat(footprint.max(0.0));
+            draw_control_rect(
+                painter,
+                map,
+                Rect {
+                    min: content_bounds.min + offset - pad,
+                    max: content_bounds.max + offset + pad,
+                },
+                shadow_color.with_alpha(footprint_alpha),
+            );
+        }
+        draw_control_line(painter, center, shadow, shadow_color);
+        draw_keypoint(painter, shadow, shadow_color);
+    }
+
+    pub(super) fn drag_shadow(
+        &mut self,
+        offset: Vec2,
+        rotation_degrees: f32,
+        distance_prop: &mut TimelineValue<f32>,
+        direction_prop: &mut TimelineValue<f32>,
+        time: Time,
+        require_nonzero: bool,
+    ) -> bool {
+        let nonzero = offset.length_squared() > f32::EPSILON;
+        if require_nonzero && !nonzero {
+            return false;
+        }
+        let distance = offset.length();
+        let direction = nonzero.then(|| offset.y.atan2(offset.x).to_degrees() + rotation_degrees);
+        let d_changed = self.distance_editable && set_value(distance_prop, time, distance);
+        let r_changed = self.direction_editable
+            && direction.is_some_and(|dir| set_value(direction_prop, time, dir));
+        let changed = d_changed | r_changed;
+        if changed || require_nonzero {
+            if self.distance_editable {
+                self.shadow_distance = distance;
+            }
+            if self.direction_editable
+                && let Some(dir) = direction
+            {
+                self.shadow_direction_degrees = dir;
+            }
+        }
+        changed
+    }
+}
+
+pub(super) trait EditableCurveValue:
+    TimelineValueType<Keyframe = TimelineCurveKeyframe<Self>>
+{
+    fn is_finite_value(&self) -> bool;
+    fn approx_equal(&self, other: &Self) -> bool;
+}
+
+impl EditableCurveValue for f32 {
+    fn is_finite_value(&self) -> bool {
+        self.is_finite()
+    }
+    fn approx_equal(&self, other: &Self) -> bool {
+        (self - other).abs() <= f32::EPSILON
+    }
+}
+
+macro_rules! impl_editable_vec {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl EditableCurveValue for $ty {
+            fn is_finite_value(&self) -> bool { self.is_finite() }
+            fn approx_equal(&self, other: &Self) -> bool { self.distance_squared(*other) <= f32::EPSILON }
+        })+
+    };
+}
+impl_editable_vec!(Vec2, Vec3);
+
+pub(super) fn set_value<T: EditableCurveValue>(
+    value: &mut TimelineValue<T>,
+    time: Time,
+    next: T,
+) -> bool {
+    editable(value)
+        && next.is_finite_value()
+        && edit_curve_value(
+            value,
+            time,
+            next,
+            T::approx_equal,
+            CurveEditPolicy {
+                unchanged_keyframe_is_noop: true,
+                insert: CurveKeyframeInsert::Default,
+            },
+        )
+}
+
 mod alpha_mask;
-mod math;
 mod scene_3d;
 mod shape;
 mod text;
@@ -31,7 +236,12 @@ pub use alpha_mask::{
     COMPOSITING_FACET as COMPOSITING_ALPHA_MASK_PREVIEW_FACET,
     MODIFIER_FACET as MODIFIER_ALPHA_MASK_PREVIEW_FACET,
 };
-pub use scene_3d::{TRACKED_CAMERA_PREVIEW, TrackedCameraPreview};
+pub use scene_3d::TrackedCameraPreview;
+
+pub struct PreviewInputs<'a> {
+    pub paint: Option<&'a shrimply_paint_edit_nori::PaintTools>,
+    pub tracked_camera: Option<TrackedCameraPreview>,
+}
 pub use shape::{
     APPEARANCE_FACET as SHAPE_APPEARANCE_PREVIEW_FACET,
     CONTENT_FACET as SHAPE_CONTENT_PREVIEW_FACET,
@@ -72,18 +282,14 @@ impl<B: PreviewBuilder> PreviewContext for LocalTimeBuilder<'_, B> {
     fn snapping(&self) -> Option<&SnapScene> {
         self.base.snapping()
     }
-
-    fn extension(&self, target: PreviewTarget, key: PreviewExtensionKey) -> Option<&dyn Any> {
-        self.base.extension(target, key)
-    }
 }
 
 impl<B: PreviewBuilder> PreviewBuilder for LocalTimeBuilder<'_, B> {
-    fn resolve<T: TimelineExpressionValue>(&self, value: &TimelineValue<T>) -> T {
+    fn resolve<T: TimelineValueType>(&self, value: &TimelineValue<T>) -> T {
         self.base.resolve_at(value, self.time)
     }
 
-    fn resolve_at<T: TimelineExpressionValue>(&self, value: &TimelineValue<T>, time: Time) -> T {
+    fn resolve_at<T: TimelineValueType>(&self, value: &TimelineValue<T>, time: Time) -> T {
         self.base.resolve_at(value, time)
     }
 }
@@ -96,86 +302,75 @@ fn resolved_paint_modifiers(
     Vec<ResolvedShakyPath>,
     Vec<CanvasOperation>,
 ) {
-    let mut path_offsets = Vec::new();
-    let mut shaky_paths = Vec::new();
-    let mut canvas_operations = Vec::new();
-    for modifier in item.modifiers.iter().filter(|modifier| modifier.enabled) {
-        let shrimply_visual_modifiers::ModifierEffect::Vector(effect) = &modifier.effect else {
+    use shrimply_visual_modifiers::{ModifierEffect, VectorModifierEffect as V};
+    let (mut path_offsets, mut shaky_paths, mut canvas_operations) =
+        (Vec::new(), Vec::new(), Vec::new());
+    for modifier in item.modifiers.iter().filter(|m| m.enabled) {
+        let ModifierEffect::Vector(effect) = &modifier.effect else {
             continue;
         };
         match &**effect {
-            shrimply_visual_modifiers::VectorModifierEffect::Transform(effect) => {
+            V::Transform(e) => {
                 canvas_operations.push(CanvasOperation::Transform(
-                    panko_geometry::ResolvedTransform2D {
-                        position: builder.resolve(effect.position()),
-                        anchor: builder.resolve(effect.anchor()),
-                        scale: builder.resolve(effect.scale()),
-                        shear: builder.resolve(effect.shear()),
-                        rotation_degrees: builder.resolve(effect.rotation_degrees()),
-                    }
-                    .matrix(),
+                    builder.resolve_transform(&e.transform).matrix(),
                 ));
             }
-            shrimply_visual_modifiers::VectorModifierEffect::Repeat(effect) => {
-                let row_offset = builder.resolve(&effect.row_offset);
-                let row_offset = match builder.resolve(&effect.row_offset_axis) {
-                    shrimply_visual_modifiers::repeat::RepeatOffsetAxis::X => {
-                        Vec2::new(row_offset, 0.0)
-                    }
-                    shrimply_visual_modifiers::repeat::RepeatOffsetAxis::Y => {
-                        Vec2::new(0.0, row_offset)
-                    }
-                };
+            V::Repeat(e) => {
+                let axis = panko_geometry::Axis::from(builder.resolve(&e.row_offset_axis));
+                let row_offset = axis.vector(builder.resolve(&e.row_offset), 0.);
                 canvas_operations.push(CanvasOperation::Repeat {
-                    copies_x: builder.resolve(&effect.copies_x).round().max(1.0) as u32,
-                    copies_y: builder.resolve(&effect.copies_y).round().max(1.0) as u32,
-                    step: builder.resolve(&effect.step),
+                    copies_x: builder.resolve(&e.copies_x).round().max(1.0) as u32,
+                    copies_y: builder.resolve(&e.copies_y).round().max(1.0) as u32,
+                    step: builder.resolve(&e.step),
                     row_offset,
                 });
             }
-            shrimply_visual_modifiers::VectorModifierEffect::PathOffset(effect) => {
+            V::PathOffset(e) => {
                 path_offsets.push(ResolvedPathOffset {
-                    amplitude: builder.resolve(&effect.amplitude),
-                    spacing: builder.resolve(&effect.spacing),
-                    seed: builder.resolve(&effect.seed),
-                    evolution: builder.resolve(&effect.evolution),
+                    amplitude: builder.resolve(&e.amplitude),
+                    spacing: builder.resolve(&e.spacing),
+                    seed: builder.resolve(&e.seed),
+                    evolution: builder.resolve(&e.evolution),
                 });
             }
-            shrimply_visual_modifiers::VectorModifierEffect::ShakyPath(effect) => {
-                let amplitude = builder.resolve(&effect.amplitude).max(0.0);
+            V::ShakyPath(e) => {
+                let amplitude = builder.resolve(&e.amplitude).max(0.0);
                 if amplitude > f32::EPSILON {
-                    let seed = builder
-                        .resolve(&effect.seed)
-                        .round()
-                        .clamp(0.0, u32::MAX as f32) as u32;
+                    let seed = builder.resolve(&e.seed).round().clamp(0.0, u32::MAX as f32) as u32;
                     shaky_paths.push(ResolvedShakyPath {
                         amplitude,
-                        step_size: builder.resolve(&effect.step_size).max(0.1),
-                        seed: panko_media::shaky_path_seed(
-                            seed,
-                            builder.resolve(&effect.evolution),
-                        ),
+                        step_size: builder.resolve(&e.step_size).max(0.1),
+                        seed: panko_media::shaky_path_seed(seed, builder.resolve(&e.evolution)),
                     });
                 }
             }
-            shrimply_visual_modifiers::VectorModifierEffect::Opacity(effect) => {
+            V::Opacity(e) => {
                 canvas_operations.push(CanvasOperation::Opacity(
-                    builder.resolve(&effect.opacity).clamp(0.0, 1.0),
+                    builder.resolve(&e.opacity).clamp(0.0, 1.0),
                 ));
             }
-            shrimply_visual_modifiers::VectorModifierEffect::Hsv(effect) => {
+            V::Hsv(e) => {
                 canvas_operations.push(CanvasOperation::Hsv {
-                    hue_turns: builder.resolve(&effect.hue_degrees) / 360.0,
-                    saturation: builder.resolve(&effect.saturation).clamp(0.0, 2.0),
-                    value: builder.resolve(&effect.value).clamp(0.0, 2.0),
+                    hue_turns: builder.resolve(&e.hue_degrees) / 360.0,
+                    saturation: builder.resolve(&e.saturation).clamp(0.0, 2.0),
+                    value: builder.resolve(&e.value).clamp(0.0, 2.0),
                 });
             }
-            shrimply_visual_modifiers::VectorModifierEffect::TextMask(_) => {
-                panic!("text mask modifier cannot be applied to paint")
-            }
+            V::TextMask(_) => panic!("text mask modifier cannot be applied to paint"),
         }
     }
     (path_offsets, shaky_paths, canvas_operations)
+}
+
+fn paint_preview_render(item: &VisualItem, builder: &impl PreviewBuilder) -> PaintPreviewRender {
+    let (path_offsets, shaky_paths, canvas_operations) = resolved_paint_modifiers(item, builder);
+    PaintPreviewRender {
+        path_offsets,
+        shaky_paths,
+        canvas_operations,
+        opacity: builder.resolve(&item.compositing.opacity).clamp(0.0, 1.0),
+        blend_mode: builder.resolve(&item.compositing.blend_mode),
+    }
 }
 
 fn paint_onion_frame(
@@ -189,18 +384,11 @@ fn paint_onion_frame(
         time: keyframe.time(),
     };
     let geometry = item.preview_geometry(&builder)?;
-    let (path_offsets, shaky_paths, canvas_operations) = resolved_paint_modifiers(item, &builder);
     Some(resolve_onion_frame(
         paint,
         keyframe.value().clone(),
         geometry,
-        PaintPreviewRender {
-            path_offsets,
-            shaky_paths,
-            canvas_operations,
-            opacity: builder.resolve(&item.compositing.opacity).clamp(0.0, 1.0),
-            blend_mode: builder.resolve(&item.compositing.blend_mode),
-        },
+        paint_preview_render(item, &builder),
         &builder,
     ))
 }
@@ -240,22 +428,19 @@ impl VisualItem {
                 SHAPE_CONTENT_PREVIEW_FACET | SHAPE_APPEARANCE_PREVIEW_FACET => {
                     matches!(self.content, VisualSource::Shape(_))
                 }
-                TEXT_APPEARANCE_PREVIEW_FACET => {
-                    matches!(self.content, VisualSource::Text(_))
-                }
+                TEXT_APPEARANCE_PREVIEW_FACET => matches!(self.content, VisualSource::Text(_)),
                 PAINT_PREVIEW_FACET => matches!(self.content, VisualSource::Paint(_)),
                 _ => false,
             };
         }
-        self.modifiers
-            .iter()
-            .any(|modifier| modifier.id == target.owner_id())
+        self.modifiers.iter().any(|m| m.id == target.owner_id())
     }
 
     pub fn preview_provider(
         &self,
         target: PreviewTarget,
         builder: &impl PreviewBuilder,
+        inputs: PreviewInputs<'_>,
     ) -> Option<Box<dyn PreviewProvider>> {
         if !self.owns_preview_target(target) {
             return None;
@@ -272,7 +457,7 @@ impl VisualItem {
                     )
             }))
         {
-            return scene_3d::provider(self, target, builder);
+            return scene_3d::provider(self, target, builder, inputs.tracked_camera);
         }
         let geometry = self.preview_geometry(builder)?;
         if target.owner_id() == self.id {
@@ -280,18 +465,14 @@ impl VisualItem {
                 (_, ITEM_PREVIEW_FACET) => {
                     Some(visual_item::provider(self, target, geometry, builder))
                 }
-                (VisualSource::Shape(shape), SHAPE_CONTENT_PREVIEW_FACET) => {
-                    Some(shape::provider(shape, target, geometry, builder))
-                }
-                (VisualSource::Shape(shape), SHAPE_APPEARANCE_PREVIEW_FACET) => {
-                    Some(shape::provider(shape, target, geometry, builder))
-                }
+                (
+                    VisualSource::Shape(shape),
+                    SHAPE_CONTENT_PREVIEW_FACET | SHAPE_APPEARANCE_PREVIEW_FACET,
+                ) => Some(shape::provider(shape, target, geometry, builder)),
                 (VisualSource::Text(text), TEXT_APPEARANCE_PREVIEW_FACET) => {
                     Some(text::provider(text, target, geometry, builder))
                 }
                 (VisualSource::Paint(paint), PAINT_PREVIEW_FACET) => {
-                    let (path_offsets, shaky_paths, canvas_operations) =
-                        resolved_paint_modifiers(self, builder);
                     let onion_frames = match &paint.drawing.base {
                         TimelineBase::Const(_) => [None, None],
                         TimelineBase::Keyframes(keyframes) => {
@@ -315,16 +496,11 @@ impl VisualItem {
                     };
                     Some(paint_preview_provider(
                         paint,
-                        PaintPreviewRender {
-                            path_offsets,
-                            shaky_paths,
-                            canvas_operations,
-                            opacity: builder.resolve(&self.compositing.opacity).clamp(0.0, 1.0),
-                            blend_mode: builder.resolve(&self.compositing.blend_mode),
-                        },
+                        paint_preview_render(self, builder),
                         onion_frames,
                         target,
                         builder,
+                        inputs.paint?,
                     ))
                 }
                 (_, COMPOSITING_ALPHA_MASK_PREVIEW_FACET) => alpha_mask::provider(
@@ -349,27 +525,15 @@ impl VisualItem {
 
     pub fn preview_target_mut(&mut self, target: PreviewTarget) -> Option<&mut dyn Any> {
         if target.owner_id() == self.id {
-            return match target.facet() {
-                ITEM_PREVIEW_FACET => Some(self),
-                SHAPE_CONTENT_PREVIEW_FACET | SHAPE_APPEARANCE_PREVIEW_FACET => {
-                    let VisualSource::Shape(shape) = &mut self.content else {
-                        return None;
-                    };
-                    Some(&mut **shape)
-                }
-                TEXT_APPEARANCE_PREVIEW_FACET => {
-                    let VisualSource::Text(text) = &mut self.content else {
-                        return None;
-                    };
-                    Some(&mut **text)
-                }
-                PAINT_PREVIEW_FACET => {
-                    let VisualSource::Paint(paint) = &mut self.content else {
-                        return None;
-                    };
-                    Some(&mut **paint)
-                }
-                COMPOSITING_ALPHA_MASK_PREVIEW_FACET => self
+            return match (target.facet(), &mut self.content) {
+                (ITEM_PREVIEW_FACET, _) => Some(self),
+                (
+                    SHAPE_CONTENT_PREVIEW_FACET | SHAPE_APPEARANCE_PREVIEW_FACET,
+                    VisualSource::Shape(s),
+                ) => Some(&mut **s),
+                (TEXT_APPEARANCE_PREVIEW_FACET, VisualSource::Text(t)) => Some(&mut **t),
+                (PAINT_PREVIEW_FACET, VisualSource::Paint(p)) => Some(&mut **p),
+                (COMPOSITING_ALPHA_MASK_PREVIEW_FACET, _) => self
                     .compositing
                     .alpha_mask
                     .as_mut()
@@ -380,7 +544,7 @@ impl VisualItem {
         let modifier = self
             .modifiers
             .iter_mut()
-            .find(|modifier| modifier.id == target.owner_id())?;
+            .find(|m| m.id == target.owner_id())?;
         if target.facet() == MODIFIER_ALPHA_MASK_PREVIEW_FACET {
             return modifier
                 .alpha_mask
@@ -411,11 +575,7 @@ impl SnapProvider2d for VisualItem {
 
 impl Project {
     pub fn preview_target_mut(&mut self, target: PreviewTarget) -> Option<&mut dyn Any> {
-        for item in self.video_items_mut() {
-            if item.owns_preview_target(target) {
-                return item.preview_target_mut(target);
-            }
-        }
-        None
+        self.find_video_item_mut(|item| item.owns_preview_target(target))?
+            .preview_target_mut(target)
     }
 }

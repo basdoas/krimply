@@ -1,10 +1,35 @@
 //! Adapt Ebi recordings and texture programs to Ika's WebGPU renderer.
-
 use crate::Recording;
 use ebi_core::math::texture::shader::workgroups;
 use ika::gpu::{canvas::Canvas, scene};
 
 pub use ika::gpu::wgpu;
+
+impl Recording {
+    pub fn clear_color(&self) -> wgpu::Color {
+        let [r, g, b, a] = self.clear;
+        wgpu::Color {
+            r: f64::from(r * a),
+            g: f64::from(g * a),
+            b: f64::from(b * a),
+            a: f64::from(a),
+        }
+    }
+
+    /// Submit to the host's existing Ika pipeline and resource caches.
+    pub fn render_on(
+        &self,
+        gpu: &mut scene::GpuRenderer,
+        target: &wgpu::TextureView,
+    ) -> Result<Option<wgpu::SubmissionIndex>, String> {
+        gpu.render(
+            [self.width, self.height],
+            &self.commands,
+            target,
+            self.clear_color(),
+        )
+    }
+}
 
 pub struct GpuRenderer(scene::GpuRenderer);
 
@@ -18,26 +43,21 @@ impl GpuRenderer {
         &mut self,
         animation: &ebi_core::Animation,
     ) -> Result<bool, String> {
-        use ebi_core::Material;
         let roots = animation
             .layers
             .iter()
             .map(|layer| (&layer.element, layer.birth));
-        let mut materials = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
+        let (mut materials, mut seen) = (Vec::new(), std::collections::BTreeSet::new());
         animation.list_views.visit_reachable(roots, |reachable| {
-            let element = reachable.element;
-            if let Some(material) = element.layout.material.as_deref()
-                && !matches!(material, Material::Shader { .. })
-                && let Ok(Some(crate::draw::Surface::BuiltIn(material))) =
-                    crate::draw::Surface::new(material, element, panko::Affine2::IDENTITY)
+            let el = reachable.element;
+            if let Some(mat) = el.layout.material.as_deref()
+                && !matches!(mat, ebi_core::Material::Shader { .. })
+                && let Ok(Some(crate::draw::Surface::BuiltIn(mat))) =
+                    crate::draw::Surface::new(mat, el, panko::Affine2::IDENTITY)
             {
-                let blur = matches!(
-                    material.backdrop,
-                    Some(scene::Backdrop::Gaussian { sigma, .. }) if sigma > 0.
-                );
-                if seen.insert((material.wgsl, blur)) {
-                    materials.push(material);
+                let blur = matches!(mat.backdrop, Some(scene::Backdrop::Gaussian { sigma, .. }) if sigma > 0.);
+                if seen.insert((mat.wgsl, blur)) {
+                    materials.push(mat);
                 }
             }
         });
@@ -49,12 +69,7 @@ impl GpuRenderer {
         recording: &Recording,
         target: &wgpu::TextureView,
     ) -> Result<Option<wgpu::SubmissionIndex>, String> {
-        self.0.render(
-            [recording.width, recording.height],
-            &recording.commands,
-            target,
-            wgpu::Color::TRANSPARENT,
-        )
+        recording.render_on(&mut self.0, target)
     }
 
     pub fn render_canvas(
@@ -69,7 +84,7 @@ impl GpuRenderer {
         &mut self,
         canvas: &Canvas,
         target: &wgpu::TextureView,
-        region: ika::gpu::scene::Region,
+        region: scene::Region,
     ) -> Result<Option<wgpu::SubmissionIndex>, String> {
         canvas.render_region(&mut self.0, target, region)
     }
@@ -84,7 +99,58 @@ impl GpuRenderer {
             [recording.width, recording.height],
             &recording.commands,
             target,
-            wgpu::Color::TRANSPARENT,
+            recording.clear_color(),
+            inputs,
+        )
+    }
+
+    pub fn encode_into(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        recording: &Recording,
+        target: &wgpu::TextureView,
+    ) -> Result<(), String> {
+        self.0.encode_into(
+            encoder,
+            [recording.width, recording.height],
+            &recording.commands,
+            target,
+            recording.clear_color(),
+        )
+    }
+
+    pub fn encode_canvas_into(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        canvas: &Canvas,
+        target: &wgpu::TextureView,
+    ) -> Result<(), String> {
+        canvas.encode_into(&mut self.0, encoder, target, panko::Color::TRANSPARENT)
+    }
+
+    pub fn encode_canvas_region_into(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        canvas: &Canvas,
+        target: &wgpu::TextureView,
+        region: scene::Region,
+    ) -> Result<(), String> {
+        canvas.encode_region_into(&mut self.0, encoder, target, region)
+    }
+
+    pub fn encode_with_inputs_into(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        recording: &Recording,
+        target: &wgpu::TextureView,
+        inputs: impl IntoIterator<Item = (u64, wgpu::TextureView)>,
+    ) -> Result<(), String> {
+        self.0.encode_with_inputs_into(
+            encoder,
+            [recording.width, recording.height],
+            &recording.commands,
+            target,
+            recording.clear_color(),
             inputs,
         )
     }
@@ -111,6 +177,17 @@ impl GpuRenderer {
     ) -> Result<Vec<u8>, String> {
         self.0.shader_rgba(texture_shader(wgsl, size, inputs)).await
     }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn read_rgba(&mut self, recording: &Recording) -> Result<Vec<u8>, String> {
+        let (readback, _) = self.0.copy_frame(
+            [recording.width, recording.height],
+            &recording.commands,
+            recording.clear_color(),
+        )?;
+        readback.ready().await?;
+        readback.into_straight_pixels()
+    }
 }
 
 fn texture_shader<'a>(wgsl: &'a str, size: [u32; 2], inputs: &'a [f32]) -> scene::Shader<'a> {
@@ -122,9 +199,40 @@ fn texture_shader<'a>(wgsl: &'a str, size: [u32; 2], inputs: &'a [f32]) -> scene
     }
 }
 
-mod readback;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use readback::read_frame;
+pub(crate) fn read_frame(
+    recording: &Recording,
+    encode_png: bool,
+    opaque: bool,
+) -> Result<crate::Frame, String> {
+    let started = crate::Instant::now();
+    let [width, height] = [recording.width, recording.height];
+    let clear = if recording.clear[3] >= 1.0 {
+        recording.clear_color()
+    } else if opaque {
+        wgpu::Color::BLACK
+    } else {
+        recording.clear_color()
+    };
+    let readback = scene::copy_headless_frame([width, height], &recording.commands, clear)?;
+    let rgba = if opaque {
+        readback.into_pixels()?
+    } else {
+        readback.into_straight_pixels()?
+    };
+    let png = if encode_png {
+        ika::image::encode_png(width, height, &rgba)?
+    } else {
+        Vec::new()
+    };
+    Ok(crate::Frame {
+        width,
+        height,
+        rgba,
+        png,
+        render_micros: crate::elapsed_micros(started),
+    })
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn bake_shader(

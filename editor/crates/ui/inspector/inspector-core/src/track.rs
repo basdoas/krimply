@@ -1,83 +1,61 @@
-use shrimply_editor_state::player_state::{self, ProjectChange};
+use shrimply_editor_state::player_state::ProjectChange;
 use shrimply_project_document::project::{ItemKind, Project, TrackAddress};
 use shrimply_timeline_edit::edit;
 
 use crate::{InspectorController, InspectorDetail};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TrackPresentation {
-    pub address: TrackAddress,
-    pub kind: ItemKind,
-    pub ordinal: usize,
-    pub enabled: bool,
-    pub language: Option<String>,
-    pub item_count: usize,
-}
-
-impl TrackPresentation {
-    pub fn title(&self) -> &'static str {
-        match self.kind {
-            ItemKind::Video => "Video Track",
-            ItemKind::Comment => "Comment Track",
-            ItemKind::Caption => "Caption Track",
-            ItemKind::Audio => "Audio Track",
-        }
-    }
-
-    pub fn details(&self) -> Vec<InspectorDetail> {
-        vec![
-            InspectorDetail {
-                label: "Type",
-                value: self.title().to_string(),
-            },
-            InspectorDetail {
-                label: "Track",
-                value: (self.ordinal + 1).to_string(),
-            },
-            InspectorDetail {
-                label: "Items",
-                value: self.item_count.to_string(),
-            },
-        ]
+pub(crate) fn title(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Video => "Video Track",
+        ItemKind::Comment => "Comment Track",
+        ItemKind::Caption => "Caption Track",
+        ItemKind::Audio => "Audio Track",
     }
 }
 
-pub fn presentation(project: &Project, address: TrackAddress) -> Option<TrackPresentation> {
-    let track = project.track(&address)?;
-    let (enabled, language) = (track.enabled(), track.caption_language());
-    let item_count = track.items().count();
-    let ordinal = match &address {
+pub(crate) fn details(project: &Project, address: &TrackAddress) -> Vec<InspectorDetail> {
+    let Some(track) = project.track(address) else {
+        return Vec::new();
+    };
+    let ordinal = match address {
         TrackAddress::Comment { track_id } => project
             .comment_tracks
             .iter()
-            .position(|track| track.id == *track_id)?,
+            .position(|t| t.id == *track_id),
         TrackAddress::Caption { track_id } => project
             .caption_tracks
             .iter()
-            .position(|track| track.id == *track_id)?,
+            .position(|t| t.id == *track_id),
         TrackAddress::Video {
             sequence_path,
             track_id,
         } => project
-            .video_tracks_for_path(sequence_path)?
-            .iter()
-            .position(|track| track.id == *track_id)?,
+            .video_tracks_for_path(sequence_path)
+            .and_then(|ts| ts.iter().position(|t| t.id == *track_id)),
         TrackAddress::Audio {
             sequence_path,
             track_id,
         } => project
-            .audio_tracks_for_path(sequence_path)?
-            .iter()
-            .position(|track| track.id == *track_id)?,
+            .audio_tracks_for_path(sequence_path)
+            .and_then(|ts| ts.iter().position(|t| t.id == *track_id)),
     };
-    Some(TrackPresentation {
-        kind: address.kind(),
-        address,
-        ordinal,
-        enabled,
-        language,
-        item_count,
-    })
+    let Some(ordinal) = ordinal else {
+        return Vec::new();
+    };
+    vec![
+        InspectorDetail {
+            label: "Type",
+            value: title(address.kind()).into(),
+        },
+        InspectorDetail {
+            label: "Track",
+            value: (ordinal + 1).to_string(),
+        },
+        InspectorDetail {
+            label: "Items",
+            value: track.items().count().to_string(),
+        },
+    ]
 }
 
 impl InspectorController {
@@ -90,19 +68,16 @@ impl InspectorController {
         shrimply_project_document::project::commit_edit(&project, "toggle-track-enabled");
         let duration = project.duration();
         drop(project);
-        player_state::refresh_project(
-            &self.player_state,
-            ProjectChange {
-                duration: Some(duration),
-                audio: kind == ItemKind::Audio,
-                audio_beats: kind == ItemKind::Audio,
-                audio_waveforms: kind == ItemKind::Audio,
-                video: kind == ItemKind::Video,
-                captions: kind == ItemKind::Caption,
-                inspector: true,
-                ..ProjectChange::default()
-            },
-        );
+        self.refresh(ProjectChange {
+            duration: Some(duration),
+            audio: kind == ItemKind::Audio,
+            audio_beats: kind == ItemKind::Audio,
+            audio_waveforms: kind == ItemKind::Audio,
+            video: kind == ItemKind::Video,
+            captions: kind == ItemKind::Caption,
+            inspector: true,
+            ..ProjectChange::default()
+        });
         Ok(())
     }
 
@@ -119,14 +94,11 @@ impl InspectorController {
         }
         shrimply_project_document::project::commit_edit(&project, "set-caption-track-language");
         drop(project);
-        player_state::refresh_project(
-            &self.player_state,
-            ProjectChange {
-                captions: true,
-                inspector: true,
-                ..ProjectChange::default()
-            },
-        );
+        self.refresh(ProjectChange {
+            captions: true,
+            inspector: true,
+            ..ProjectChange::default()
+        });
         Ok(())
     }
 }

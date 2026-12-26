@@ -1,78 +1,71 @@
 use super::*;
 
-pub(super) fn button(
-    ui: &mut Ui<'_>,
-    bounds: Rect,
+/// Stack the title when the numeric controls need their own line.
+pub(super) fn number_row(
+    row: Rect,
     label: &str,
-    action: Action,
-    style: ButtonStyle,
-    selected: bool,
-) {
-    let button = Button::new(label, action).style(style).selected(selected);
-    let name = match action {
-        Action::ProjectMenu => "open-menu-symbolic",
-        Action::Inspector | Action::InspectorTab(InspectorTab::Inspect) => "sidebar-show-symbolic",
-        Action::Timeline => "view-list-symbolic",
-        Action::Export => "document-send-symbolic",
-        Action::Previous => "media-skip-backward-symbolic",
-        Action::Play if label == "Pause" => "media-playback-pause-symbolic",
-        Action::Play => "media-playback-start-symbolic",
-        Action::Next => "media-skip-forward-symbolic",
-        Action::Fullscreen if selected => "view-restore-symbolic",
-        Action::Fullscreen => "view-fullscreen-symbolic",
-        Action::InspectorTab(InspectorTab::Files) => "folder-symbolic",
-        Action::Settings
-        | Action::ProjectSettings
-        | Action::InspectorTab(InspectorTab::Settings) => "applications-system-symbolic",
-        Action::NewProject | Action::ImportBin | Action::AddTrack => "list-add-symbolic",
-        Action::OpenProject => "document-open-symbolic",
-        Action::Tool(index) => TimelineTool::ALL[index].description().icon,
-        Action::Choice(_) if selected => "object-select-symbolic",
-        _ => {
-            ui.draw(button, bounds);
-            return;
-        }
-    };
-    if matches!(
-        action,
-        Action::Previous | Action::Play | Action::Next | Action::Fullscreen | Action::Tool(_)
-    ) {
-        ui.draw(IconButton::new(name, button), bounds);
-    } else {
-        ui.draw(button.start_icon(name), bounds);
-    }
+    count: usize,
+    width_characters: i32,
+    buttons: usize,
+) -> nori_ui::layout::FormRow {
+    use nori_ui::layout::{FORM_GAP, FormRow};
+    use shrimply_components_nori::number::PICKER_COLUMN_WIDTH;
+    let count = count.max(1);
+    let axis = nori_ui::canvas::sp((width_characters * PICKER_COLUMN_WIDTH) as f32);
+    let minimum = count as f32 * axis
+        + buttons as f32 * row.height()
+        + (count + buttons - 1) as f32 * FORM_GAP;
+    FormRow::measure(row.width(), label, minimum)
 }
 
-pub(super) fn icon(painter: &Painter<'_>, name: &str, position: Vec2, size: f32, color: Color) {
-    nori_ui::desktop::icon(
-        painter,
-        name,
-        Rect::from_center_size(position, Vec2::splat(size)),
-        color,
-    );
-}
-
-pub(crate) fn icon_button(
+/// Vector components share the value column. Keep the lock square and
+/// divide the remaining space equally, independent of the current digits.
+pub(super) fn number_fields(
     ui: &mut Ui<'_>,
-    bounds: Rect,
-    label: &str,
-    name: &str,
-    action: Action,
-    style: ButtonStyle,
-) {
-    ui.draw(
-        IconButton::new(name, Button::new(label, action).style(style)),
-        bounds,
-    );
-}
-
-pub(super) fn focus_ring(ui: &Ui<'_>, bounds: Rect, focused: bool) {
-    if focused {
-        ui.painter.rect_stroke(
+    mut field: Rect,
+    count: usize,
+    lock: Option<(Action, bool)>,
+    enabled: bool,
+) -> impl Iterator<Item = Rect> + use<> {
+    use nori_ui::layout::FORM_GAP;
+    if let Some((action, locked)) = lock {
+        let side = field
+            .height()
+            .min(field.width())
+            .min(ui.theme.sheet_style().control_height);
+        let bounds = Rect::from_center_size(
+            vec2(field.left() + side * 0.5, field.center().y),
+            Vec2::splat(side),
+        );
+        field.min.x = (bounds.right() + FORM_GAP).min(field.right());
+        ui.draw(
+            Button::new("Lock proportions", action)
+                .role(nori_ui::Role::CheckBox)
+                .selected(locked)
+                .tooltip("Lock proportions")
+                .disabled(!enabled)
+                .style(ButtonStyle::TEXT)
+                .radius(if ui.theme.style == nori_ui::Style::LiquidGlass {
+                    nori_ui::button::Radius::Full
+                } else {
+                    nori_ui::button::Radius::Style
+                })
+                .child(Icon::new(if locked {
+                    "changes-prevent-symbolic"
+                } else {
+                    "changes-allow-symbolic"
+                })),
             bounds,
-            ui.theme.radius,
-            Stroke::new(1.5, ui.theme.colors.accent_bg),
-            StrokeKind::Inside,
         );
     }
+    let gap = FORM_GAP.min(field.width() / count.max(1) as f32);
+    let stride = (field.width() + gap) / count.max(1) as f32;
+    (0..count).map(move |axis| {
+        Rect::from_xywh(
+            field.left() + stride * axis as f32,
+            field.top(),
+            stride - gap,
+            field.height(),
+        )
+    })
 }

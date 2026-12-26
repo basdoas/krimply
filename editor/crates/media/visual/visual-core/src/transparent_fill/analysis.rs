@@ -1,24 +1,26 @@
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{LazyLock, Mutex, mpsc},
     thread,
 };
 
 use shrimply_project_document::project::{ItemAddress, Project, Time};
-use shrimply_visual_modifiers::{ModifierEffect, RasterModifierEffect};
+use shrimply_resource_pipeline::CancelToken;
+use shrimply_resource_pipeline::analysis::AnalysisRegistry;
+pub use shrimply_resource_pipeline::analysis::RunId;
+use shrimply_visual_modifiers::transparent_fill::TransparentFillModifier;
 use uuid::Uuid;
 
 use super::{
-    AnalysisFrame, TransparentFillMaskCache, analysis_cache_key, analysis_frames, encode_mask,
-    render_input_project,
+    TransparentFillMaskCache, analysis_cache_key, analysis_frames, encode_mask, fill_effect,
+};
+use crate::modifier_input::{
+    find_raster_modifier, poll_frame, render_input_project, rgba_byte_len,
 };
 
 const MAXIMUM_MASK_WORKERS: usize = 6;
 const MAX_RETAINED_TERMINAL_JOBS: usize = 256;
+const MASK_FLUSH_BATCH: usize = 32;
+const CANCELLED: &str = "transparent fill analysis cancelled";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Status {
@@ -45,65 +47,6 @@ pub trait FrameSource {
     ) -> Result<FrameStatus, String>;
 }
 
-struct Job {
-    run_id: RunId,
-    status: Status,
-    cancelled: Arc<AtomicBool>,
-}
-
-#[derive(Default)]
-struct Registry {
-    active: HashMap<AnalysisIdentity, Job>,
-    terminal: HashMap<AnalysisIdentity, (RunId, Status)>,
-    terminal_order: VecDeque<(AnalysisIdentity, RunId)>,
-}
-
-impl Registry {
-    fn insert_terminal(&mut self, identity: AnalysisIdentity, run_id: RunId, status: Status) {
-        self.terminal.insert(identity.clone(), (run_id, status));
-        self.terminal_order.push_back((identity, run_id));
-        let terminal = &self.terminal;
-        self.terminal_order.retain(|(identity, run_id)| {
-            terminal
-                .get(identity)
-                .is_some_and(|(current, _)| current == run_id)
-        });
-        while self.terminal.len() > MAX_RETAINED_TERMINAL_JOBS {
-            let (identity, run_id) = self
-                .terminal_order
-                .pop_front()
-                .expect("terminal analysis order must track every retained job");
-            if self
-                .terminal
-                .get(&identity)
-                .is_some_and(|(current, _)| *current == run_id)
-            {
-                self.terminal.remove(&identity);
-            }
-        }
-    }
-
-    fn terminal_status(&mut self, identity: &AnalysisIdentity) -> Option<Status> {
-        let (run_id, status) = self.terminal.get(identity)?.clone();
-        self.terminal_order.retain(|(stored, _)| stored != identity);
-        self.terminal_order.push_back((identity.clone(), run_id));
-        Some(status)
-    }
-
-    fn terminal_status_for_run(&mut self, run_id: RunId) -> Option<Status> {
-        let (identity, status) =
-            self.terminal
-                .iter()
-                .find_map(|(identity, (stored, status))| {
-                    (*stored == run_id).then(|| (identity.clone(), status.clone()))
-                })?;
-        self.terminal_order
-            .retain(|(stored, _)| stored != &identity);
-        self.terminal_order.push_back((identity, run_id));
-        Some(status)
-    }
-}
-
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct AnalysisIdentity {
     address: ItemAddress,
@@ -124,10 +67,8 @@ struct Input {
     project: Project,
     address: ItemAddress,
     identity: AnalysisIdentity,
-    frames: Vec<AnalysisFrame>,
-    points: Vec<shrimply_visual_modifiers::transparent_fill::TransparentFillPoint>,
-    tolerance: shrimply_property_model::timeline_value::TimelineValue<f32>,
-    maximum_gap: u32,
+    frames: Vec<(Time, Time, u64)>,
+    modifier: TransparentFillModifier,
 }
 
 struct MaskJob {
@@ -139,13 +80,11 @@ struct MaskJob {
 
 struct MaskResult {
     frame_index: u64,
-    mask: Result<(Vec<u8>, Vec<u8>), String>,
+    png: Result<Vec<u8>, String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RunId(Uuid);
-
-static JOBS: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
+static JOBS: LazyLock<AnalysisRegistry<AnalysisIdentity, Status>> =
+    LazyLock::new(|| AnalysisRegistry::with_max_terminal(MAX_RETAINED_TERMINAL_JOBS));
 
 pub fn analyze_with<F, S>(
     project: Project,
@@ -157,126 +96,66 @@ where
     F: FnOnce() -> Result<S, String> + Send + 'static,
     S: FrameSource + 'static,
 {
-    let input = prepare(project, address, modifier_id)?;
+    let input = prepare_base(&project, address, modifier_id, true)?;
     let total = u64::try_from(input.frames.len())
         .map_err(|_| "transparent fill frame count is too large")?;
-    let cancelled = Arc::new(AtomicBool::new(false));
     let identity = input.identity.clone();
-    let run_id = RunId(Uuid::new_v4());
-    {
-        let mut jobs = JOBS
-            .lock()
-            .expect("transparent fill analysis job lock is poisoned");
-        if jobs
-            .active
-            .keys()
-            .any(|running| running.cache_key == identity.cache_key)
-        {
-            return Err("transparent fill analysis is already running".to_string());
-        }
-        jobs.terminal.remove(&identity);
-        jobs.active.insert(
-            identity.clone(),
-            Job {
-                run_id,
-                status: Status::Running {
-                    completed: 0,
-                    total,
-                },
-                cancelled: cancelled.clone(),
-            },
-        );
-    }
-    let worker_identity = identity.clone();
-    let spawn = thread::Builder::new()
-        .name(format!("transparent-fill-analysis-{modifier_id}"))
-        .spawn(move || {
-            let result = source()
-                .and_then(|mut source| analyze_inner(input, run_id, &cancelled, &mut source));
-            let mut jobs = JOBS
-                .lock()
-                .expect("transparent fill analysis job lock is poisoned");
-            let Some(job) = jobs.active.get(&worker_identity) else {
-                return;
+    let Some((run_id, cancelled)) = JOBS.try_start_without_conflict(
+        identity.clone(),
+        Status::Running {
+            completed: 0,
+            total,
+        },
+        (),
+        |running, _| running.cache_key == identity.cache_key,
+    ) else {
+        return Err("transparent fill analysis is already running".into());
+    };
+    shrimply_resource_pipeline::process::spawn_background(move || {
+        let result = crate::workers::begin_rendering()
+            .and_then(|_r| analyze_inner(input, run_id, &cancelled, &mut source()?));
+        JOBS.finish(&identity, run_id, |job| {
+            let status = if job.cancel.is_cancelled() {
+                Status::Cancelled
+            } else {
+                match result {
+                    Ok(()) => Status::Complete,
+                    Err(error) => Status::Failed(error),
+                }
             };
-            if job.run_id != run_id {
-                return;
-            }
-            let status = match result {
-                Ok(()) if cancelled.load(Ordering::Acquire) => Status::Cancelled,
-                Ok(()) => Status::Complete,
-                Err(_) if cancelled.load(Ordering::Acquire) => Status::Cancelled,
-                Err(error) => Status::Failed(error),
-            };
-            jobs.active.remove(&worker_identity);
-            jobs.insert_terminal(worker_identity, run_id, status);
+            Some((status, ()))
         });
-    if let Err(error) = spawn {
-        let mut jobs = JOBS
-            .lock()
-            .expect("transparent fill analysis job lock is poisoned");
-        if jobs
-            .active
-            .get(&identity)
-            .is_some_and(|job| job.run_id == run_id)
-        {
-            jobs.active.remove(&identity);
-        }
-        return Err(format!("spawn transparent fill analysis: {error}"));
-    }
+    });
     Ok(run_id)
 }
 
 pub fn active_run_prepared(prepared: &PreparedStatus) -> Option<RunId> {
-    JOBS.lock()
-        .expect("transparent fill analysis job lock is poisoned")
-        .active
-        .get(&prepared.identity)
-        .filter(|job| matches!(job.status, Status::Running { .. }))
-        .map(|job| job.run_id)
+    JOBS.active_run(&prepared.identity, |job| {
+        matches!(job.status, Status::Running { .. }).then_some(job.run_id)
+    })
+}
+
+pub(crate) fn cancel_all() {
+    JOBS.cancel_where(|_, _| Some(()));
 }
 
 pub fn cancel(run_id: RunId) -> bool {
-    let mut jobs = JOBS
-        .lock()
-        .expect("transparent fill analysis job lock is poisoned");
-    let Some(identity) = jobs.active.iter().find_map(|(identity, job)| {
-        (job.run_id == run_id && matches!(job.status, Status::Running { .. }))
-            .then(|| identity.clone())
-    }) else {
-        return false;
-    };
-    let job = jobs
-        .active
-        .remove(&identity)
-        .expect("located transparent fill analysis job must exist");
-    job.cancelled.store(true, Ordering::Release);
-    jobs.insert_terminal(identity, run_id, Status::Cancelled);
-    true
+    JOBS.cancel_run(
+        run_id,
+        |job| matches!(job.status, Status::Running { .. }),
+        |_| Some((Status::Cancelled, ())),
+    )
 }
 
 pub fn status(project: &Project, address: &ItemAddress, modifier_id: Uuid) -> Status {
-    let Ok(prepared) = prepare_status(project, address, modifier_id) else {
-        return Status::Missing;
-    };
-    status_prepared(&prepared)
+    prepare_status(project, address, modifier_id)
+        .map(|prepared| status_prepared(&prepared))
+        .unwrap_or(Status::Missing)
 }
 
 pub fn status_prepared(prepared: &PreparedStatus) -> Status {
-    {
-        let mut jobs = JOBS
-            .lock()
-            .expect("transparent fill analysis job lock is poisoned");
-        if let Some(status) = jobs
-            .active
-            .get(&prepared.identity)
-            .map(|job| job.status.clone())
-        {
-            return status;
-        }
-        if let Some(status) = jobs.terminal_status(&prepared.identity) {
-            return status;
-        }
+    if let Some(status) = JOBS.status(&prepared.identity) {
+        return status;
     }
     if TransparentFillMaskCache::shared().analysis_complete(
         &prepared.identity.cache_key,
@@ -291,55 +170,39 @@ pub fn status_prepared(prepared: &PreparedStatus) -> Status {
 }
 
 pub fn status_for_run(run_id: RunId) -> Status {
-    let mut jobs = JOBS
-        .lock()
-        .expect("transparent fill analysis job lock is poisoned");
-    jobs.active
-        .values()
-        .find(|job| job.run_id == run_id)
-        .map(|job| job.status.clone())
-        .or_else(|| jobs.terminal_status_for_run(run_id))
-        .unwrap_or(Status::Missing)
+    JOBS.status_for_run(run_id).unwrap_or(Status::Missing)
 }
 
-fn prepare(project: Project, address: &ItemAddress, modifier_id: Uuid) -> Result<Input, String> {
+fn prepare_base(
+    project: &Project,
+    address: &ItemAddress,
+    modifier_id: Uuid,
+    require_points: bool,
+) -> Result<Input, String> {
     let item = project
         .video_item(address)
-        .ok_or_else(|| "transparent fill item no longer exists".to_string())?;
-    let modifier_index = item
-        .modifiers
-        .iter()
-        .position(|modifier| modifier.id == modifier_id)
-        .ok_or_else(|| "transparent fill modifier no longer exists".to_string())?;
-    let ModifierEffect::Raster(effect) = &item.modifiers[modifier_index].effect else {
-        return Err("selected modifier is not Transparent Fill".to_string());
-    };
-    let RasterModifierEffect::TransparentFill(fill) = &**effect else {
-        return Err("selected modifier is not Transparent Fill".to_string());
-    };
-    if fill.points.is_empty() {
-        return Err("add at least one transparent fill point before analyzing".to_string());
+        .ok_or("transparent fill item no longer exists")?;
+    let (index, fill) = find_raster_modifier(item, modifier_id, fill_effect)
+        .ok_or("selected modifier is not Transparent Fill")?;
+    if require_points && fill.points.is_empty() {
+        return Err("add at least one transparent fill point before analyzing".into());
     }
-    let frames = analysis_frames(&project, address)?;
-    let signature = fill.prompt_signature();
-    let points = fill.points.clone();
-    let tolerance = fill.tolerance.clone();
-    let maximum_gap = fill.maximum_gap;
-    let project = render_input_project(&project, address, modifier_index)?;
-    let cache_key = analysis_cache_key(&project, address, modifier_id, signature);
+    let frames = analysis_frames(project, address)?;
+    let prompt_signature = fill.prompt_signature();
+    let modifier = fill.clone();
+    let render_project = render_input_project(project, address, index)?;
+    let cache_key = analysis_cache_key(&render_project, address, modifier_id, prompt_signature);
     Ok(Input {
-        project,
+        project: render_project,
         identity: AnalysisIdentity {
             address: address.clone(),
             modifier_id,
-            prompt_signature: signature,
+            prompt_signature,
             cache_key,
         },
         address: address.clone(),
         frames,
-        points,
-        tolerance,
-        maximum_gap,
+        modifier,
     })
 }
 
@@ -348,32 +211,11 @@ pub fn prepare_status(
     address: &ItemAddress,
     modifier_id: Uuid,
 ) -> Result<PreparedStatus, String> {
-    let item = project
-        .video_item(address)
-        .ok_or_else(|| "transparent fill item no longer exists".to_string())?;
-    let (index, modifier) = item
-        .modifiers
-        .iter()
-        .enumerate()
-        .find(|(_, modifier)| modifier.id == modifier_id)
-        .ok_or_else(|| "transparent fill modifier no longer exists".to_string())?;
-    let ModifierEffect::Raster(effect) = &modifier.effect else {
-        return Err("selected modifier is not Transparent Fill".to_string());
-    };
-    let RasterModifierEffect::TransparentFill(fill) = &**effect else {
-        return Err("selected modifier is not Transparent Fill".to_string());
-    };
-    let prompt_signature = fill.prompt_signature();
-    let frames = u64::try_from(analysis_frames(project, address)?.len())
+    let input = prepare_base(project, address, modifier_id, false)?;
+    let frames = u64::try_from(input.frames.len())
         .map_err(|_| "transparent fill frame count is too large")?;
-    let render_project = render_input_project(project, address, index)?;
     Ok(PreparedStatus {
-        identity: AnalysisIdentity {
-            address: address.clone(),
-            modifier_id,
-            prompt_signature,
-            cache_key: analysis_cache_key(&render_project, address, modifier_id, prompt_signature),
-        },
+        identity: input.identity,
         width: project.canvas_size.width,
         height: project.canvas_size.height,
         frames,
@@ -383,206 +225,173 @@ pub fn prepare_status(
 fn analyze_inner(
     input: Input,
     run_id: RunId,
-    cancelled: &AtomicBool,
+    cancelled: &CancelToken,
     source: &mut impl FrameSource,
 ) -> Result<(), String> {
     let cache = TransparentFillMaskCache::shared();
-    let staging_key = format!("{}:run:{}", input.identity.cache_key, run_id.0);
-    cache.begin_analysis(&staging_key)?;
-    let result = (|| {
-        let width = input.project.canvas_size.width.max(1);
-        let height = input.project.canvas_size.height.max(1);
-        let expected_rgba = usize::try_from(width)
-            .ok()
-            .and_then(|width| {
-                usize::try_from(height)
-                    .ok()
-                    .and_then(|height| width.checked_mul(height))
-            })
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or("transparent fill frame dimensions overflow")?;
-        let total = u64::try_from(input.frames.len())
-            .map_err(|_| "transparent fill frame count is too large")?;
-        let item = input
-            .project
-            .video_item(&input.address)
-            .ok_or("transparent fill source item disappeared")?;
-        let worker_count = thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .saturating_sub(1)
-            .clamp(1, MAXIMUM_MASK_WORKERS)
-            .min(usize::try_from(total).unwrap_or(usize::MAX).max(1));
-        let (job_sender, job_receiver) = mpsc::sync_channel::<MaskJob>(worker_count);
-        let job_receiver = Mutex::new(job_receiver);
-        let (result_sender, result_receiver) = mpsc::channel::<MaskResult>();
-        thread::scope(|scope| -> Result<(), String> {
-            for _ in 0..worker_count {
-                let result_sender = result_sender.clone();
-                let job_receiver = &job_receiver;
-                scope.spawn(move || {
-                    loop {
-                        let job = match job_receiver
-                            .lock()
-                            .expect("transparent fill worker queue lock is poisoned")
-                            .recv()
-                        {
-                            Ok(job) => job,
-                            Err(_) => break,
-                        };
-                        let mask = if cancelled.load(Ordering::Acquire) {
-                            Err("transparent fill analysis cancelled".to_string())
-                        } else {
-                            panko::transparent_fill_mask(
-                                &job.rgba,
-                                width,
-                                height,
-                                &job.seeds,
-                                job.tolerance,
-                                input.maximum_gap,
-                            )
-                            .and_then(|mask| {
-                                let png = encode_mask(&mask, width, height)?;
-                                Ok((mask, png))
-                            })
-                        };
-                        if result_sender
-                            .send(MaskResult {
-                                frame_index: job.frame_index,
-                                mask,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
-            drop(result_sender);
-
-            let mut submitted = 0_u64;
-            let mut completed = 0_u64;
-            let store_result = |result: MaskResult, completed: u64| -> Result<u64, String> {
-                let (mask, png) = result.mask?;
-                cache.insert_staged_encoded(
-                    &staging_key,
-                    i64::try_from(result.frame_index)
-                        .map_err(|_| "transparent fill frame is too large")?,
-                    &mask,
-                    png,
-                )?;
-                let completed = completed + 1;
-                update_progress(&input.identity, run_id, completed, total);
-                Ok(completed)
-            };
-
-            for sample in &input.frames {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err("transparent fill analysis cancelled".to_string());
-                }
-                let rgba = loop {
-                    match source.frame(
-                        &input.project,
-                        sample.timeline_position,
-                        &input.address,
-                        width,
-                        height,
-                    )? {
-                        FrameStatus::Pending => {
-                            if cancelled.load(Ordering::Acquire) {
-                                return Err("transparent fill analysis cancelled".to_string());
-                            }
-                            thread::yield_now();
-                        }
-                        FrameStatus::Ready(rgba) => break rgba,
-                    }
-                };
-                if rgba.len() != expected_rgba {
-                    return Err(format!(
-                        "transparent fill frame has {} RGBA bytes; expected {expected_rgba}",
-                        rgba.len()
-                    ));
-                }
-                let local_time = shrimply_project_document::project::generated_item_time(
-                    item,
-                    sample.sequence_position,
-                )
-                .unwrap_or(Time::ZERO);
-                let seeds = input
-                    .points
-                    .iter()
-                    .map(|point| {
-                        let point = point
-                            .position
-                            .value_at(local_time)
-                            .clamp(panko::Vec2::ZERO, panko::Vec2::ONE);
-                        (
-                            (point.x * width.saturating_sub(1) as f32).round() as u32,
-                            (point.y * height.saturating_sub(1) as f32).round() as u32,
-                        )
-                    })
-                    .collect();
-                job_sender
-                    .send(MaskJob {
-                        frame_index: sample.cache_index,
-                        rgba,
-                        seeds,
-                        tolerance: input.tolerance.value_at(local_time),
-                    })
-                    .map_err(|_| "transparent fill mask workers stopped unexpectedly")?;
-                submitted += 1;
-                while let Ok(result) = result_receiver.try_recv() {
-                    completed = store_result(result, completed)?;
-                }
-            }
-            drop(job_sender);
-            while completed < submitted {
-                completed = store_result(
-                    result_receiver
-                        .recv()
-                        .map_err(|_| "transparent fill mask workers stopped unexpectedly")?,
-                    completed,
-                )?;
-            }
-            Ok(())
-        })?;
-        let mut jobs = JOBS
-            .lock()
-            .expect("transparent fill analysis job lock is poisoned");
-        let is_current = jobs
-            .active
-            .get(&input.identity)
-            .is_some_and(|job| job.run_id == run_id && !job.cancelled.load(Ordering::Acquire));
-        if !is_current {
-            return Err("transparent fill analysis cancelled".to_string());
-        }
-        cache.publish_analysis(
-            &staging_key,
-            &input.identity.cache_key,
-            width,
-            height,
-            total,
-        )?;
-        jobs.active
-            .get_mut(&input.identity)
-            .expect("current transparent fill analysis job must exist")
-            .status = Status::Complete;
-        Ok(())
-    })();
+    let staging_key = format!("{}:run:{}", input.identity.cache_key, Uuid::new_v4());
+    cache.clear_key(&staging_key)?;
+    let result = analyze_frames(&cache, &staging_key, &input, run_id, cancelled, source);
     if result.is_err() {
-        cache.abort_analysis(&staging_key);
+        let _ = cache.clear_key(&staging_key);
     }
     result
 }
 
-fn update_progress(identity: &AnalysisIdentity, run_id: RunId, completed: u64, total: u64) {
-    let mut jobs = JOBS
-        .lock()
-        .expect("transparent fill analysis job lock is poisoned");
-    if let Some(job) = jobs.active.get_mut(identity)
-        && job.run_id == run_id
-        && !job.cancelled.load(Ordering::Acquire)
-    {
-        job.status = Status::Running { completed, total };
-    }
+fn analyze_frames(
+    cache: &TransparentFillMaskCache,
+    staging_key: &str,
+    input: &Input,
+    run_id: RunId,
+    cancelled: &CancelToken,
+    source: &mut impl FrameSource,
+) -> Result<(), String> {
+    let width = input.project.canvas_size.width.max(1);
+    let height = input.project.canvas_size.height.max(1);
+    let expected_rgba = rgba_byte_len(width, height)?;
+    let total = u64::try_from(input.frames.len())
+        .map_err(|_| "transparent fill frame count is too large")?;
+    let item = input
+        .project
+        .video_item(&input.address)
+        .ok_or("transparent fill source item disappeared")?;
+    let worker_count = thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .clamp(1, MAXIMUM_MASK_WORKERS)
+        .min(usize::try_from(total).unwrap_or(usize::MAX).max(1));
+    let (job_tx, job_rx) = mpsc::sync_channel::<MaskJob>(worker_count);
+    let job_rx = Mutex::new(job_rx);
+    let (res_tx, res_rx) = mpsc::channel::<MaskResult>();
+    thread::scope(|scope| -> Result<(), String> {
+        for _ in 0..worker_count {
+            let res_tx = res_tx.clone();
+            let job_rx = &job_rx;
+            let maximum_gap = input.modifier.maximum_gap;
+            scope.spawn(move || {
+                while let Ok(job) = job_rx.lock().expect("mask worker queue poisoned").recv() {
+                    let png = if cancelled.is_cancelled() {
+                        Err(CANCELLED.into())
+                    } else {
+                        panko::transparent_fill_mask(
+                            &job.rgba,
+                            width,
+                            height,
+                            &job.seeds,
+                            job.tolerance,
+                            maximum_gap,
+                        )
+                        .and_then(|mask| encode_mask(&mask, width, height))
+                    };
+                    if res_tx
+                        .send(MaskResult {
+                            frame_index: job.frame_index,
+                            png,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(res_tx);
+
+        let mut submitted = 0_u64;
+        let mut completed = 0_u64;
+        let mut pending = Vec::with_capacity(MASK_FLUSH_BATCH);
+        let mut store = |result: MaskResult, completed: &mut u64| -> Result<(), String> {
+            let frame = i64::try_from(result.frame_index)
+                .map_err(|_| "transparent fill frame is too large")?;
+            pending.push((frame, result.png?));
+            if pending.len() >= MASK_FLUSH_BATCH {
+                cache.insert_batch(staging_key, &pending)?;
+                pending.clear();
+            }
+            *completed += 1;
+            let done = *completed;
+            JOBS.update_active(&input.identity, run_id, |job| {
+                if !job.cancel.is_cancelled() {
+                    job.status = Status::Running {
+                        completed: done,
+                        total,
+                    };
+                }
+            });
+            Ok(())
+        };
+
+        for &(timeline_position, sequence_position, cache_index) in &input.frames {
+            let Some(rgba) = poll_frame(
+                || cancelled.is_cancelled(),
+                || match source.frame(
+                    &input.project,
+                    timeline_position,
+                    &input.address,
+                    width,
+                    height,
+                )? {
+                    FrameStatus::Pending => Ok(None),
+                    FrameStatus::Ready(rgba) => Ok(Some(rgba)),
+                },
+            )?
+            else {
+                return Err(CANCELLED.into());
+            };
+            if rgba.len() != expected_rgba {
+                return Err(format!(
+                    "transparent fill frame has {} RGBA bytes; expected {expected_rgba}",
+                    rgba.len()
+                ));
+            }
+            let local_time =
+                shrimply_project_document::project::generated_item_time(item, sequence_position)
+                    .unwrap_or(Time::ZERO);
+            let seeds = input
+                .modifier
+                .points
+                .iter()
+                .map(|point| {
+                    let p = point
+                        .position
+                        .value_at(local_time)
+                        .clamp(panko::Vec2::ZERO, panko::Vec2::ONE);
+                    (
+                        (p.x * width.saturating_sub(1) as f32).round() as u32,
+                        (p.y * height.saturating_sub(1) as f32).round() as u32,
+                    )
+                })
+                .collect();
+            job_tx
+                .send(MaskJob {
+                    frame_index: cache_index,
+                    rgba,
+                    seeds,
+                    tolerance: input.modifier.tolerance.value_at(local_time),
+                })
+                .map_err(|_| "transparent fill mask workers stopped unexpectedly")?;
+            submitted += 1;
+            while let Ok(result) = res_rx.try_recv() {
+                store(result, &mut completed)?;
+            }
+        }
+        drop(job_tx);
+        while completed < submitted {
+            let result = res_rx
+                .recv()
+                .map_err(|_| "transparent fill mask workers stopped unexpectedly")?;
+            store(result, &mut completed)?;
+        }
+        cache.insert_batch(staging_key, &pending)
+    })?;
+    JOBS.update_active(&input.identity, run_id, |job| {
+        if job.cancel.is_cancelled() {
+            return Err(CANCELLED.into());
+        }
+        cache.publish_analysis(staging_key, &input.identity.cache_key, width, height, total)?;
+        job.status = Status::Complete;
+        Ok(())
+    })
+    .unwrap_or_else(|| Err(CANCELLED.into()))
 }

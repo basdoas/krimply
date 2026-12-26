@@ -21,13 +21,19 @@ use uuid::Uuid;
 
 mod edit;
 mod math;
+mod visit;
+
+pub use visit::{
+    KeyframeSpan, TimelineVisitor, TimelineVisitorMut, VisitTimelines, combine_spans,
+    ensure_timeline_value_ids, ensure_unique_id, timeline_value_span,
+};
 
 pub use edit::{
     CurveEditPolicy, CurveKeyframeInsert, DiscreteEditPolicy, add_curve_keyframe, edit_curve_value,
     edit_discrete_value, insert_curve_keyframe, remove_keyframes, set_expression_enabled,
     set_expression_source, set_keyframes_enabled,
 };
-use math::{scalar_value_at, text_value_at};
+use math::{fraction_value_at, scalar_value_at, text_value_at};
 pub use math::{text_edit_count, vector_value_at};
 pub use panko_interpolation::Interpolation;
 
@@ -37,7 +43,7 @@ pub use panko_core::{
     fraction_new, fraction_numerator, serialize_fraction,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "TimelineBase<T>: Serialize",
     deserialize = "TimelineBase<T>: Deserialize<'de>"
@@ -50,7 +56,7 @@ pub struct TimelineValue<T: TimelineValueType> {
     pub expression: Option<TimelineExpression>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     rename_all = "snake_case",
     bound(
@@ -63,15 +69,39 @@ pub enum TimelineBase<T: TimelineValueType> {
     Keyframes(Vec<T::Keyframe>),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TimelineExpression {
     #[serde(default = "Uuid::new_v4")]
     pub id: Uuid,
     pub enabled: bool,
     pub source: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parameters: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "SignalLinks::is_empty")]
+    pub connections: SignalLinks,
+}
+
+pub type SignalLinks = std::collections::BTreeMap<String, SignalSource>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalSource {
+    pub item: Uuid,
+    /// A missing expression identifies the Ebi scene itself.
+    pub expression: Option<Uuid>,
+    pub output: Box<str>,
 }
 
 impl TimelineExpression {
+    pub fn new(source: String, enabled: bool) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            enabled,
+            source,
+            parameters: Default::default(),
+            connections: Default::default(),
+        }
+    }
+
     pub fn update(&mut self, source: Option<String>, enabled: Option<bool>) -> bool {
         let mut changed = false;
         if let Some(source) = source.filter(|source| *source != self.source) {
@@ -86,7 +116,7 @@ impl TimelineExpression {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(bound(serialize = "T: Serialize", deserialize = "T: Deserialize<'de>"))]
 pub struct TimelineCurveKeyframe<T: TimelineValueType> {
     #[serde(default = "Uuid::new_v4")]
@@ -99,7 +129,7 @@ pub struct TimelineCurveKeyframe<T: TimelineValueType> {
 pub type TimelineScalarKeyframe<T> = TimelineCurveKeyframe<T>;
 pub type TimelineVectorKeyframe<T> = TimelineCurveKeyframe<T>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(bound(serialize = "T: Serialize", deserialize = "T: Deserialize<'de>"))]
 pub struct TimelineStepKeyframe<T: TimelineValueType> {
     #[serde(default = "Uuid::new_v4")]
@@ -108,7 +138,7 @@ pub struct TimelineStepKeyframe<T: TimelineValueType> {
     pub value: T,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TimelineTextKeyframe {
     #[serde(default = "Uuid::new_v4")]
     pub id: Uuid,
@@ -120,8 +150,7 @@ pub struct TimelineTextKeyframe {
     pub interpolation_to_next: Interpolation,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_project_types::model_enum]
 pub enum TextInterpolation {
     Jump,
     #[default]
@@ -165,8 +194,7 @@ impl TextInterpolation {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_project_types::model_enum]
 pub enum TimelineBool {
     False,
     #[default]
@@ -198,7 +226,7 @@ pub struct TimelineStepVariant<T> {
     pub icon: Option<&'static str>,
 }
 
-pub trait TimelineKeyframe<T>: Clone + Debug + Serialize + DeserializeOwned
+pub trait TimelineKeyframe<T>: Clone + Debug + PartialEq + Serialize + DeserializeOwned
 where
     T: TimelineValueType,
 {
@@ -210,7 +238,14 @@ where
     fn value_mut(&mut self) -> &mut T;
 }
 
-pub trait TimelineValueType: Clone + Debug + PartialEq + Sized + 'static {
+#[cfg(not(feature = "expressions"))]
+pub trait TimelineExpressionValue {}
+#[cfg(not(feature = "expressions"))]
+impl<T> TimelineExpressionValue for T {}
+
+pub trait TimelineValueType:
+    TimelineExpressionValue + Clone + Debug + PartialEq + Sized + 'static
+{
     type Keyframe: TimelineKeyframe<Self>;
 
     fn default_value() -> Self;
@@ -238,6 +273,12 @@ pub trait TimelineStep:
 pub trait TimelineEnum: TimelineStep {}
 
 impl<T: TimelineValueType> TimelineValue<T> {
+    pub fn active_expression(&self) -> Option<&TimelineExpression> {
+        self.expression
+            .as_ref()
+            .filter(|e| e.enabled && !e.source.trim().is_empty())
+    }
+
     pub fn new(base: TimelineBase<T>) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -248,6 +289,15 @@ impl<T: TimelineValueType> TimelineValue<T> {
 
     pub fn new_const(value: T) -> Self {
         Self::new(TimelineBase::Const(value))
+    }
+
+    pub fn set_const(&mut self, value: T) -> bool {
+        let next = TimelineBase::Const(value);
+        if self.base == next {
+            return false;
+        }
+        self.base = next;
+        true
     }
 
     pub fn fallback(&self) -> T {
@@ -626,6 +676,89 @@ macro_rules! scalar_type {
 scalar_type!(f32, 0.0);
 scalar_type!(u32, 0);
 scalar_type!(i64, 0);
+
+/// Exact rational value for keyframable timing properties such as playback speed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimelineFraction(pub Fraction);
+
+impl Default for TimelineFraction {
+    fn default() -> Self {
+        Self(FRACTION_ZERO)
+    }
+}
+
+impl From<Fraction> for TimelineFraction {
+    fn from(value: Fraction) -> Self {
+        Self(value)
+    }
+}
+
+impl From<TimelineFraction> for Fraction {
+    fn from(value: TimelineFraction) -> Self {
+        value.0
+    }
+}
+
+impl From<Fraction> for TimelineValue<TimelineFraction> {
+    fn from(value: Fraction) -> Self {
+        Self::new_const(TimelineFraction(value))
+    }
+}
+
+impl Serialize for TimelineFraction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_fraction(&self.0, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TimelineFraction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_fraction(deserializer).map(Self)
+    }
+}
+
+impl TimelineValueType for TimelineFraction {
+    type Keyframe = TimelineCurveKeyframe<Self>;
+
+    fn default_value() -> Self {
+        Self::default()
+    }
+
+    fn keyframe(time: Time, value: Self) -> Self::Keyframe {
+        TimelineCurveKeyframe {
+            id: Uuid::new_v4(),
+            time,
+            value,
+            interpolation_to_next: Interpolation::default(),
+        }
+    }
+
+    fn value_at(keyframes: &[Self::Keyframe], time: Time) -> Self {
+        fraction_value_at(keyframes, time)
+    }
+}
+
+impl TimelineScalar for TimelineFraction {
+    fn to_f64(&self) -> f64 {
+        fraction_as_f64(self.0)
+    }
+
+    fn from_f64(value: f64) -> Self {
+        Self(bounded_fraction_from_f64(value))
+    }
+}
+
+/// Convert a finite `f64` into a compact exact fraction (denominator <= 10_000)
+/// so rational arithmetic stays numerically stable and never overflows `u64`.
+pub fn bounded_fraction_from_f64(value: f64) -> Fraction {
+    const SCALE: f64 = 10_000.0;
+    const MAX_NUM: f64 = 1_000_000_000_000.0;
+    if !value.is_finite() {
+        return FRACTION_ZERO;
+    }
+    let scaled = (value * SCALE).round().clamp(-MAX_NUM, MAX_NUM) as i64;
+    fraction_new(scaled, SCALE as i64)
+}
 
 impl TimelineScalar for f32 {
     fn to_f64(&self) -> f64 {

@@ -1,101 +1,8 @@
+use super::{Color, Rect, Vec2, surface::ika_rect};
 use crate::animation::{Instant, Transition};
-pub use nori_theme::{ButtonAppearance as Appearance, DEFAULT_CORNER_RADIUS, Radius};
-pub const HORIZONTAL_PADDING: f32 = 10.0;
-use std::cell::Cell;
-
-use super::{Color, Rect, Vec2, rounded_rect};
+use nori_theme::{ButtonState, Radius};
 mod ripple;
-use ripple::Ripple;
-pub use ripple::RippleDraw;
-
-thread_local! {
-    static APPEARANCE: Cell<Appearance> = Cell::new(Appearance::default());
-}
-
-pub fn set_appearance(appearance: Appearance) {
-    APPEARANCE.set(appearance);
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Style {
-    #[default]
-    Raised,
-    Flat,
-    Pill,
-    FlatPill,
-    Circular,
-    FlatCircular,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Padding {
-    #[default]
-    Style,
-    ImageButton,
-    None,
-    Uniform(f32),
-    Symmetric {
-        horizontal: f32,
-        vertical: f32,
-    },
-}
-
-#[derive(Clone, Copy)]
-pub struct Config {
-    bounds: Rect,
-    color: Color,
-    style: Style,
-    radius: Radius,
-    padding: Padding,
-    checked: bool,
-    interaction: Option<(bool, bool)>,
-    appearance: Option<Appearance>,
-}
-
-impl Config {
-    pub fn new(bounds: Rect, color: Color) -> Self {
-        Self {
-            bounds,
-            color,
-            style: Style::default(),
-            radius: Radius::default(),
-            padding: Padding::default(),
-            checked: false,
-            interaction: None,
-            appearance: None,
-        }
-    }
-
-    pub fn style(mut self, style: Style) -> Self {
-        self.style = style;
-        self
-    }
-
-    pub fn radius(mut self, radius: Radius) -> Self {
-        self.radius = radius;
-        self
-    }
-
-    pub fn padding(mut self, padding: Padding) -> Self {
-        self.padding = padding;
-        self
-    }
-
-    pub fn checked(mut self, checked: bool) -> Self {
-        self.checked = checked;
-        self
-    }
-
-    pub fn interaction(mut self, hovered: bool, pressed: bool) -> Self {
-        self.interaction = Some((hovered, pressed));
-        self
-    }
-
-    pub fn appearance(mut self, appearance: Appearance) -> Self {
-        self.appearance = Some(appearance);
-        self
-    }
-}
+use ripple::Press;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
@@ -114,34 +21,39 @@ pub struct Response {
 }
 
 #[derive(Clone, Copy)]
-pub struct Draw {
-    pub background: ika::draw::RoundedRect,
+pub struct Draw<'a> {
+    pub bounds: Rect,
+    pub radius: f32,
     pub animating: bool,
-    pub ripple: Option<RippleDraw>,
-    pub content_bounds: Rect,
+    background: Color,
+    ripples: Option<(&'a [Press], Instant, Color)>,
+    pub scale: f32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Button {
     hovered: bool,
     pressed: bool,
     background: Option<Transition>,
     scale: Option<Transition>,
     corner: Option<Transition>,
-    ripple: Option<Ripple>,
+    ripples: Vec<Press>,
     ripple_enabled: bool,
 }
 
 impl Button {
-    pub fn begin_ripple(&mut self, origin: Vec2) {
+    pub fn begin_ripple(&mut self, offset: Vec2) {
         if self.ripple_enabled {
-            self.ripple = Some(Ripple::new(origin));
+            self.end_ripple();
+            if self.ripples.len() <= ripple::MAX_RIPPLES {
+                self.ripples.push(Press::new(offset));
+            }
         }
     }
 
     pub fn end_ripple(&mut self) {
-        if let Some(ripple) = &mut self.ripple {
-            ripple.release(Instant::now());
+        if let Some(ripple) = self.ripples.last_mut() {
+            ripple.end(Instant::now());
         }
     }
 
@@ -155,16 +67,19 @@ impl Button {
             Event::PointerLeft => self.hovered = false,
             Event::Pressed if self.hovered => {
                 self.pressed = true;
+                self.begin_ripple(Vec2::ZERO);
                 response.handled = true;
             }
             Event::Released => {
                 response.handled = self.pressed;
                 response.clicked = self.pressed && self.hovered;
                 self.pressed = false;
+                self.end_ripple();
             }
             Event::Cancelled => {
                 self.hovered = false;
                 self.pressed = false;
+                self.end_ripple();
             }
             Event::Pressed => {}
         }
@@ -173,165 +88,143 @@ impl Button {
         response
     }
 
-    pub fn draw(&mut self, config: Config) -> Draw {
-        let now = Instant::now();
-        let appearance = config.appearance.unwrap_or_else(|| APPEARANCE.get());
+    /// Timeline and other custom controls can supply pointer events directly.
+    pub fn state(&self) -> ButtonState {
+        ButtonState {
+            hovered: self.hovered,
+            pressed: self.pressed,
+            ..Default::default()
+        }
+    }
+
+    pub fn draw(
+        &mut self,
+        bounds: Rect,
+        visual: &nori_theme::ButtonVisual,
+        state: ButtonState,
+    ) -> Draw<'_> {
+        let nori_theme::ButtonVisual {
+            appearance,
+            foreground,
+            radius,
+            raised,
+            ..
+        } = *visual;
+        let ButtonState {
+            hovered,
+            pressed,
+            selected,
+            ..
+        } = state;
+        let mut now = None;
+        let mut clock = || *now.get_or_insert_with(Instant::now);
         self.ripple_enabled = appearance.ripple;
-        let (hovered, pressed) = config.interaction.unwrap_or((self.hovered, self.pressed));
-        let target = if appearance.ripple {
+        let target = if appearance.pressed_overlay.is_some() {
+            f64::from(pressed)
+        } else if appearance.ripple {
             if hovered && !pressed { 0.08 } else { 0.0 }
         } else {
-            f64::from(background_alpha(
-                config.style,
-                config.checked,
-                hovered,
-                pressed,
-            ))
+            f64::from(background_alpha(raised, selected, hovered, pressed))
         };
         let background = self
             .background
             .get_or_insert_with(|| Transition::new(target));
-        let animating = background.advance(now, target, appearance.timing);
+        let animating = !background.is_settled(target)
+            && background.advance(clock(), target, appearance.timing);
+        let scale_target = if pressed {
+            f64::from(appearance.pressed_scale)
+        } else {
+            1.0
+        };
         let scale = self.scale.get_or_insert_with(|| Transition::new(1.0));
-        let scaling = scale.advance(
-            now,
-            if pressed {
-                f64::from(appearance.pressed_scale)
-            } else {
-                1.0
-            },
-            appearance.spatial_timing,
-        );
-        let size = config.bounds.size() * scale.value() as f32;
-        let center = config.bounds.center();
+        let scaling = !scale.is_settled(scale_target)
+            && scale.advance(clock(), scale_target, appearance.spatial_timing);
+        let scale_value = scale.value() as f32;
+        let size = bounds.size() * scale_value;
+        let center = bounds.center();
         let bounds = Rect::from_min_max(center - size * 0.5, center + size * 0.5);
         let radius_limit = bounds.width().min(bounds.height()) * 0.5;
-        let normal_radius = radius(config.style, config.radius, bounds, appearance.radius);
-        let shape_motion = match config.radius {
-            Radius::Style => appearance.pressed_radius.or(appearance.selected_radius),
-            _ => None,
+        let normal_radius = match radius {
+            Radius::Fixed(radius) => radius.max(0.),
+            Radius::Full => radius_limit,
+            Radius::Style => appearance.radius,
         };
-        let (radius, rounding) = if shape_motion.is_some() {
+        let shape_motion = radius == Radius::Style
+            && (appearance.pressed_radius.is_some() || appearance.selected_radius.is_some());
+        let (radius, rounding) = if shape_motion {
             let target_radius = if pressed {
                 appearance.pressed_radius
-            } else if config.checked {
+            } else if selected {
                 appearance.selected_radius
             } else {
                 None
             };
             let normal = normal_radius.min(radius_limit);
-            let target = target_radius.unwrap_or(normal).min(radius_limit);
-            let corner = self
-                .corner
-                .get_or_insert_with(|| Transition::new(f64::from(normal)));
-            let rounding = corner.advance(now, f64::from(target), appearance.spatial_timing);
+            let target = f64::from(target_radius.unwrap_or(normal).min(radius_limit));
+            let corner = self.corner.get_or_insert_with(|| Transition::new(target));
+            let rounding = !corner.is_settled(target)
+                && corner.advance(clock(), target, appearance.spatial_timing);
             ((corner.value() as f32).clamp(0.0, radius_limit), rounding)
         } else {
             self.corner = None;
             (normal_radius, false)
         };
-        if appearance.ripple {
-            if pressed && self.ripple.is_none_or(|ripple| !ripple.held()) {
-                self.ripple = Some(Ripple::new(center));
+        if !appearance.ripple {
+            self.ripples.clear();
+        } else if !self.ripples.is_empty() {
+            let now = clock();
+            if !pressed && let Some(ripple) = self.ripples.last_mut() {
+                ripple.end(now);
             }
-            if !pressed && let Some(ripple) = &mut self.ripple {
-                ripple.release(now);
-            }
-        } else {
-            self.ripple = None;
+            self.ripples.retain(|press| !press.expired(now));
         }
-        let ripple = self
-            .ripple
-            .and_then(|ripple| ripple.draw(now, bounds, config.color));
-        if ripple.is_none() {
-            self.ripple = None;
-        }
+        let ripples =
+            (!self.ripples.is_empty()).then(|| (self.ripples.as_slice(), clock(), foreground));
         Draw {
-            background: rounded_rect(
-                bounds,
-                radius,
-                config.color.alpha_multiply(background.value() as f32),
-                None,
-            ),
+            bounds,
+            radius,
+            background: appearance
+                .pressed_overlay
+                .unwrap_or(foreground)
+                .alpha_multiply(background.value() as f32),
             animating: animating
                 || scaling
                 || rounding
-                || ripple.is_some_and(|ripple| ripple.animating),
-            ripple,
-            content_bounds: content_bounds(bounds, config.style, config.padding),
+                || self.ripples.iter().any(|press| press.animating(clock())),
+            ripples,
+            scale: scale_value,
         }
     }
 }
 
-#[cfg(feature = "surface")]
-impl Draw {
-    pub fn paint(&self, canvas: &ika::gpu::canvas::Canvas) {
-        canvas.rounded_rect(self.background);
-        if let Some(ripple) = self.ripple {
-            canvas.save();
-            canvas.clip_rect(
-                self.background.bounds,
-                ika::draw::Corners::Round(self.background.radius),
-            );
-            canvas.circle(ripple.center, ripple.radius, ripple.color);
-            canvas.restore();
+impl Draw<'_> {
+    /// A plain state layer can follow the control's own silhouette.
+    pub fn plain_overlay(&self) -> Option<Color> {
+        self.ripples.is_none().then_some(self.background)
+    }
+
+    pub fn paint_state(
+        &self,
+        canvas: &ika::gpu::canvas::Canvas,
+        corners: ika::draw::Corners,
+        opacity: f32,
+    ) {
+        let bounds = ika_rect(self.bounds);
+        canvas.rect(bounds, corners, self.background.alpha_multiply(opacity));
+        if let Some((presses, now, tint)) = self.ripples {
+            for press in presses {
+                let ripple = press.sample(now, self.bounds, tint.alpha_multiply(opacity));
+                canvas.material(bounds, corners, ripple.material());
+            }
         }
     }
 }
 
-fn background_alpha(style: Style, checked: bool, hovered: bool, pressed: bool) -> f32 {
-    let flat = matches!(style, Style::Flat | Style::FlatPill | Style::FlatCircular);
-    match (flat, checked, hovered, pressed) {
-        (true, false, _, true) => 0.16,
-        (true, false, true, false) => 0.07,
-        (true, false, false, false) => 0.0,
-        (true, true, _, true) => 0.19,
-        (true, true, true, false) => 0.13,
-        (true, true, false, false) => 0.10,
-        (false, false, _, true) => 0.30,
-        (false, false, true, false) => 0.15,
-        (false, false, false, false) => 0.10,
-        (false, true, _, true) => 0.40,
-        (false, true, true, false) => 0.35,
-        (false, true, false, false) => 0.30,
-    }
-}
-
-fn radius(style: Style, radius: Radius, bounds: Rect, default_radius: f32) -> f32 {
-    match radius {
-        Radius::Fixed(radius) => radius.max(0.0),
-        Radius::Full => bounds.width().min(bounds.height()) / 2.0,
-        Radius::Style
-            if matches!(
-                style,
-                Style::Pill | Style::FlatPill | Style::Circular | Style::FlatCircular
-            ) =>
-        {
-            bounds.width().min(bounds.height()) / 2.0
-        }
-        Radius::Style => default_radius,
-    }
-}
-
-fn content_bounds(bounds: Rect, style: Style, padding: Padding) -> Rect {
-    let (horizontal, vertical) = match padding {
-        Padding::Style if matches!(style, Style::Pill | Style::FlatPill) => (32.0, 10.0),
-        Padding::Style if matches!(style, Style::Circular | Style::FlatCircular) => (0.0, 0.0),
-        Padding::Style => (HORIZONTAL_PADDING, 5.0),
-        Padding::ImageButton => (5.0, 5.0),
-        Padding::None => (0.0, 0.0),
-        Padding::Uniform(padding) => (padding, padding),
-        Padding::Symmetric {
-            horizontal,
-            vertical,
-        } => (horizontal, vertical),
-    };
-    let horizontal = horizontal.max(0.0).min(bounds.width() / 2.0);
-    let vertical = vertical.max(0.0).min(bounds.height() / 2.0);
-    Rect::from_xywh(
-        bounds.left() + horizontal,
-        bounds.top() + vertical,
-        (bounds.width() - horizontal * 2.0).max(0.0),
-        (bounds.height() - vertical * 2.0).max(0.0),
-    )
+fn background_alpha(raised: bool, checked: bool, hovered: bool, pressed: bool) -> f32 {
+    const TABLE: [[[f32; 3]; 2]; 2] = [
+        [[0.10, 0.15, 0.30], [0.30, 0.35, 0.40]],
+        [[0.0, 0.07, 0.16], [0.10, 0.13, 0.19]],
+    ];
+    let state = if pressed { 2 } else { usize::from(hovered) };
+    TABLE[usize::from(!raised)][usize::from(checked)][state]
 }

@@ -2,9 +2,10 @@ $ErrorActionPreference = "Stop"
 $ffmpegVersion = (Get-Content (Join-Path $PSScriptRoot "../../external/ffmpeg/RELEASE") -Raw).Trim()
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
-$archive = Join-Path $root "dist/shrimply-windows-x86_64.zip"
+$packagePrefix = if ($env:SHRIMPLY_RELEASE_CHANNEL -eq "dev") { "shrimply-dev" } else { "shrimply" }
+$archive = Join-Path $root "dist/$packagePrefix-windows-x86_64.zip"
 $checksum = "$archive.sha256"
-$stage = Join-Path $root "dist/shrimply-windows-x86_64"
+$stage = Join-Path $root "dist/$packagePrefix-windows-x86_64"
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
 $release = Join-Path $target "release"
 $dumpbin = (Get-Command dumpbin.exe -ErrorAction Stop).Source
@@ -19,6 +20,8 @@ $ffmpegDlls = @(
     "opus.dll"
 )
 $requiredNotices = @(
+    "amd-amf.txt",
+    "libvpl.txt",
     "ffmpeg.txt",
     "nv-codec-headers.txt",
     "libogg.txt",
@@ -93,6 +96,8 @@ function Assert-FfmpegPackage([string]$directory) {
         "--enable-libx265",
         "--enable-cuda",
         "--enable-ffnvcodec",
+        "--enable-amf",
+        "--enable-libvpl",
         "--enable-nvenc",
         "--enable-shared"
     )) {

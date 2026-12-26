@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Weak};
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, hash_map::Entry};
 use ika::gpu::{RgbaReadback, texture_2d};
 use shrimply_manim_ir::{
     CompareFunction, CompiledAnimation, PipelineResource, StencilFaceState, StencilOperation,
-    TextureAddress, TextureFilter, TextureKind, TextureResource,
+    TextureAddress, TextureBinding, TextureFilter, TextureKind, TextureResource,
 };
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -22,13 +22,13 @@ impl PreparedAnimation {
             for draw in &frame.draws {
                 let pipeline = animation
                     .pipeline(draw.pipeline)
-                    .ok_or_else(|| format!("missing Manim pipeline {}", draw.pipeline))?;
+                    .expect("compiled Manim pipeline missing");
                 let geometry = animation
                     .geometry_resource(draw.geometry)
-                    .ok_or_else(|| format!("missing Manim geometry {}", draw.geometry))?;
+                    .expect("compiled Manim geometry missing");
                 let uniforms = animation
                     .uniform_block(draw.uniforms)
-                    .ok_or_else(|| format!("missing Manim uniforms {}", draw.uniforms))?;
+                    .expect("compiled Manim uniforms missing");
                 if pipeline.source.is_empty() {
                     return Err(format!("Manim pipeline {} has no WGSL source", pipeline.id));
                 }
@@ -46,16 +46,10 @@ impl PreparedAnimation {
                         frame.index
                     ));
                 }
-                if draw.vertex_count == 0 {
-                    return Err(format!(
-                        "Manim draw in frame {} has no vertices",
-                        frame.index
-                    ));
-                }
                 for (index, binding) in draw.textures.iter().enumerate() {
                     let texture = animation
                         .texture(binding.texture)
-                        .ok_or_else(|| format!("missing Manim texture {}", binding.texture))?;
+                        .expect("compiled Manim texture missing");
                     if texture.kind != pipeline.texture_kinds[index]
                         || binding.name != pipeline.texture_names[index]
                     {
@@ -74,18 +68,12 @@ impl PreparedAnimation {
         self.animation.scene()
     }
 
-    pub fn frame_count(&self) -> usize {
-        self.animation.frames().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.animation.frames().is_empty()
+    pub(crate) fn animation(&self) -> &CompiledAnimation {
+        &self.animation
     }
 }
 
 pub struct RenderedFrame {
-    width: u32,
-    height: u32,
     pixels: Vec<u8>,
 }
 
@@ -97,20 +85,8 @@ pub struct ExternalFrameDescriptor {
 }
 
 impl RenderedFrame {
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
-    }
-
-    pub fn into_pixels(self) -> Vec<u8> {
-        self.pixels
     }
 }
 
@@ -123,72 +99,24 @@ pub struct Renderer {
 
 struct CachedAnimation {
     animation: Weak<CompiledAnimation>,
-    gpu: GpuAnimation,
-}
-
-type ResourceGroupKey = (u32, u64, Vec<(u16, u32)>);
-
-struct GpuAnimation {
-    frames: Vec<GpuFrame>,
-    pipelines: HashMap<u32, GpuPipeline>,
-    textures: HashMap<u32, GpuTexture>,
-    camera: wgpu::Buffer,
-    geometry: wgpu::Buffer,
-    uniforms: wgpu::Buffer,
-    indices: wgpu::Buffer,
-    camera_offsets: Vec<(u32, u64)>,
-    geometry_offsets: HashMap<u32, (u32, u64)>,
-    uniform_offsets: HashMap<u32, (u32, u64)>,
-    index_offsets: HashMap<Vec<u32>, std::ops::Range<u64>>,
-    frame_groups: HashMap<(u32, u64), wgpu::BindGroup>,
-    mobject_groups: HashMap<(u32, u64), wgpu::BindGroup>,
-    resource_groups: HashMap<ResourceGroupKey, wgpu::BindGroup>,
-}
-
-struct GpuFrame {
-    bundle: wgpu::RenderBundle,
-}
-
-struct GpuDraw {
-    pipeline: Arc<wgpu::RenderPipeline>,
-    frame_bind_group: wgpu::BindGroup,
-    mobject_bind_group: wgpu::BindGroup,
-    resource_bind_group: wgpu::BindGroup,
-    camera_offset: u32,
-    mobject_offset: u32,
-    resource_offset: u32,
-    index_buffer: Option<(wgpu::Buffer, std::ops::Range<u64>)>,
-    vertices: u32,
-}
-
-struct PendingDraw {
-    pipeline: u32,
-    mobject_offset: u32,
-    mobject_size: u64,
-    resource_offset: u32,
-    resource_size: u64,
-    textures: Vec<(u16, u32)>,
-    index_range: Option<std::ops::Range<u64>>,
-    vertices: u32,
+    frames: Vec<wgpu::RenderBundle>,
 }
 
 struct GpuPipeline {
-    pipeline: Arc<wgpu::RenderPipeline>,
+    pipeline: wgpu::RenderPipeline,
     frame_layout: wgpu::BindGroupLayout,
     mobject_layout: wgpu::BindGroupLayout,
     resource_layout: wgpu::BindGroupLayout,
 }
 
 struct GpuTexture {
-    _texture: wgpu::Texture,
     view: wgpu::TextureView,
     sampler: wgpu::Sampler,
 }
 
 struct Target {
-    width: u32,
-    height: u32,
-    samples: u32,
+    descriptor: ExternalFrameDescriptor,
+    usage: wgpu::TextureUsages,
     output: wgpu::Texture,
     output_view: wgpu::TextureView,
     _multisample: Option<wgpu::Texture>,
@@ -207,11 +135,15 @@ impl Renderer {
         .map_err(|e| format!("request Manim WGPU adapter: {e}"))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("Shrimply Manim WGPU device"),
+            required_features: ika::gpu::wgpu_util::pipeline_cache_features(&adapter),
             ..Default::default()
         }))
         .map_err(|e| format!("create Manim WGPU device: {e}"))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        ika::gpu::wgpu_util::init_default_pipeline_cache(&adapter, &device);
         Ok(Self::from_device(device, queue))
     }
+
     pub fn from_device(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         Self {
             device,
@@ -221,40 +153,50 @@ impl Renderer {
         }
     }
 
+    pub fn render_texture_view(
+        &mut self,
+        slot: usize,
+        animation: &PreparedAnimation,
+        frame_index: usize,
+    ) -> Result<wgpu::TextureView, String> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Manim frame"),
+            });
+        self.render_slot(
+            slot,
+            animation,
+            frame_index,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            &mut encoder,
+        )?;
+        self.queue.submit([encoder.finish()]);
+        Ok(self.targets[&slot].output_view.clone())
+    }
+
     pub fn render_rgba_for_validation(
         &mut self,
         animation: &PreparedAnimation,
         frame_index: usize,
     ) -> Result<RenderedFrame, String> {
-        let descriptor = Self::external_frame_descriptor(animation);
-        let output = texture_2d(
-            &self.device,
-            "Manim validation output",
-            [descriptor.width, descriptor.height],
-            COLOR_FORMAT,
-            1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Manim validation frame"),
             });
-        self.encode(0, animation, frame_index, output, &mut encoder)?;
-        let output = &self
-            .targets
-            .get(&0)
-            .expect("Manim target was initialized")
-            .output;
-        let readback = RgbaReadback::copy(&self.device, &mut encoder, output)?;
+        self.render_slot(
+            0,
+            animation,
+            frame_index,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            &mut encoder,
+        )?;
+        let readback = RgbaReadback::copy(&self.device, &mut encoder, &self.targets[&0].output)?;
         let submission = self.queue.submit([encoder.finish()]);
         readback.wait(&self.device, submission)?;
         let pixels = readback.into_pixels()?;
-        Ok(RenderedFrame {
-            width: descriptor.width,
-            height: descriptor.height,
-            pixels,
-        })
+        Ok(RenderedFrame { pixels })
     }
 
     pub fn external_frame_descriptor(animation: &PreparedAnimation) -> ExternalFrameDescriptor {
@@ -267,7 +209,7 @@ impl Renderer {
     }
 
     pub fn target_descriptor(&self, slot: usize) -> Option<ExternalFrameDescriptor> {
-        self.targets.get(&slot).map(Target::descriptor)
+        self.targets.get(&slot).map(|target| target.descriptor)
     }
 
     pub fn release_render_surfaces(&mut self) -> bool {
@@ -282,344 +224,303 @@ impl Renderer {
         released
     }
 
-    pub fn encode(
+    fn render_slot(
         &mut self,
         slot: usize,
         animation: &PreparedAnimation,
         frame_index: usize,
-        output: wgpu::Texture,
+        usage: wgpu::TextureUsages,
         encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<ExternalFrameDescriptor, String> {
-        self.animations
-            .retain(|cached| cached.animation.strong_count() != 0);
-        let weak = Arc::downgrade(&animation.animation);
-        let cache_index = self
-            .animations
-            .iter()
-            .position(|cached| Weak::ptr_eq(&cached.animation, &weak));
-        let started = std::time::Instant::now();
-        let (cache_index, first_materialization) = match cache_index {
-            Some(index) => (index, false),
-            None => {
-                let gpu = GpuAnimation::new(&self.device, &self.queue, animation)?;
-                self.animations.push(CachedAnimation {
-                    animation: weak,
-                    gpu,
-                });
-                (self.animations.len() - 1, true)
-            }
-        };
-        let descriptor = Self::external_frame_descriptor(animation);
-        if self.target_descriptor(slot) != Some(descriptor)
-            || self
-                .targets
-                .get(&slot)
-                .is_some_and(|target| target.output != output)
-        {
-            self.targets
-                .insert(slot, Target::new(&self.device, descriptor, output)?);
-        }
-        let frame = self.animations[cache_index].gpu.frame(frame_index)?;
-        if first_materialization {
-            tracing::info!(
-                frames = animation.frame_count(),
-                frame = frame_index,
-                elapsed_ms = started.elapsed().as_millis(),
-                "Manim WGPU animation materialized",
-            );
-        }
+    ) -> Result<(), String> {
         let source = animation
             .animation
             .frames()
             .get(frame_index)
-            .expect("validated Manim frame disappeared");
-        let target = self
+            .ok_or_else(|| format!("Manim frame {frame_index} is out of range"))?;
+        self.animations
+            .retain(|cached| cached.animation.strong_count() != 0);
+        let weak = Arc::downgrade(&animation.animation);
+        let cache_index = match self
+            .animations
+            .iter()
+            .position(|cached| Weak::ptr_eq(&cached.animation, &weak))
+        {
+            Some(index) => index,
+            None => {
+                let started = std::time::Instant::now();
+                let frames = build_frame_bundles(&self.device, &self.queue, animation)?;
+                self.animations.push(CachedAnimation {
+                    animation: weak,
+                    frames,
+                });
+                tracing::info!(
+                    frames = animation.animation.frames().len(),
+                    frame = frame_index,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "Manim WGPU animation materialized",
+                );
+                self.animations.len() - 1
+            }
+        };
+        let descriptor = Self::external_frame_descriptor(animation);
+        if !self
             .targets
             .get(&slot)
-            .expect("Manim target was initialized");
-        target.render(encoder, frame, source.camera.background_rgba.to_array());
-        Ok(descriptor)
+            .is_some_and(|target| target.descriptor == descriptor && target.usage == usage)
+        {
+            self.targets
+                .insert(slot, Target::new(&self.device, descriptor, usage)?);
+        }
+        self.targets[&slot].render(
+            encoder,
+            &self.animations[cache_index].frames[frame_index],
+            source.camera.background_rgba.to_array(),
+        );
+        Ok(())
     }
 
     pub fn remove_target(&mut self, slot: usize) -> bool {
         self.targets.remove(&slot).is_some()
     }
+}
 
-    pub fn clear_unused(&mut self) -> bool {
-        let before = self.animations.len();
-        self.animations
-            .retain(|cached| cached.animation.strong_count() != 0);
-        before != self.animations.len()
+struct BufferAtlas {
+    bytes: Vec<u8>,
+    alignment: usize,
+    description: &'static str,
+}
+
+impl BufferAtlas {
+    fn new(alignment: usize, description: &'static str) -> Self {
+        Self {
+            bytes: Vec::new(),
+            alignment,
+            description,
+        }
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<(u32, u64), String> {
+        let aligned = self
+            .bytes
+            .len()
+            .checked_next_multiple_of(self.alignment)
+            .ok_or_else(|| format!("{} offsets overflow", self.description))?;
+        self.bytes.resize(aligned, 0);
+        let offset = u32::try_from(aligned).map_err(|_| {
+            format!(
+                "{} offsets exceed the WGPU dynamic-offset range",
+                self.description
+            )
+        })?;
+        self.bytes.extend_from_slice(data);
+        let size =
+            u64::try_from(data.len()).map_err(|_| format!("{} are too large", self.description))?;
+        Ok((offset, size))
+    }
+
+    fn upload(
+        mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        usage: wgpu::BufferUsages,
+        label: &'static str,
+    ) -> Result<wgpu::Buffer, String> {
+        let alignment = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+        self.bytes
+            .resize(self.bytes.len().next_multiple_of(alignment), 0);
+        let required = u64::try_from(self.bytes.len().max(alignment))
+            .map_err(|_| format!("{label} size overflow"))?;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: required,
+            usage: usage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        if !self.bytes.is_empty() {
+            queue.write_buffer(&buffer, 0, &self.bytes);
+        }
+        Ok(buffer)
     }
 }
 
-impl GpuAnimation {
-    fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        prepared: &PreparedAnimation,
-    ) -> Result<Self, String> {
-        let animation = &prepared.animation;
-        let limits = device.limits();
-        let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
-        let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
-        let mut camera_bytes = Vec::new();
-        let mut uniform_bytes = Vec::new();
-        let mut geometry_bytes = Vec::new();
-        let mut index_bytes = Vec::new();
-        let mut camera_offsets = Vec::with_capacity(animation.frames().len());
-        let mut uniform_offsets = HashMap::<u32, (u32, u64)>::new();
-        let mut geometry_offsets = HashMap::<u32, (u32, u64)>::new();
-        let mut index_offsets = HashMap::<Vec<u32>, std::ops::Range<u64>>::new();
+fn ensure_buffer_group(
+    groups: &mut HashMap<(u32, u64), wgpu::BindGroup>,
+    key: (u32, u64),
+    device: &wgpu::Device,
+    label: &'static str,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+) {
+    groups.entry(key).or_insert_with(|| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(key.1),
+                }),
+            }],
+        })
+    });
+}
 
-        for frame in animation.frames() {
-            let offset = append_aligned(
-                &mut camera_bytes,
-                &frame.camera.uniforms,
-                uniform_alignment,
-                "Manim camera uniforms",
-            )?;
-            let size = u64::try_from(frame.camera.uniforms.len())
-                .map_err(|_| "Manim camera uniforms are too large".to_string())?;
-            camera_offsets.push((offset, size));
-            for draw in &frame.draws {
-                if !uniform_offsets.contains_key(&draw.uniforms) {
-                    let resource = animation
-                        .uniform_block(draw.uniforms)
-                        .expect("validated Manim uniforms disappeared");
-                    let offset = append_aligned(
-                        &mut uniform_bytes,
-                        &resource.bytes,
-                        uniform_alignment,
-                        "Manim uniforms",
-                    )?;
-                    let size = u64::try_from(resource.bytes.len())
-                        .map_err(|_| "Manim uniforms are too large".to_string())?;
-                    uniform_offsets.insert(draw.uniforms, (offset, size));
+fn build_frame_bundles(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    prepared: &PreparedAnimation,
+) -> Result<Vec<wgpu::RenderBundle>, String> {
+    let animation = &prepared.animation;
+    let limits = device.limits();
+    let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
+    let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
+    let mut camera_atlas = BufferAtlas::new(uniform_alignment, "Manim camera uniforms");
+    let mut uniform_atlas = BufferAtlas::new(uniform_alignment, "Manim uniforms");
+    let mut geometry_atlas = BufferAtlas::new(storage_alignment, "Manim geometry");
+    let mut index_atlas = BufferAtlas::new(1, "Manim index data");
+    let mut camera_offsets = Vec::with_capacity(animation.frames().len());
+    let mut uniform_offsets = HashMap::<u32, (u32, u64)>::new();
+    let mut geometry_offsets = HashMap::<u32, (u32, u64)>::new();
+    let mut index_offsets = HashMap::<&[u32], std::ops::Range<u64>>::new();
+
+    for frame in animation.frames() {
+        camera_offsets.push(camera_atlas.append(&frame.camera.uniforms)?);
+        for draw in &frame.draws {
+            if let Entry::Vacant(entry) = uniform_offsets.entry(draw.uniforms) {
+                let resource = animation
+                    .uniform_block(draw.uniforms)
+                    .expect("validated Manim uniforms disappeared");
+                entry.insert(uniform_atlas.append(&resource.bytes)?);
+            }
+            if let Entry::Vacant(entry) = geometry_offsets.entry(draw.geometry) {
+                let resource = animation
+                    .geometry_resource(draw.geometry)
+                    .expect("validated Manim geometry disappeared");
+                entry.insert(geometry_atlas.append(&resource.bytes)?);
+            }
+            if !draw.indices.is_empty()
+                && let Entry::Vacant(entry) = index_offsets.entry(draw.indices.as_slice())
+            {
+                let start = u64::try_from(index_atlas.bytes.len())
+                    .map_err(|_| "Manim index data is too large".to_string())?;
+                for index in &draw.indices {
+                    index_atlas.bytes.extend_from_slice(&index.to_ne_bytes());
                 }
-                if !geometry_offsets.contains_key(&draw.geometry) {
-                    let resource = animation
-                        .geometry_resource(draw.geometry)
-                        .expect("validated Manim geometry disappeared");
-                    let offset = append_aligned(
-                        &mut geometry_bytes,
-                        &resource.bytes,
-                        storage_alignment,
-                        "Manim geometry",
-                    )?;
-                    let size = u64::try_from(resource.bytes.len())
-                        .map_err(|_| "Manim geometry is too large".to_string())?;
-                    geometry_offsets.insert(draw.geometry, (offset, size));
-                }
-                if !draw.indices.is_empty() && !index_offsets.contains_key(&draw.indices) {
-                    let start = u64::try_from(index_bytes.len())
-                        .map_err(|_| "Manim index data is too large".to_string())?;
-                    for index in &draw.indices {
-                        index_bytes.extend_from_slice(&index.to_ne_bytes());
-                    }
-                    let end = u64::try_from(index_bytes.len())
-                        .map_err(|_| "Manim index data is too large".to_string())?;
-                    index_offsets.insert(draw.indices.clone(), start..end);
-                }
+                let end = u64::try_from(index_atlas.bytes.len())
+                    .map_err(|_| "Manim index data is too large".to_string())?;
+                entry.insert(start..end);
             }
         }
-
-        pad_copy_bytes(&mut camera_bytes);
-        pad_copy_bytes(&mut uniform_bytes);
-        pad_copy_bytes(&mut geometry_bytes);
-        pad_copy_bytes(&mut index_bytes);
-        let camera = upload_immutable_buffer(
-            device,
-            queue,
-            &camera_bytes,
-            wgpu::BufferUsages::UNIFORM,
-            "Manim camera uniform atlas",
-        )?;
-        let uniforms = upload_immutable_buffer(
-            device,
-            queue,
-            &uniform_bytes,
-            wgpu::BufferUsages::UNIFORM,
-            "Manim uniform atlas",
-        )?;
-        let geometry = upload_immutable_buffer(
-            device,
-            queue,
-            &geometry_bytes,
-            wgpu::BufferUsages::STORAGE,
-            "Manim geometry atlas",
-        )?;
-        let indices = upload_immutable_buffer(
-            device,
-            queue,
-            &index_bytes,
-            wgpu::BufferUsages::INDEX,
-            "Manim index atlas",
-        )?;
-        let mut gpu = Self {
-            frames: Vec::with_capacity(animation.frames().len()),
-            pipelines: HashMap::new(),
-            textures: HashMap::new(),
-            camera,
-            geometry,
-            uniforms,
-            indices,
-            camera_offsets,
-            geometry_offsets,
-            uniform_offsets,
-            index_offsets,
-            frame_groups: HashMap::new(),
-            mobject_groups: HashMap::new(),
-            resource_groups: HashMap::new(),
-        };
-        for frame_index in 0..animation.frames().len() {
-            let frame = gpu.make_frame(device, queue, prepared, frame_index)?;
-            gpu.frames.push(frame);
-        }
-        Ok(gpu)
     }
 
-    fn frame(&self, frame_index: usize) -> Result<&GpuFrame, String> {
-        self.frames
-            .get(frame_index)
-            .ok_or_else(|| format!("Manim frame {frame_index} is out of range"))
-    }
+    let camera = camera_atlas.upload(
+        device,
+        queue,
+        wgpu::BufferUsages::UNIFORM,
+        "Manim camera uniform atlas",
+    )?;
+    let uniforms = uniform_atlas.upload(
+        device,
+        queue,
+        wgpu::BufferUsages::UNIFORM,
+        "Manim uniform atlas",
+    )?;
+    let geometry = geometry_atlas.upload(
+        device,
+        queue,
+        wgpu::BufferUsages::STORAGE,
+        "Manim geometry atlas",
+    )?;
+    let indices = index_atlas.upload(
+        device,
+        queue,
+        wgpu::BufferUsages::INDEX,
+        "Manim index atlas",
+    )?;
 
-    fn make_frame(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        prepared: &PreparedAnimation,
-        frame_index: usize,
-    ) -> Result<GpuFrame, String> {
-        let animation = &prepared.animation;
-        let frame = &animation.frames()[frame_index];
-        let samples = animation.scene().samples.max(1);
-        let (camera_offset, camera_size) = self.camera_offsets[frame_index];
-        let mut pending = Vec::with_capacity(frame.draws.len());
+    let samples = animation.scene().samples.max(1);
+    let mut pipelines = HashMap::<u32, GpuPipeline>::new();
+    let mut textures = HashMap::<u32, GpuTexture>::new();
+    let mut frame_groups = HashMap::<(u32, u64), wgpu::BindGroup>::new();
+    let mut mobject_groups = HashMap::<(u32, u64), wgpu::BindGroup>::new();
+    let mut resource_groups = HashMap::<(u32, u64, &[TextureBinding]), wgpu::BindGroup>::new();
+    let mut bundles = Vec::with_capacity(animation.frames().len());
+    let color_formats = [Some(COLOR_FORMAT)];
+
+    for (frame, &(camera_offset, camera_size)) in animation.frames().iter().zip(&camera_offsets) {
         for draw in &frame.draws {
-            let (resource_offset, resource_size) = self.geometry_offsets[&draw.geometry];
-            let (mobject_offset, mobject_size) = self.uniform_offsets[&draw.uniforms];
-            if !self.pipelines.contains_key(&draw.pipeline) {
+            if let Entry::Vacant(entry) = pipelines.entry(draw.pipeline) {
                 let source = animation
                     .pipeline(draw.pipeline)
                     .expect("validated Manim pipeline disappeared");
-                self.pipelines
-                    .insert(draw.pipeline, make_pipeline(device, source, samples)?);
+                entry.insert(make_pipeline(device, source, samples));
             }
             for binding in &draw.textures {
-                if !self.textures.contains_key(&binding.texture) {
+                if let Entry::Vacant(entry) = textures.entry(binding.texture) {
                     let resource = animation
                         .texture(binding.texture)
                         .expect("validated Manim texture disappeared");
-                    self.textures
-                        .insert(binding.texture, make_texture(device, queue, resource)?);
+                    entry.insert(make_texture(device, queue, resource)?);
                 }
             }
-            let index_range = self.index_offsets.get(&draw.indices).cloned();
-            pending.push(PendingDraw {
-                pipeline: draw.pipeline,
-                mobject_offset,
-                mobject_size,
-                resource_offset,
-                resource_size,
-                textures: draw
-                    .textures
-                    .iter()
-                    .map(|binding| (binding.binding, binding.texture))
-                    .collect(),
-                index_range,
-                vertices: draw.vertex_count,
-            });
-        }
-
-        let mut draws = Vec::with_capacity(pending.len());
-        for draw in pending {
-            let pipeline = &self.pipelines[&draw.pipeline];
-            let frame_key = (draw.pipeline, camera_size);
-            if !self.frame_groups.contains_key(&frame_key) {
-                self.frame_groups.insert(
-                    frame_key,
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("Manim frame bind group"),
-                        layout: &pipeline.frame_layout,
-                        entries: &[wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.camera,
-                                offset: 0,
-                                size: std::num::NonZeroU64::new(camera_size),
-                            }),
-                        }],
-                    }),
-                );
-            }
-            let mobject_key = (draw.pipeline, draw.mobject_size);
-            if !self.mobject_groups.contains_key(&mobject_key) {
-                self.mobject_groups.insert(
-                    mobject_key,
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("Manim mobject uniform bind group"),
-                        layout: &pipeline.mobject_layout,
-                        entries: &[wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.uniforms,
-                                offset: 0,
-                                size: std::num::NonZeroU64::new(draw.mobject_size),
-                            }),
-                        }],
-                    }),
-                );
-            }
-            let resource_key = (draw.pipeline, draw.resource_size, draw.textures.clone());
-            if !self.resource_groups.contains_key(&resource_key) {
-                let mut entries = vec![wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.geometry,
-                        offset: 0,
-                        size: std::num::NonZeroU64::new(draw.resource_size),
-                    }),
-                }];
-                if let Some((_, first_texture)) = draw.textures.first() {
-                    entries.push(wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(
-                            &self.textures[first_texture].sampler,
-                        ),
+            let pipeline = &pipelines[&draw.pipeline];
+            let (_, mobject_size) = uniform_offsets[&draw.uniforms];
+            let (_, resource_size) = geometry_offsets[&draw.geometry];
+            ensure_buffer_group(
+                &mut frame_groups,
+                (draw.pipeline, camera_size),
+                device,
+                "Manim frame bind group",
+                &pipeline.frame_layout,
+                &camera,
+            );
+            ensure_buffer_group(
+                &mut mobject_groups,
+                (draw.pipeline, mobject_size),
+                device,
+                "Manim mobject uniform bind group",
+                &pipeline.mobject_layout,
+                &uniforms,
+            );
+            resource_groups
+                .entry((draw.pipeline, resource_size, draw.textures.as_slice()))
+                .or_insert_with(|| {
+                    let mut entries = Vec::with_capacity(if draw.textures.is_empty() {
+                        1
+                    } else {
+                        draw.textures.len() + 2
                     });
-                    entries.extend(draw.textures.iter().map(|(binding, texture)| {
-                        wgpu::BindGroupEntry {
-                            binding: u32::from(*binding),
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.textures[texture].view,
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &geometry,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(resource_size),
+                        }),
+                    });
+                    if let Some(first) = draw.textures.first() {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(
+                                &textures[&first.texture].sampler,
                             ),
-                        }
-                    }));
-                }
-                self.resource_groups.insert(
-                    resource_key.clone(),
+                        });
+                        entries.extend(draw.textures.iter().map(|binding| wgpu::BindGroupEntry {
+                            binding: u32::from(binding.binding),
+                            resource: wgpu::BindingResource::TextureView(
+                                &textures[&binding.texture].view,
+                            ),
+                        }));
+                    }
                     device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("Manim resource bind group"),
                         layout: &pipeline.resource_layout,
                         entries: &entries,
-                    }),
-                );
-            }
-            draws.push(GpuDraw {
-                pipeline: pipeline.pipeline.clone(),
-                frame_bind_group: self.frame_groups[&frame_key].clone(),
-                mobject_bind_group: self.mobject_groups[&mobject_key].clone(),
-                resource_bind_group: self.resource_groups[&resource_key].clone(),
-                camera_offset,
-                mobject_offset: draw.mobject_offset,
-                resource_offset: draw.resource_offset,
-                index_buffer: draw.index_range.map(|range| (self.indices.clone(), range)),
-                vertices: draw.vertices,
-            });
+                    })
+                });
         }
-        let color_formats = [Some(COLOR_FORMAT)];
         let mut encoder =
             device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
                 label: Some("Manim frame bundle encoder"),
@@ -632,101 +533,65 @@ impl GpuAnimation {
                 sample_count: samples,
                 multiview: None,
             });
-        for draw in &draws {
-            encoder.set_pipeline(&draw.pipeline);
-            encoder.set_bind_group(0, &draw.frame_bind_group, &[draw.camera_offset]);
-            encoder.set_bind_group(1, &draw.mobject_bind_group, &[draw.mobject_offset]);
-            encoder.set_bind_group(2, &draw.resource_bind_group, &[draw.resource_offset]);
-            if let Some((indices, range)) = &draw.index_buffer {
+        for draw in &frame.draws {
+            let (mobject_offset, mobject_size) = uniform_offsets[&draw.uniforms];
+            let (resource_offset, resource_size) = geometry_offsets[&draw.geometry];
+            encoder.set_pipeline(&pipelines[&draw.pipeline].pipeline);
+            encoder.set_bind_group(
+                0,
+                &frame_groups[&(draw.pipeline, camera_size)],
+                &[camera_offset],
+            );
+            encoder.set_bind_group(
+                1,
+                &mobject_groups[&(draw.pipeline, mobject_size)],
+                &[mobject_offset],
+            );
+            encoder.set_bind_group(
+                2,
+                &resource_groups[&(draw.pipeline, resource_size, draw.textures.as_slice())],
+                &[resource_offset],
+            );
+            if let Some(range) = index_offsets.get(draw.indices.as_slice()) {
                 encoder.set_index_buffer(indices.slice(range.clone()), wgpu::IndexFormat::Uint32);
-                encoder.draw_indexed(0..draw.vertices, 0, 0..1);
+                encoder.draw_indexed(0..draw.vertex_count, 0, 0..1);
             } else {
-                encoder.draw(0..draw.vertices, 0..1);
+                encoder.draw(0..draw.vertex_count, 0..1);
             }
         }
-        Ok(GpuFrame {
-            bundle: encoder.finish(&wgpu::RenderBundleDescriptor {
-                label: Some("Manim frame bundle"),
-            }),
-        })
+        bundles.push(encoder.finish(&wgpu::RenderBundleDescriptor {
+            label: Some("Manim frame bundle"),
+        }));
     }
+    Ok(bundles)
 }
 
-fn append_aligned(
-    destination: &mut Vec<u8>,
-    bytes: &[u8],
-    alignment: usize,
-    description: &str,
-) -> Result<u32, String> {
-    let aligned = destination
-        .len()
-        .checked_add(alignment - 1)
-        .map(|length| length / alignment * alignment)
-        .ok_or_else(|| format!("{description} offsets overflow"))?;
-    destination.resize(aligned, 0);
-    let offset = u32::try_from(aligned)
-        .map_err(|_| format!("{description} offsets exceed the WGPU dynamic-offset range"))?;
-    destination.extend_from_slice(bytes);
-    Ok(offset)
-}
-
-fn pad_copy_bytes(bytes: &mut Vec<u8>) {
-    let alignment = wgpu::COPY_BUFFER_ALIGNMENT as usize;
-    bytes.resize(bytes.len().div_ceil(alignment) * alignment, 0);
-}
-
-fn upload_immutable_buffer(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    bytes: &[u8],
-    usage: wgpu::BufferUsages,
-    label: &'static str,
-) -> Result<wgpu::Buffer, String> {
-    let required = u64::try_from(bytes.len().max(wgpu::COPY_BUFFER_ALIGNMENT as usize))
-        .map_err(|_| format!("{label} size overflow"))?;
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+fn dynamic_buffer_layout(device: &wgpu::Device, label: &'static str) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(label),
-        size: required,
-        usage: usage | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if !bytes.is_empty() {
-        queue.write_buffer(&buffer, 0, bytes);
-    }
-    Ok(buffer)
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    })
 }
 
-fn make_pipeline(
-    device: &wgpu::Device,
-    resource: &PipelineResource,
-    samples: u32,
-) -> Result<GpuPipeline, String> {
-    let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Manim frame layout"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: None,
-            },
-            count: None,
-        }],
-    });
-    let mobject_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Manim mobject layout"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: None,
-            },
-            count: None,
-        }],
-    });
+fn texture_view_dimension(kind: TextureKind) -> wgpu::TextureViewDimension {
+    match kind {
+        TextureKind::D2 => wgpu::TextureViewDimension::D2,
+        TextureKind::D2Array => wgpu::TextureViewDimension::D2Array,
+    }
+}
+
+fn make_pipeline(device: &wgpu::Device, resource: &PipelineResource, samples: u32) -> GpuPipeline {
+    let frame_layout = dynamic_buffer_layout(device, "Manim frame layout");
+    let mobject_layout = dynamic_buffer_layout(device, "Manim mobject layout");
     let mut resource_layout_entries = vec![wgpu::BindGroupLayoutEntry {
         binding: 0,
         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -750,10 +615,7 @@ fn make_pipeline(
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: match kind {
-                        TextureKind::D2 => wgpu::TextureViewDimension::D2,
-                        TextureKind::D2Array => wgpu::TextureViewDimension::D2Array,
-                    },
+                    view_dimension: texture_view_dimension(*kind),
                     multisampled: false,
                 },
                 count: None,
@@ -786,6 +648,17 @@ fn make_pipeline(
             wgpu::ColorWrites::empty()
         },
     })];
+    let stencil_compare = match resource.state.stencil_compare {
+        CompareFunction::Always => wgpu::CompareFunction::Always,
+        CompareFunction::Equal => wgpu::CompareFunction::Equal,
+        CompareFunction::NotEqual => wgpu::CompareFunction::NotEqual,
+    };
+    let stencil_face = |face: StencilFaceState| wgpu::StencilFaceState {
+        compare: stencil_compare,
+        fail_op: stencil_operation(face.0),
+        depth_fail_op: stencil_operation(face.1),
+        pass_op: stencil_operation(face.2),
+    };
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("Manim render pipeline"),
         layout: Some(&layout),
@@ -808,8 +681,8 @@ fn make_pipeline(
                 wgpu::CompareFunction::Always
             }),
             stencil: wgpu::StencilState {
-                front: stencil_face(resource.state.stencil_compare, resource.state.stencil_front),
-                back: stencil_face(resource.state.stencil_compare, resource.state.stencil_back),
+                front: stencil_face(resource.state.stencil_front),
+                back: stencil_face(resource.state.stencil_back),
                 read_mask: u32::from(u8::MAX),
                 write_mask: u32::from(u8::MAX),
             },
@@ -826,30 +699,13 @@ fn make_pipeline(
             targets: &color_targets,
         }),
         multiview_mask: None,
-        cache: None,
+        cache: ika::gpu::wgpu_util::pipeline_cache(device).as_ref(),
     });
-    Ok(GpuPipeline {
-        pipeline: Arc::new(pipeline),
+    GpuPipeline {
+        pipeline,
         frame_layout,
         mobject_layout,
         resource_layout,
-    })
-}
-
-fn stencil_face(compare: CompareFunction, face: StencilFaceState) -> wgpu::StencilFaceState {
-    wgpu::StencilFaceState {
-        compare: compare_function(compare),
-        fail_op: stencil_operation(face.0),
-        depth_fail_op: stencil_operation(face.1),
-        pass_op: stencil_operation(face.2),
-    }
-}
-
-fn compare_function(value: CompareFunction) -> wgpu::CompareFunction {
-    match value {
-        CompareFunction::Always => wgpu::CompareFunction::Always,
-        CompareFunction::Equal => wgpu::CompareFunction::Equal,
-        CompareFunction::NotEqual => wgpu::CompareFunction::NotEqual,
     }
 }
 
@@ -893,13 +749,14 @@ fn make_texture(
             resource.id
         ));
     }
+    let size = wgpu::Extent3d {
+        width: resource.width,
+        height: resource.height,
+        depth_or_array_layers: resource.layers,
+    };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Manim image"),
-        size: wgpu::Extent3d {
-            width: resource.width,
-            height: resource.height,
-            depth_or_array_layers: resource.layers,
-        },
+        size,
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -921,11 +778,7 @@ fn make_texture(
             bytes_per_row: Some(resource.width * PIXEL_BYTES),
             rows_per_image: Some(resource.height),
         },
-        wgpu::Extent3d {
-            width: resource.width,
-            height: resource.height,
-            depth_or_array_layers: resource.layers,
-        },
+        size,
     );
     let address_mode = match resource.address {
         TextureAddress::Clamp => wgpu::AddressMode::ClampToEdge,
@@ -945,24 +798,17 @@ fn make_texture(
         ..Default::default()
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(match resource.kind {
-            TextureKind::D2 => wgpu::TextureViewDimension::D2,
-            TextureKind::D2Array => wgpu::TextureViewDimension::D2Array,
-        }),
+        dimension: Some(texture_view_dimension(resource.kind)),
         ..Default::default()
     });
-    Ok(GpuTexture {
-        _texture: texture,
-        view,
-        sampler,
-    })
+    Ok(GpuTexture { view, sampler })
 }
 
 impl Target {
     fn new(
         device: &wgpu::Device,
         descriptor: ExternalFrameDescriptor,
-        output: wgpu::Texture,
+        usage: wgpu::TextureUsages,
     ) -> Result<Self, String> {
         let ExternalFrameDescriptor {
             width,
@@ -972,6 +818,14 @@ impl Target {
         if !matches!(samples, 1 | 2 | 4 | 8 | 16) {
             return Err(format!("unsupported Manim sample count {samples}"));
         }
+        let output = texture_2d(
+            device,
+            "Manim frame output",
+            [width, height],
+            COLOR_FORMAT,
+            1,
+            usage,
+        );
         let output_view = output.create_view(&Default::default());
         let multisample = (samples > 1).then(|| {
             texture_2d(
@@ -996,9 +850,8 @@ impl Target {
         );
         let depth_view = depth.create_view(&Default::default());
         Ok(Self {
-            width,
-            height,
-            samples,
+            descriptor,
+            usage,
             output,
             output_view,
             _multisample: multisample,
@@ -1008,52 +861,47 @@ impl Target {
         })
     }
 
-    fn descriptor(&self) -> ExternalFrameDescriptor {
-        ExternalFrameDescriptor {
-            width: self.width,
-            height: self.height,
-            samples: self.samples,
-        }
-    }
-
-    fn render(&self, encoder: &mut wgpu::CommandEncoder, frame: &GpuFrame, background: [f32; 4]) {
+    fn render(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        bundle: &wgpu::RenderBundle,
+        background: [f32; 4],
+    ) {
         let color_view = self.multisample_view.as_ref().unwrap_or(&self.output_view);
-        {
-            let color_attachments = [Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                depth_slice: None,
-                resolve_target: self.multisample_view.as_ref().map(|_| &self.output_view),
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(background[0]),
-                        g: f64::from(background[1]),
-                        b: f64::from(background[2]),
-                        a: f64::from(background[3]),
-                    }),
-                    store: if self.multisample_view.is_some() {
-                        wgpu::StoreOp::Discard
-                    } else {
-                        wgpu::StoreOp::Store
-                    },
-                },
-            })];
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Manim frame"),
-                color_attachments: &color_attachments,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
+        let color_attachments = [Some(wgpu::RenderPassColorAttachment {
+            view: color_view,
+            depth_slice: None,
+            resolve_target: self.multisample_view.as_ref().map(|_| &self.output_view),
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color {
+                    r: f64::from(background[0]),
+                    g: f64::from(background[1]),
+                    b: f64::from(background[2]),
+                    a: f64::from(background[3]),
                 }),
-                ..Default::default()
-            });
-            pass.execute_bundles([&frame.bundle]);
-        }
+                store: if self.multisample_view.is_some() {
+                    wgpu::StoreOp::Discard
+                } else {
+                    wgpu::StoreOp::Store
+                },
+            },
+        })];
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Manim frame"),
+            color_attachments: &color_attachments,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+            }),
+            ..Default::default()
+        });
+        pass.execute_bundles([bundle]);
     }
 }

@@ -1,318 +1,385 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    mpsc,
-};
-
+use crate::{InspectorTarget, transition::Selected};
 use shrimply_audio_engine::waveform;
-use shrimply_editor_state::{player_state, preferences};
-use shrimply_preview_render_core::CaptureTarget;
 use shrimply_project_document::project::{
-    AudioItem, ItemAddress, ItemRef, Project, Time, history_revision,
+    AudioItem, AudioSource, AudioTrack, CanvasSize, Color, ItemKind, ItemRef, Project, Time,
+    TransitionSide, VideoItem, VideoItemContent, VideoTrack, VisualTransitionKind,
 };
-
-use crate::{InspectorController, InspectorTarget, info::metadata::Thumbnail};
+use shrimply_property_model::timeline_value::TimelineValue;
 
 pub const CATEGORY: &str = "preview";
-const THUMBNAIL_MAX_EDGE: u32 = 480;
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Preview {
-    #[default]
-    Loading,
-    Image(Arc<Thumbnail>),
-    Waveform {
-        image: Arc<Thumbnail>,
-        bars: Arc<[u8]>,
-        range: [Time; 2],
-    },
-    Text(String),
-    Empty,
-    Failed(String),
-}
-
-struct Job {
-    receiver: mpsc::Receiver<Result<Preview, String>>,
-    cancelled: Arc<AtomicBool>,
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct State {
-    target: Option<InspectorTarget>,
-    revision: Option<u64>,
-    job: Option<Job>,
-    preview: Preview,
-}
-
-impl State {
-    pub(crate) fn poll(&mut self, target: &InspectorTarget) -> bool {
-        if *target == InspectorTarget::Project {
-            return false;
-        }
-        if self.target.as_ref().is_some_and(|active| active != target) {
-            *self = Self::default();
-            return false;
-        }
-        let Some(job) = &self.job else { return false };
-        self.preview = match job.receiver.try_recv() {
-            Ok(Ok(preview)) => preview,
-            Ok(Err(error)) => Preview::Failed(error),
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Preview::Failed("Preview rendering stopped".into())
-            }
-        };
-        self.job = None;
-        true
-    }
-}
-
-impl InspectorController {
-    pub fn set_preview_visible(&self, target: &InspectorTarget, visible: bool) {
-        let mut state = self.preview.borrow_mut();
-        if visible && self.target() == *target {
-            if state.target.as_ref() != Some(target) {
-                *state = State {
-                    target: Some(target.clone()),
-                    ..Default::default()
-                };
-            }
-        } else if state.target.as_ref() == Some(target) {
-            *state = State::default();
-        }
-    }
-
-    pub fn inspector_preview(&self, target: &InspectorTarget) -> Preview {
-        let mut state = self.preview.borrow_mut();
-        if state.target.as_ref() != Some(target) {
-            return Preview::Loading;
-        }
-        let revision = history_revision();
-        if state.revision != Some(revision) {
-            state.revision = Some(revision);
-            state.job = None;
-            let position = player_state::snapshot(&self.player_state).position;
-            let project = self.project.borrow();
-            match Source::select(&project, target, position) {
-                Source::Ready(preview) => state.preview = preview,
-                source => {
-                    let maximum_decoders = preferences::snapshot(self.preferences())
-                        .temporal_decoder_pool_size
-                        as usize;
-                    let (sender, receiver) = mpsc::channel();
-                    let cancelled = Arc::new(AtomicBool::new(false));
-                    let worker_cancelled = cancelled.clone();
-                    match std::thread::Builder::new()
-                        .name("inspector-preview".into())
-                        .spawn(move || {
-                            let _ = sender.send(source.render(maximum_decoders, worker_cancelled));
-                        }) {
-                        Ok(_) => {
-                            state.preview = Preview::Loading;
-                            state.job = Some(Job {
-                                receiver,
-                                cancelled,
-                            });
-                        }
-                        Err(error) => state.preview = Preview::Failed(error.to_string()),
-                    }
-                }
-            }
-        }
-        state.preview.clone()
-    }
-}
-
-pub fn media_kind(
-    target: &InspectorTarget,
-) -> Option<shrimply_project_document::project::ItemKind> {
+pub fn media_kind(target: &InspectorTarget) -> Option<ItemKind> {
     match target {
-        InspectorTarget::Item(item) => Some(item.kind()),
+        InspectorTarget::Item(item) | InspectorTarget::Transition { item, .. } => Some(item.kind()),
         InspectorTarget::Track(track) => Some(track.kind()),
         _ => None,
     }
 }
 
-pub fn capture_target(target: &InspectorTarget) -> Option<CaptureTarget> {
-    use shrimply_project_document::project::ItemKind;
-    if media_kind(target) != Some(ItemKind::Video) {
+pub const CARDS: [(&str, Color<u8>); 2] = [
+    ("A", Color::new(41, 78, 166, 255)),
+    ("B", Color::new(175, 57, 88, 255)),
+];
+
+pub fn transition_duration(project: &Project, target: &InspectorTarget) -> Option<Time> {
+    let InspectorTarget::Transition { item, side } = target else {
         return None;
-    }
-    match target {
-        InspectorTarget::Item(item) => Some(CaptureTarget::Item(item.clone())),
-        InspectorTarget::Track(track) => Some(CaptureTarget::Track(track.clone())),
-        _ => None,
-    }
+    };
+    Some(Selected::resolve(project.item(item)?, *side)?.duration())
 }
 
-pub fn waveform_bars(bars: &[u8], width: f64) -> impl Iterator<Item = (f64, f64)> + '_ {
-    let columns = ((width / 4.0) as usize).clamp(1, bars.len().max(1));
-    (0..columns).filter_map(move |column| {
-        let start = column * bars.len() / columns;
-        let end = (column + 1) * bars.len() / columns;
-        let peak = bars[start..end].iter().copied().max()?;
-        let x = (column as f64 + 0.5) * width / columns as f64;
-        Some((x, f64::from(peak) / f64::from(u8::MAX)))
+pub fn audio_levels(project: &Project, target: &InspectorTarget, time: Time) -> Option<[f32; 2]> {
+    let InspectorTarget::Transition { item, side } = target else {
+        return None;
+    };
+    let selected = Selected::resolve(project.item(item)?, *side)?;
+    let duration = selected.duration();
+    let time = time.min(duration);
+    Some(match selected {
+        Selected::Audio(t) => {
+            let gain = panko_media::audio_transition_gain(
+                Time::ZERO,
+                duration,
+                [(*side, duration, t.interpolation)],
+                time,
+            );
+            match side {
+                TransitionSide::Intro => [1., gain],
+                TransitionSide::Outro => [gain, 1.],
+            }
+        }
+        Selected::AudioCut(t) => {
+            let progress = panko_core::time_ratio_f64(time, duration) as f32;
+            panko_media::audio_clip_transition_gains(t.curve, progress).into()
+        }
+        _ => return None,
     })
 }
 
-pub fn playback_range(
-    project: &Project,
-    target: &InspectorTarget,
-    position: Time,
-) -> Option<[Time; 2]> {
-    if let InspectorTarget::Track(track) = target
-        && media_kind(target) == Some(shrimply_project_document::project::ItemKind::Video)
-    {
-        return project
-            .track(track)?
-            .items()
-            .filter_map(|item| project.projected_item_times(&track.item(item.id())))
-            .filter(|(start, end)| start < end)
-            .map(|(start, end)| [start, end])
-            .reduce(|[start, end], [next_start, next_end]| {
-                [start.min(next_start), end.max(next_end)]
-            });
-    }
-    let address = preview_address(project, target, position)?;
-    let (start, end) = project.projected_item_times(&address)?;
-    (start < end).then_some([start, end])
+fn drawing_card(
+    canvas: CanvasSize,
+    end: Time,
+    center: panko::Vec2,
+    side: TransitionSide,
+) -> VideoItem {
+    use shrimply_project_document::project::{PaintDrawing, PaintPoint, PaintStroke};
+    let mut item = VideoItem::paint_item(canvas, Time::ZERO, end);
+    let VideoItemContent::Paint(paint) = &mut item.content else {
+        unreachable!()
+    };
+    let unit = canvas.width.min(canvas.height) as f32 / 24.;
+    let stroke = |path: &[(f32, f32)]| {
+        PaintStroke::new(
+            path.iter()
+                .map(|&(x, y)| PaintPoint {
+                    position: center + panko::vec2(x, y) * unit,
+                    pressure: None,
+                })
+                .collect(),
+            1.,
+            1,
+        )
+    };
+    let strokes = match side {
+        TransitionSide::Outro => vec![
+            stroke(&[(-3., 4.), (0., -4.), (3., 4.)]),
+            stroke(&[(-2., 1.), (2., 1.)]),
+        ],
+        TransitionSide::Intro => vec![
+            stroke(&[(-2., -4.), (-2., 4.)]),
+            stroke(&[(-2., -4.), (1., -4.), (3., -2.), (1., 0.), (-2., 0.)]),
+            stroke(&[(-2., 0.), (1., 0.), (3., 2.), (1., 4.), (-2., 4.)]),
+        ],
+    };
+    paint.stroke.width = TimelineValue::new_const(unit);
+    paint.drawing = TimelineValue::new_const(PaintDrawing {
+        strokes,
+        ..Default::default()
+    });
+    item
 }
 
-fn preview_address(
+fn showcase(project: &Project, selected: Selected<'_>, side: TransitionSide) -> Option<Project> {
+    let canvas = project.canvas_size;
+    let duration = selected.duration();
+    let mut demo = Project {
+        canvas_size: canvas,
+        fps: project.fps,
+        ..Default::default()
+    };
+    // Hold B through the exclusive end when the transport is parked there.
+    let end = duration.saturating_add(project.frame_step());
+    let size = panko::vec2(canvas.width as f32, canvas.height as f32);
+    let [mut a, mut b] = CARDS.map(|(letter, color)| {
+        let mut item = VideoItem::text_item(canvas, Time::ZERO, end);
+        let VideoItemContent::Text(text) = &mut item.content else {
+            unreachable!()
+        };
+        text.text = TimelineValue::new_const(letter.to_owned());
+        text.font_size = TimelineValue::new_const(size.min_element() * 0.46);
+        text.font_weight = TimelineValue::new_const(800.);
+        text.background_color = TimelineValue::new_const(color);
+        text.background_padding = TimelineValue::new_const(size * 0.75);
+        item
+    });
+    let track = |items: Vec<VideoItem>| VideoTrack {
+        items: items.into(),
+        ..Default::default()
+    };
+    demo.video_tracks = match selected {
+        Selected::VideoCut(t) => {
+            let cut = panko_media::clip_transition_half_duration(duration);
+            a.end = cut;
+            b.start = cut;
+            a.transitions.to_next = Some(shrimply_project_document::VisualClipTransition {
+                target_item_id: b.id,
+                ..*t
+            });
+            vec![track(vec![a, b])]
+        }
+        Selected::Video(t) => {
+            let (mut base, mut active, x) = match side {
+                TransitionSide::Intro => {
+                    b.transitions.intro = Some(t.clone());
+                    (a, b, 0.75)
+                }
+                TransitionSide::Outro => {
+                    a.end = duration;
+                    a.transitions.outro = Some(t.clone());
+                    (b, a, 0.25)
+                }
+            };
+            // Vector effects animate the paths alone. Keep the letters apart
+            // so an opaque text background cannot hide the reveal.
+            if shrimply_visual_core::generated::transition(&active, Time::ZERO, false).is_some() {
+                let center = size * panko::vec2(x, 0.5);
+                base.transform.position = TimelineValue::new_const(size - center);
+                if t.kind == VisualTransitionKind::Drawing {
+                    active = VideoItem {
+                        transitions: active.transitions,
+                        ..drawing_card(canvas, active.end, center, side)
+                    };
+                } else if let VideoItemContent::Text(text) = &mut active.content {
+                    active.transform.position = TimelineValue::new_const(center);
+                    text.background_color = TimelineValue::new_const(Color::<u8>::TRANSPARENT);
+                    if t.kind == VisualTransitionKind::Morph {
+                        let name = if side == TransitionSide::Intro {
+                            "Clip B"
+                        } else {
+                            "Clip A"
+                        };
+                        text.text = TimelineValue::new_const(name.to_owned());
+                        text.font_size = TimelineValue::new_const(size.min_element() * 0.13);
+                    }
+                }
+            }
+            vec![track(vec![base]), track(vec![active])]
+        }
+        _ => return None,
+    };
+    Some(demo)
+}
+
+/// Keep the project assets available to embedded sources, but give the media
+/// its own clock and default presentation, independent of the timeline edit.
+pub fn source_project(
     project: &Project,
     target: &InspectorTarget,
+    ebi_duration: Option<Time>,
+) -> Option<Project> {
+    if let InspectorTarget::Transition { item, side } = target {
+        return showcase(
+            project,
+            Selected::resolve(project.item(item)?, *side)?,
+            *side,
+        );
+    }
+    let InspectorTarget::Item(address) = target else {
+        return None;
+    };
+    let item = project.item(address)?;
+    let mut source = Project {
+        fps: project.fps,
+        canvas_size: project.canvas_size,
+        text_files: project.text_files.clone(),
+        asset_files: project.asset_files.clone(),
+        asset_source_revision: project.asset_source_revision,
+        project_http_assets: project.project_http_assets.clone(),
+        captured_http_assets: project.captured_http_assets.clone(),
+        ..Default::default()
+    };
+    let mut sequence_duration = |id| {
+        let duration = project.folded_sequence(id)?.duration();
+        source
+            .folded_sequences
+            .clone_from(&project.folded_sequences);
+        Some(duration)
+    };
+    let duration = |natural: Time| {
+        if natural > Time::ZERO {
+            natural
+        } else {
+            let (start, end) = item.times();
+            end.saturating_sub(start)
+        }
+    };
+    match item {
+        ItemRef::Video(video) => {
+            let natural = match &video.content {
+                VideoItemContent::FoldedSequence(reference) => {
+                    sequence_duration(reference.sequence_id)?
+                }
+                VideoItemContent::Ebi(_) => ebi_duration.unwrap_or(video.source_duration),
+                _ => video.source_duration,
+            };
+            if video.is_media() && video.source_width > 0 && video.source_height > 0 {
+                source.canvas_size = CanvasSize {
+                    width: video.source_width,
+                    height: video.source_height,
+                };
+            }
+            let mut media = VideoItem {
+                end: duration(natural),
+                source_duration: natural,
+                content: video.content.clone(),
+                source_width: video.source_width,
+                source_height: video.source_height,
+                file: video.file.clone(),
+                track_id: video.track_id,
+                ..Default::default()
+            };
+            let canvas = source.canvas_size;
+            media.transform = match &mut media.content {
+                VideoItemContent::Obj(_) => {
+                    // Objects and lighting are the scene itself.
+                    media.modifiers = video
+                        .modifiers
+                        .iter()
+                        .filter(|m| {
+                            matches!(
+                                m.effect,
+                                shrimply_visual_modifiers::ModifierEffect::Scene3d(_)
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    VideoItem::obj_scene_item(canvas, Time::ZERO, media.end).transform
+                }
+                VideoItemContent::Shape(_) => {
+                    VideoItem::shape_item(canvas, Time::ZERO, media.end).transform
+                }
+                VideoItemContent::Text(_) => {
+                    VideoItem::text_item(canvas, Time::ZERO, media.end).transform
+                }
+                VideoItemContent::Ebi(ebi) => {
+                    ebi.connections = Default::default();
+                    shrimply_project_document::project::Transform::fill(canvas)
+                }
+                _ => media.natural_transform(canvas),
+            };
+            source.video_tracks.push(VideoTrack {
+                items: vec![media].into(),
+                ..Default::default()
+            });
+        }
+        ItemRef::Audio(audio) => {
+            let mut media = audio.source_builder().id(audio.id).build();
+            if let AudioSource::FoldedSequence(reference) = &audio.source {
+                media.source_duration = sequence_duration(reference.sequence_id)?;
+            }
+            media.end = duration(media.source_duration);
+            source.audio_tracks.push(AudioTrack {
+                items: vec![media].into(),
+                ..Default::default()
+            });
+        }
+        _ => return None,
+    }
+    Some(source)
+}
+
+/// The timeline range is clipped by each parent sequence. The two source
+/// offsets preserve playback direction, including reversed sequence hosts.
+#[derive(Clone, Copy, PartialEq)]
+pub struct WaveformClip {
+    pub id: uuid::Uuid,
+    pub range: [Time; 2],
+    offsets: [Time; 2],
+    density: u32,
+}
+
+impl WaveformClip {
+    pub fn resolve(
+        project: &Project,
+        target: &InspectorTarget,
+        item: &AudioItem,
+        range: [Time; 2],
+    ) -> Option<Self> {
+        if !waveform::supports(item) {
+            return None;
+        }
+        let path = match target {
+            InspectorTarget::Item(_) => &[][..],
+            InspectorTarget::Track(track) => track.sequence_path(),
+            _ => return None,
+        };
+        let [start, end] = range.map(|time| {
+            project
+                .timeline_time_to_sequence_path(ItemKind::Audio, path, time)
+                .map(|time| time.saturating_sub(item.start))
+        });
+        Some(Self {
+            id: item.id,
+            range,
+            offsets: [start?, end?],
+            density: waveform::chunks_per_second(project.fps),
+        })
+    }
+
+    pub fn bin_span(self, len: usize) -> [f32; 2] {
+        let [a, b] = self.offsets;
+        let limit = len.saturating_sub(1) as f64;
+        let density = f64::from(self.density);
+        let to_bin = |time: Time| (time.as_secs_f64() * density).clamp(0.0, limit) as f32;
+        [to_bin(a), to_bin(b)]
+    }
+}
+
+pub fn track_range(
+    project: &Project,
+    track: &shrimply_project_document::project::TrackAddress,
+) -> Option<[Time; 2]> {
+    let (start, end) = project
+        .projected_track_items(track)?
+        .map(|(_, times)| times)
+        .reduce(|(start, end), (next_start, next_end)| {
+            (start.min(next_start), end.max(next_end))
+        })?;
+    Some([start, end])
+}
+
+pub fn preview_item<'a>(
+    project: &'a Project,
+    target: &InspectorTarget,
     position: Time,
-) -> Option<ItemAddress> {
+) -> Option<(ItemRef<'a>, (Time, Time))> {
     match target {
-        InspectorTarget::Item(address) => Some(address.clone()),
+        InspectorTarget::Item(address) => {
+            let item = project.item(address)?;
+            Some((item, item.times()))
+        }
         InspectorTarget::Track(track) => project
-            .track(track)?
-            .items()
-            .map(|item| track.item(item.id()))
-            .filter_map(|address| Some((project.projected_item_times(&address)?, address)))
-            .min_by_key(|((start, end), _)| (!(position >= *start && position < *end), *start))
-            .map(|(_, address)| address),
+            .projected_track_items(track)?
+            .min_by_key(|(_, (start, end))| (!(position >= *start && position < *end), *start)),
         _ => None,
     }
 }
 
-enum Source {
-    Ready(Preview),
-    Visual(Box<Project>, Time, CaptureTarget),
-    Audio(Box<AudioItem>, u32, [Time; 2]),
-}
-
-impl Source {
-    fn select(project: &Project, target: &InspectorTarget, position: Time) -> Self {
-        let Some(address) = preview_address(project, target, position) else {
-            return Self::Ready(Preview::Empty);
-        };
-        match project.item(&address) {
-            Some(ItemRef::Video(_)) => {
-                let Some((start, end)) = project.projected_item_times(&address) else {
-                    return Self::Ready(Preview::Empty);
-                };
-                let position = if position >= start && position < end {
-                    position
-                } else {
-                    start
-                };
-                let capture = match target {
-                    InspectorTarget::Track(track) => CaptureTarget::Track(track.clone()),
-                    _ => CaptureTarget::Item(address),
-                };
-                Self::Visual(Box::new(project.clone()), position, capture)
-            }
-            Some(ItemRef::Audio(item)) if waveform::supports(item) => {
-                let Some((start, end)) = project.projected_item_times(&address) else {
-                    return Self::Ready(Preview::Empty);
-                };
-                Self::Audio(
-                    Box::new(item.clone()),
-                    waveform::chunks_per_second(project.fps),
-                    [start, end],
-                )
-            }
-            Some(ItemRef::Caption(item)) if !item.text.is_empty() => {
-                Self::Ready(Preview::Text(item.text.clone()))
-            }
-            Some(ItemRef::Comment(item)) if !item.text.is_empty() => {
-                Self::Ready(Preview::Text(item.text.clone()))
-            }
-            _ => Self::Ready(Preview::Empty),
-        }
-    }
-
-    fn render(
-        self,
-        maximum_decoders: usize,
-        cancelled: Arc<AtomicBool>,
-    ) -> Result<Preview, String> {
-        match self {
-            Self::Ready(_) => unreachable!("ready inspector preview"),
-            Self::Visual(project, position, target) => {
-                #[cfg(target_os = "macos")]
-                let frame = shrimply_preview_render_metal::render_target_rgba(
-                    &project,
-                    position,
-                    Some(target),
-                    maximum_decoders,
-                    &cancelled,
-                )?;
-                #[cfg(not(target_os = "macos"))]
-                let frame = {
-                    let mut compositor = shrimply_preview_render_vulkan::Compositor::new()?;
-                    compositor.set_decoder_limit(maximum_decoders);
-                    compositor.render_rgba(&project, position, Some(target), &cancelled)?
-                };
-                let size = [frame.width as u32, frame.height as u32];
-                let raster = ika::image::Raster::from_rgba8(size, frame.pixels)?;
-                let size = panko_geometry::fit_pixel_dimensions(size, THUMBNAIL_MAX_EDGE);
-                let pixels = raster.resize_linear(size)?.rgba8()?;
-                Thumbnail::new(size[0], size[1], &pixels).map(Preview::Image)
-            }
-            Self::Audio(item, density, range) => {
-                let peaks =
-                    waveform::load(&item, density, move || cancelled.load(Ordering::Acquire))?;
-                const SIZE: [usize; 2] = [320, 96];
-                let bars = math::waveform_bars(peaks, SIZE[0]);
-                let pixels = math::waveform_rgba(&bars, SIZE);
-                Ok(Preview::Waveform {
-                    image: Thumbnail::new(SIZE[0] as u32, SIZE[1] as u32, &pixels)?,
-                    bars: bars.into(),
-                    range,
-                })
-            }
-        }
-    }
-}
-
-mod math {
-    pub(super) fn waveform_bars(peaks: Vec<u8>, width: usize) -> Vec<u8> {
-        let waveform = super::waveform::Waveform::new(peaks);
-        let step = waveform.peaks.len() as f64 / width as f64;
-        (0..width)
-            .map(|column| waveform.range(column as f64 * step, (column + 1) as f64 * step) as u8)
-            .collect()
-    }
-
-    pub(super) fn waveform_rgba(bars: &[u8], [width, height]: [usize; 2]) -> Vec<u8> {
-        const ACCENT_BLUE: [u8; 4] = [53, 132, 228, 255];
-        let mut pixels = vec![0; width * height * 4];
-        for (column, peak) in bars.iter().enumerate() {
-            let radius = (usize::from(*peak) * (height / 2 - 1) + 127) / usize::from(u8::MAX);
-            for row in height / 2 - radius..=height / 2 + radius {
-                let index = (row * width + column) * 4;
-                pixels[index..index + 4].copy_from_slice(&ACCENT_BLUE);
-            }
-        }
-        pixels
-    }
+pub fn text(item: ItemRef<'_>) -> Option<&str> {
+    let text = match item {
+        ItemRef::Caption(item) => &item.text,
+        ItemRef::Comment(item) => &item.text,
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
 }

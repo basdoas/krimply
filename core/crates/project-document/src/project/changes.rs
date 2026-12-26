@@ -11,16 +11,16 @@ pub struct ProjectChanges {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Change {
-    path: Vec<Segment>,
+    path: Box<[Segment<Box<str>>]>,
     before: Field,
     after: Field,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Segment {
-    Field(String),
-    Item(String),
+enum Segment<T> {
+    Field(T),
+    Item(T),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,12 +61,15 @@ impl ProjectChanges {
         self.changes.is_empty()
     }
 
-    pub fn reverse(mut self) -> Self {
-        self.changes.reverse();
-        for change in &mut self.changes {
-            std::mem::swap(&mut change.before, &mut change.after);
-        }
-        self
+    /// A missing value distinguishes additions and removals from edits.
+    pub fn previews(&self) -> impl Iterator<Item = (String, Option<String>, Option<String>)> {
+        self.changes.iter().map(|change| {
+            (
+                change.location(),
+                change.before.preview(),
+                change.after.preview(),
+            )
+        })
     }
 
     /// Apply the changes atomically if their prior values still match.
@@ -106,6 +109,7 @@ impl ProjectChanges {
         };
         let mut candidate: Project = serde_json::from_value(candidate)
             .map_err(|error| ChangeError::Invalid(error.to_string()))?;
+        candidate.shared_revision = project.shared_revision.clone();
         candidate.copy_view_state_from(project);
         candidate.inherit_asset_readers(project);
         candidate.index_assets().map_err(ChangeError::Invalid)?;
@@ -124,89 +128,78 @@ fn shared_value(project: &Project) -> Result<Value, serde_json::Error> {
 }
 
 impl Change {
+    fn location(&self) -> String {
+        self.path
+            .iter()
+            .map(|part| match part {
+                Segment::Field(name) | Segment::Item(name) => name.as_ref(),
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
     fn apply(&self, project: &mut Value, retry: bool) -> Result<(), ChangeError> {
         let (last, parents) = self
             .path
             .split_last()
             .ok_or_else(|| ChangeError::Invalid("change must address a document field".into()))?;
-        let conflict = || {
-            let path = self
-                .path
-                .iter()
-                .map(|part| match part {
-                    Segment::Field(name) | Segment::Item(name) => name.as_str(),
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            ChangeError::Conflict(path)
-        };
+        let conflict = || ChangeError::Conflict(self.location());
         let parent = parents
             .iter()
             .try_fold(project, |parent, segment| match segment {
-                Segment::Field(key) => parent.as_object_mut()?.get_mut(key),
+                Segment::Field(key) => parent.as_object_mut()?.get_mut(key.as_ref()),
                 Segment::Item(id) => parent
                     .as_array_mut()?
                     .iter_mut()
                     .find(|item| item_id(item) == Some(id)),
             })
             .ok_or_else(conflict)?;
+        let check = |current: Option<&Value>| {
+            let expected = if retry { &self.after } else { &self.before };
+            expected.matches(current).then_some(()).ok_or_else(conflict)
+        };
         match last {
             Segment::Field(key) => {
                 let fields = parent.as_object_mut().ok_or_else(conflict)?;
-                if retry {
-                    return self
-                        .after
-                        .matches(fields.get(key))
-                        .then_some(())
-                        .ok_or_else(conflict);
-                }
-                if !self.before.matches(fields.get(key)) {
-                    return Err(conflict());
-                }
-                match &self.after {
-                    Field::Present(value) => {
-                        fields.insert(key.clone(), value.clone());
-                    }
-                    Field::Missing => {
-                        fields.remove(key);
+                check(fields.get(key.as_ref()))?;
+                if !retry {
+                    match &self.after {
+                        Field::Present(value) => {
+                            fields.insert(key.to_string(), value.clone());
+                        }
+                        Field::Missing => {
+                            fields.remove(key.as_ref());
+                        }
                     }
                 }
             }
             Segment::Item(id) => {
                 let items = parent.as_array_mut().ok_or_else(conflict)?;
                 let index = items.iter().position(|item| item_id(item) == Some(id));
-                if retry {
-                    return self
-                        .after
-                        .matches(index.map(|index| &items[index]))
-                        .then_some(())
-                        .ok_or_else(conflict);
-                }
-                if !self.before.matches(index.map(|index| &items[index])) {
-                    return Err(conflict());
-                }
-                match (&self.after, index) {
-                    (Field::Present(item), Some(index)) if item_id(item) == Some(id) => {
-                        items[index] = item.clone();
-                    }
-                    (Field::Missing, Some(index)) => {
-                        items.remove(index);
-                    }
-                    (Field::Missing, None) => {}
-                    (Field::Present(item), None) if item_id(item) == Some(id) => {
-                        let start = item_start(item).ok_or_else(conflict)?;
-                        let index = items
-                            .iter()
-                            .position(|existing| {
-                                item_start(existing).is_none_or(|time| time >= start)
-                            })
-                            .unwrap_or(items.len());
-                        items.insert(index, item.clone());
-                    }
-                    _ => {
-                        return Err(ChangeError::Invalid(
-                            "an item change must preserve its ID".into(),
-                        ));
+                check(index.map(|i| &items[i]))?;
+                if !retry {
+                    match (&self.after, index) {
+                        (Field::Present(item), Some(index)) if item_id(item) == Some(id) => {
+                            items[index] = item.clone();
+                        }
+                        (Field::Missing, Some(index)) => {
+                            items.remove(index);
+                        }
+                        (Field::Missing, None) => {}
+                        (Field::Present(item), None) if item_id(item) == Some(id) => {
+                            let start = item_start(item).ok_or_else(conflict)?;
+                            let index = items
+                                .iter()
+                                .position(|existing| {
+                                    item_start(existing).is_none_or(|time| time >= start)
+                                })
+                                .unwrap_or(items.len());
+                            items.insert(index, item.clone());
+                        }
+                        _ => {
+                            return Err(ChangeError::Invalid(
+                                "an item change must preserve its ID".into(),
+                            ));
+                        }
                     }
                 }
             }
@@ -216,6 +209,22 @@ impl Change {
 }
 
 impl Field {
+    fn preview(&self) -> Option<String> {
+        Some(match self {
+            Self::Missing => return None,
+            Self::Present(Value::Array(a)) => format!("[{}]", a.len()),
+            Self::Present(Value::Object(o)) => format!("{{{}}}", o.len()),
+            Self::Present(Value::String(s)) if !s.is_empty() => {
+                let mut chars = s.chars();
+                let mut preview = chars.by_ref().take(96).collect::<String>();
+                if chars.next().is_some() {
+                    preview.push('…');
+                }
+                preview
+            }
+            Self::Present(v) => v.to_string(),
+        })
+    }
     fn matches(&self, value: Option<&Value>) -> bool {
         match self {
             Self::Missing => value.is_none(),
@@ -232,10 +241,10 @@ fn item_start(value: &Value) -> Option<Time> {
     Time::deserialize(value.get("start")?).ok()
 }
 
-fn collect(
-    path: &mut Vec<Segment>,
-    before: Option<&Value>,
-    after: Option<&Value>,
+fn collect<'a>(
+    path: &mut Vec<Segment<&'a str>>,
+    before: Option<&'a Value>,
+    after: Option<&'a Value>,
     changes: &mut Vec<Change>,
 ) {
     if before == after {
@@ -245,7 +254,7 @@ fn collect(
         (Some(Value::Object(before)), Some(Value::Object(after))) => {
             let keys: BTreeSet<_> = before.keys().chain(after.keys()).collect();
             for key in keys {
-                path.push(Segment::Field(key.clone()));
+                path.push(Segment::Field(key));
                 collect(path, before.get(key), after.get(key), changes);
                 path.pop();
             }
@@ -253,7 +262,7 @@ fn collect(
         (Some(Value::Array(before)), Some(Value::Array(after))) if same_items(before, after) => {
             for (before, after) in before.iter().zip(after) {
                 path.push(Segment::Item(
-                    item_id(before).expect("validated item array").to_string(),
+                    item_id(before).expect("validated item array"),
                 ));
                 collect(path, Some(before), Some(after), changes);
                 path.pop();
@@ -265,9 +274,15 @@ fn collect(
     }
 }
 
-fn change(path: &[Segment], before: Option<&Value>, after: Option<&Value>) -> Change {
+fn change(path: &[Segment<&str>], before: Option<&Value>, after: Option<&Value>) -> Change {
     Change {
-        path: path.to_vec(),
+        path: path
+            .iter()
+            .map(|part| match *part {
+                Segment::Field(name) => Segment::Field(name.into()),
+                Segment::Item(id) => Segment::Item(id.into()),
+            })
+            .collect(),
         before: before.map_or(Field::Missing, |value| Field::Present(value.clone())),
         after: after.map_or(Field::Missing, |value| Field::Present(value.clone())),
     }
@@ -281,10 +296,10 @@ fn timed_items(items: &[Value]) -> Option<BTreeMap<&str, &Value>> {
     (by_id.len() == items.len()).then_some(by_id)
 }
 
-fn collect_timed_items(
-    path: &mut Vec<Segment>,
-    before: &[Value],
-    after: &[Value],
+fn collect_timed_items<'a>(
+    path: &mut Vec<Segment<&'a str>>,
+    before: &'a [Value],
+    after: &'a [Value],
     changes: &mut Vec<Change>,
 ) -> bool {
     let (Some(old), Some(new)) = (timed_items(before), timed_items(after)) else {
@@ -303,7 +318,7 @@ fn collect_timed_items(
         return false;
     }
     for (&id, item) in &old {
-        path.push(Segment::Item(id.to_owned()));
+        path.push(Segment::Item(id));
         match new.get(id).copied() {
             Some(next) => collect(path, Some(item), Some(next), changes),
             None => changes.push(change(path, Some(item), None)),
@@ -312,7 +327,7 @@ fn collect_timed_items(
     }
     for (&id, item) in &new {
         if !old.contains_key(id) {
-            path.push(Segment::Item(id.to_owned()));
+            path.push(Segment::Item(id));
             changes.push(change(path, None, Some(item)));
             path.pop();
         }

@@ -1,76 +1,96 @@
-use super::KernelLayout;
+use crate::{Buffer, device::pod_bytes, renderer::KernelEntry};
+
+pub(super) enum BindingValue {
+    Unset,
+    Buffer(Buffer),
+    Texture(wgpu::TextureView),
+    Sampler(wgpu::Sampler),
+}
 
 pub struct Arguments {
-    pub(super) layout: &'static KernelLayout,
-    pub(super) code: &'static [u8],
-    pub(super) specialization: u32,
-    pub(super) bytes: Vec<u8>,
-    pub(super) portable: bool,
+    pub(super) kernel: &'static KernelEntry,
+    pub(crate) uniform_bytes: Vec<u8>,
+    pub(super) bindings: Vec<(&'static str, BindingValue)>,
 }
+
 impl Arguments {
+    pub(super) fn new(kernel: &'static KernelEntry) -> Self {
+        Self {
+            kernel,
+            uniform_bytes: vec![0u8; kernel.uniform_size],
+            bindings: kernel
+                .bindings
+                .iter()
+                .map(|b| (b.name, BindingValue::Unset))
+                .collect(),
+        }
+    }
+
+    fn slot(&mut self, name: &str) -> Result<&mut BindingValue, String> {
+        self.bindings
+            .iter_mut()
+            .find(|(n, _)| *n == name)
+            .map(|(_, value)| value)
+            .ok_or_else(|| format!("Unknown {} binding {name}", self.kernel.name))
+    }
+
+    pub fn set_buffer(&mut self, name: &str, buffer: &Buffer) -> Result<&mut Self, String> {
+        self.set_opt_buffer(name, Some(buffer))
+    }
+
+    pub fn set_opt_buffer(
+        &mut self,
+        name: &str,
+        buffer: Option<&Buffer>,
+    ) -> Result<&mut Self, String> {
+        *self.slot(name)? = match buffer {
+            Some(buf) => BindingValue::Buffer(buf.clone()),
+            None => BindingValue::Unset,
+        };
+        Ok(self)
+    }
+
+    pub fn set_texture(
+        &mut self,
+        name: &str,
+        view: &wgpu::TextureView,
+    ) -> Result<&mut Self, String> {
+        *self.slot(name)? = BindingValue::Texture(view.clone());
+        Ok(self)
+    }
+
+    pub fn set_sampler(
+        &mut self,
+        name: &str,
+        sampler: &wgpu::Sampler,
+    ) -> Result<&mut Self, String> {
+        *self.slot(name)? = BindingValue::Sampler(sampler.clone());
+        Ok(self)
+    }
+
     pub fn set(&mut self, name: &str, bytes: &[u8]) -> Result<&mut Self, String> {
         let field = self
-            .layout
+            .kernel
             .fields
             .iter()
             .find(|f| f.name == name)
-            .ok_or_else(|| format!("Unknown {} argument {name}", self.layout.name))?;
-        if (field.boolean || (self.portable && field.unsigned))
-            && field.size == size_of::<u32>()
-            && bytes.len() == 1
-        {
-            self.bytes[field.offset..field.offset + field.size]
-                .copy_from_slice(&u32::from(bytes[0]).to_ne_bytes());
-            return Ok(self);
-        }
-        if self.portable
-            && field.unsigned
-            && field.size == size_of::<u32>()
-            && bytes.len() == size_of::<u64>()
-        {
-            let value = u64::from_ne_bytes(bytes.try_into().expect("64-bit argument"));
-            let value = u32::try_from(value).map_err(|_| {
-                format!(
-                    "{} argument {name} exceeds the GPU's 32-bit index range",
-                    self.layout.name
-                )
-            })?;
-            self.bytes[field.offset..field.offset + field.size]
-                .copy_from_slice(&value.to_ne_bytes());
-            return Ok(self);
-        }
-        if field.size != bytes.len() {
-            return Err(format!(
-                "{} argument {name} requires {} bytes, received {}",
-                self.layout.name,
-                field.size,
-                bytes.len()
-            ));
-        }
-        self.bytes[field.offset..field.offset + field.size].copy_from_slice(bytes);
+            .ok_or_else(|| format!("Unknown {} argument {name}", self.kernel.name))?;
+        field.write(self.kernel.name, &mut self.uniform_bytes, bytes)?;
         Ok(self)
     }
+
+    pub fn set_val<T: Copy>(&mut self, name: &str, value: T) -> Result<&mut Self, String> {
+        self.set(name, pod_bytes(std::slice::from_ref(&value)))
+    }
+
     pub fn set_matrix3(
         &mut self,
         name: &str,
         matrix: shrimply_render_core::math::Mat3,
     ) -> Result<&mut Self, String> {
-        for (axis, column) in [
-            ("x_axis", matrix.x_axis),
-            ("y_axis", matrix.y_axis),
-            ("z_axis", matrix.z_axis),
-        ] {
-            let field_name = format!("{name}.{axis}");
-            let length = self
-                .layout
-                .fields
-                .iter()
-                .find(|f| f.name == field_name)
-                .ok_or_else(|| format!("Missing Vulkan matrix argument {field_name}"))?
-                .size;
-            let bytes = column.extend(0.0).to_array().map(f32::to_ne_bytes);
-            self.set(&field_name, &bytes.as_flattened()[..length])?;
-        }
-        Ok(self)
+        self.set(
+            name,
+            matrix.to_cols_array().map(f32::to_ne_bytes).as_flattened(),
+        )
     }
 }

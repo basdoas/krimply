@@ -1,141 +1,115 @@
-use hashbrown::HashSet;
+#[cfg(feature = "dsp")]
+use shrimply_property_model::Time;
 
-use serde::{Deserialize, Serialize};
-use shrimply_property_model::{
-    modifier_model::{KeyframeSpan, ModifierModel},
-    timeline_value::TimelineValue,
-};
-use uuid::Uuid;
-
+#[cfg(feature = "dsp")]
+use crate::dsp::AudioDsp;
 use crate::{
     BitcrusherModifier, CacheModifier, ChorusModifier, CloseUpModifier, CompressorModifier,
     DenoiseModifier, DistortionModifier, EchoModifier, EqualizerModifier, FilterModifier,
-    GainModifier, LimiterModifier, NoiseGateModifier, PanModifier, PitchModifier, ReverbModifier,
-    StereoWidthModifier, TremoloModifier, VoiceChangeModifier, VoiceColorModifier,
+    GainModifier, LimiterModifier, LoudnessNormalizeModifier, NoiseGateModifier, PanModifier,
+    ParametricEqModifier, PitchModifier, ReverbModifier, StereoWidthModifier, TremoloModifier,
+    VoiceChangeModifier, VoiceColorModifier,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "config", rename_all = "snake_case")]
-pub enum AudioModifierEffect {
-    Cache(CacheModifier),
-    Gain(GainModifier),
-    Pan(PanModifier),
-    Pitch(Box<PitchModifier>),
-    Denoise(Box<DenoiseModifier>),
-    Equalizer(Box<EqualizerModifier>),
-    Filter(Box<FilterModifier>),
-    NoiseGate(Box<NoiseGateModifier>),
-    StereoWidth(StereoWidthModifier),
-    Tremolo(Box<TremoloModifier>),
-    Bitcrusher(Box<BitcrusherModifier>),
-    Chorus(Box<ChorusModifier>),
-    Compressor(Box<CompressorModifier>),
-    Limiter(Box<LimiterModifier>),
-    Reverb(Box<ReverbModifier>),
-    CloseUp(Box<CloseUpModifier>),
-    VoiceColor(Box<VoiceColorModifier>),
-    Echo(Box<EchoModifier>),
-    Distortion(Box<DistortionModifier>),
-    VoiceChange(Box<VoiceChangeModifier>),
+macro_rules! define_audio_effects {
+    ($($name:ident($ty:ty) => $label:literal,)+) => {
+        shrimply_property_model::define_modifier_enum! {
+            #[serde(tag = "kind", content = "config", rename_all = "snake_case")]
+            pub enum AudioModifierEffect {
+                $($name($ty),)+
+            }
+        }
+
+        impl AudioModifierEffect {
+            pub fn profiling_label(&self) -> &'static str {
+                if let Self::Denoise(v) = self {
+                    return match v.engine {
+                        crate::DenoiseEngine::Rnnoise => "Audio effect / RNNoise",
+                        crate::DenoiseEngine::DeepFilterNet => "Audio effect / DeepFilterNet",
+                    };
+                }
+                match self {
+                    $(Self::$name(_) => $label,)+
+                }
+            }
+        }
+
+        #[cfg(feature = "dsp")]
+        pub struct BuiltinDspState(BuiltinDspStateInner);
+
+        #[cfg(feature = "dsp")]
+        enum BuiltinDspStateInner {
+            Stateless,
+            $($name(<$ty as AudioDsp>::State),)+
+        }
+
+        #[cfg(feature = "dsp")]
+        impl BuiltinDspState {
+            pub const fn stateless() -> Self {
+                Self(BuiltinDspStateInner::Stateless)
+            }
+
+            pub fn new(effect: &AudioModifierEffect, sr: u32) -> Self {
+                Self(match effect {
+                    $(AudioModifierEffect::$name(v) => BuiltinDspStateInner::$name(v.init_dsp(sr)),)+
+                })
+            }
+
+            pub fn warmup_frames(&self, sr: u32) -> usize {
+                match &self.0 {
+                    BuiltinDspStateInner::Stateless => 0,
+                    $(BuiltinDspStateInner::$name(s) => <$ty as AudioDsp>::warmup_frames(s, sr),)+
+                }
+            }
+
+            pub fn latency_frames(&self) -> usize {
+                match &self.0 {
+                    BuiltinDspStateInner::Stateless => 0,
+                    $(BuiltinDspStateInner::$name(s) => <$ty as AudioDsp>::latency_frames(s),)+
+                }
+            }
+
+            pub fn process(
+                &mut self,
+                effect: &AudioModifierEffect,
+                samples: &mut [f32],
+                start: Time,
+                sr: u32,
+            ) -> Result<(), String> {
+                match (effect, &mut self.0) {
+                    (_, BuiltinDspStateInner::Stateless) => {}
+                    $((AudioModifierEffect::$name(v), BuiltinDspStateInner::$name(s)) => {
+                        v.process_dsp(s, samples, start, sr);
+                    })+
+                    _ => return Err("audio modifier processor state mismatch".to_string()),
+                }
+                Ok(())
+            }
+        }
+    };
 }
 
-impl AudioModifierEffect {
-    pub const CATALOG: &[fn() -> Self] = &[
-        || Self::Cache(Default::default()),
-        || Self::Gain(Default::default()),
-        || Self::Pan(Default::default()),
-        || Self::Pitch(Default::default()),
-        || Self::Denoise(Default::default()),
-        || Self::Equalizer(Default::default()),
-        || Self::Filter(Default::default()),
-        || Self::NoiseGate(Default::default()),
-        || Self::StereoWidth(Default::default()),
-        || Self::Tremolo(Default::default()),
-        || Self::Bitcrusher(Default::default()),
-        || Self::Chorus(Default::default()),
-        || Self::Compressor(Default::default()),
-        || Self::Limiter(Default::default()),
-        || Self::Reverb(Default::default()),
-        || Self::CloseUp(Default::default()),
-        || Self::VoiceColor(Default::default()),
-        || Self::Echo(Default::default()),
-        || Self::Distortion(Default::default()),
-        || Self::VoiceChange(Default::default()),
-    ];
-
-    fn model(&self) -> &dyn ModifierModel {
-        match self {
-            Self::Cache(value) => value,
-            Self::Gain(value) => value,
-            Self::Pan(value) => value,
-            Self::Pitch(value) => value.as_ref(),
-            Self::Denoise(value) => value.as_ref(),
-            Self::Equalizer(value) => value.as_ref(),
-            Self::Filter(value) => value.as_ref(),
-            Self::NoiseGate(value) => value.as_ref(),
-            Self::StereoWidth(value) => value,
-            Self::Tremolo(value) => value.as_ref(),
-            Self::Bitcrusher(value) => value.as_ref(),
-            Self::Chorus(value) => value.as_ref(),
-            Self::Compressor(value) => value.as_ref(),
-            Self::Limiter(value) => value.as_ref(),
-            Self::Reverb(value) => value.as_ref(),
-            Self::CloseUp(value) => value.as_ref(),
-            Self::VoiceColor(value) => value.as_ref(),
-            Self::Echo(value) => value.as_ref(),
-            Self::Distortion(value) => value.as_ref(),
-            Self::VoiceChange(value) => value.as_ref(),
-        }
-    }
-
-    fn model_mut(&mut self) -> &mut dyn ModifierModel {
-        match self {
-            Self::Cache(value) => value,
-            Self::Gain(value) => value,
-            Self::Pan(value) => value,
-            Self::Pitch(value) => value.as_mut(),
-            Self::Denoise(value) => value.as_mut(),
-            Self::Equalizer(value) => value.as_mut(),
-            Self::Filter(value) => value.as_mut(),
-            Self::NoiseGate(value) => value.as_mut(),
-            Self::StereoWidth(value) => value,
-            Self::Tremolo(value) => value.as_mut(),
-            Self::Bitcrusher(value) => value.as_mut(),
-            Self::Chorus(value) => value.as_mut(),
-            Self::Compressor(value) => value.as_mut(),
-            Self::Limiter(value) => value.as_mut(),
-            Self::Reverb(value) => value.as_mut(),
-            Self::CloseUp(value) => value.as_mut(),
-            Self::VoiceColor(value) => value.as_mut(),
-            Self::Echo(value) => value.as_mut(),
-            Self::Distortion(value) => value.as_mut(),
-            Self::VoiceChange(value) => value.as_mut(),
-        }
-    }
-}
-
-impl ModifierModel for AudioModifierEffect {
-    fn display_name(&self) -> &'static str {
-        self.model().display_name()
-    }
-
-    fn keywords(&self) -> &'static [&'static str] {
-        self.model().keywords()
-    }
-
-    fn ensure_ids(&mut self, seen: &mut HashSet<Uuid>) {
-        self.model_mut().ensure_ids(seen)
-    }
-
-    fn keyframe_span(&self) -> KeyframeSpan {
-        self.model().keyframe_span()
-    }
-
-    fn number(&self, id: Uuid) -> Option<&TimelineValue<f32>> {
-        self.model().number(id)
-    }
-
-    fn number_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<f32>> {
-        self.model_mut().number_mut(id)
-    }
+define_audio_effects! {
+    Cache(CacheModifier) => "Audio effect / Cache",
+    Gain(GainModifier) => "Audio effect / Gain",
+    Pan(PanModifier) => "Audio effect / Pan",
+    Pitch(Box<PitchModifier>) => "Audio effect / Pitch",
+    Denoise(Box<DenoiseModifier>) => "Audio effect / Denoise",
+    Equalizer(Box<EqualizerModifier>) => "Audio effect / Equalizer",
+    ParametricEq(Box<ParametricEqModifier>) => "Audio effect / Parametric EQ",
+    LoudnessNormalize(Box<LoudnessNormalizeModifier>) => "Audio effect / Loudness normalize",
+    Filter(Box<FilterModifier>) => "Audio effect / Filter",
+    NoiseGate(Box<NoiseGateModifier>) => "Audio effect / Noise gate",
+    StereoWidth(StereoWidthModifier) => "Audio effect / Stereo width",
+    Tremolo(Box<TremoloModifier>) => "Audio effect / Tremolo",
+    Bitcrusher(Box<BitcrusherModifier>) => "Audio effect / Bitcrusher",
+    Chorus(Box<ChorusModifier>) => "Audio effect / Chorus",
+    Compressor(Box<CompressorModifier>) => "Audio effect / Compressor",
+    Limiter(Box<LimiterModifier>) => "Audio effect / Limiter",
+    Reverb(Box<ReverbModifier>) => "Audio effect / Reverb",
+    CloseUp(Box<CloseUpModifier>) => "Audio effect / Close up",
+    VoiceColor(Box<VoiceColorModifier>) => "Audio effect / Phone mic",
+    Echo(Box<EchoModifier>) => "Audio effect / Echo",
+    Distortion(Box<DistortionModifier>) => "Audio effect / Distortion",
+    VoiceChange(Box<VoiceChangeModifier>) => "Audio effect / Pneuma voice change",
 }

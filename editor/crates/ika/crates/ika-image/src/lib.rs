@@ -6,6 +6,13 @@ pub use raster::{PixelData, Raster, RgbProfile};
 #[cfg(feature = "codecs")]
 pub mod codecs;
 
+pub(crate) fn rgba_len([width, height]: [u32; 2]) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+        .filter(|&len| len > 0)
+}
+
 /// Inspect a PNG header without decoding image pixels.
 pub fn is_animated_png(input: impl std::io::BufRead + std::io::Seek) -> bool {
     let mut decoder = png::Decoder::new(input);
@@ -36,26 +43,29 @@ pub fn decode_png(bytes: &[u8], max_pixels: usize) -> Result<Raster, String> {
     let frame = reader
         .next_frame(&mut rows)
         .map_err(|error| error.to_string())?;
-    let mut rgba = Vec::with_capacity(frame.width as usize * frame.height as usize * 4);
-    for pixel in rows[..frame.buffer_size()].chunks_exact(frame.color_type.samples()) {
-        let value = match pixel {
-            [r, g, b, a] => [*r, *g, *b, *a],
-            [r, g, b] => [*r, *g, *b, 255],
-            [gray, a] => [*gray, *gray, *gray, *a],
-            [gray] => [*gray, *gray, *gray, 255],
-            _ => return Err("unsupported PNG channel layout".into()),
-        };
-        rgba.extend_from_slice(&value);
-    }
+    let used = frame.buffer_size();
+    let rgba = if frame.color_type == png::ColorType::Rgba {
+        rows.truncate(used);
+        rows
+    } else {
+        let mut rgba = Vec::with_capacity(frame.width as usize * frame.height as usize * 4);
+        for pixel in rows[..used].chunks_exact(frame.color_type.samples()) {
+            let value = match pixel {
+                [r, g, b] => [*r, *g, *b, 255],
+                [gray, a] => [*gray, *gray, *gray, *a],
+                [gray] => [*gray, *gray, *gray, 255],
+                _ => return Err("unsupported PNG channel layout".into()),
+            };
+            rgba.extend_from_slice(&value);
+        }
+        rgba
+    };
     Raster::from_rgba8([frame.width, frame.height], rgba)
 }
 
 /// Encode tightly packed straight-alpha RGBA pixels as an 8-bit PNG.
 pub fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String> {
-    let bytes = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|size| size.checked_mul(4));
-    if width == 0 || height == 0 || bytes != Some(pixels.len()) {
+    if rgba_len([width, height]) != Some(pixels.len()) {
         return Err("invalid RGBA frame dimensions or length".into());
     }
 
@@ -69,3 +79,8 @@ pub fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, Str
     writer.finish().map_err(error)?;
     Ok(png)
 }
+
+pub const RASTER_EXTENSIONS: &[&str] = &[
+    "png", "avif", "bmp", "cur", "dds", "exr", "ff", "gif", "hdr", "heic", "heif", "hif", "ico",
+    "jfif", "jpeg", "jpg", "jxl", "pam", "pbm", "pgm", "pnm", "ppm", "tga", "tif", "tiff", "webp",
+];

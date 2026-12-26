@@ -1,27 +1,310 @@
-use super::{Accent, Choice, Command, Dialog, Input, Page};
+use super::{Choice, Command, Dialog, NumberTarget, Page};
 use panko::Color;
-use serde_json::{Value, json};
-use shrimply_editor_state::preferences::PreferencePage;
+use shrimply_editor_state::preferences::{
+    PreferencePage,
+    remote::{
+        ActionTarget, ControlKind, CopilotLogin, FormTarget, SettingsAction, SettingsCommand,
+        SettingsDocument, SettingsRow,
+    },
+};
+
+pub struct Category {
+    pub page: Page,
+    pub id: String,
+    pub label: String,
+    pub icon: String,
+    pub color: Color,
+}
+
+#[derive(Default)]
+pub(crate) struct HistoryGraph {
+    pub scroll: nori_ui::VirtualList,
+    pub lanes: Vec<HistoryLane>,
+    pub rows: Vec<HistoryRow>,
+    pub columns: usize,
+    pub references: Vec<HistoryRef>,
+    pub reveal: bool,
+    pub subject: String,
+    pub metadata: String,
+    pub description: String,
+    pub buttons: Vec<(usize, &'static str)>,
+    pub status: String,
+    pub changes: Vec<HistoryChange>,
+}
+
+pub(crate) type HistoryChange = (String, Option<String>, Option<String>);
+
+pub(crate) enum HistoryRef {
+    Heading(String),
+    Link { choice: usize, icon: &'static str },
+}
+
+pub(crate) struct HistoryLane {
+    pub column: usize,
+    pub head: u64,
+    pub fork: Option<u64>,
+}
+
+pub(crate) struct HistoryRow {
+    pub revision: u64,
+    pub lane: usize,
+    pub choice: usize,
+    pub toggle: Option<usize>,
+    pub subject: String,
+    pub subtitle: String,
+    pub branch: Option<String>,
+    pub checkpoint: Option<String>,
+    pub more: bool,
+}
+
+pub struct PageLayout {
+    pub width: f32,
+    pub text: nori_ui::canvas::TextEnvironment,
+    pub appearance: crate::app::Appearance,
+    pub groups: Vec<Vec<std::ops::Range<f32>>>,
+}
 
 pub struct Panel {
-    pub category: PreferencePage,
+    pub layout: Option<PageLayout>,
+    pub category: Page,
+    pub pages: Vec<Category>,
+    pub(in crate::app) properties: Option<Box<super::properties::Properties>>,
+    pub fields: Vec<crate::app::TextField>,
     pub groups: Vec<Group>,
     pub server_config: bool,
+    pub header_action: Option<usize>,
 }
 
 pub struct Group {
+    // The panel and choices are replaced together when the document changes.
+    pub layer: Option<nori_ui::Layer<crate::app::Action, (crate::app::Appearance, Option<u64>)>>,
+    pub header: Option<(usize, String)>,
     pub title: String,
     pub rows: Vec<Row>,
 }
 
-pub struct Row {
-    pub title: String,
-    pub subtitle: String,
-    pub controls: Vec<RowControl>,
+impl Panel {
+    pub(in crate::app) fn standalone(category: Page) -> Self {
+        Self {
+            category,
+            pages: Vec::new(),
+            properties: None,
+            fields: Vec::new(),
+            groups: Vec::new(),
+            layout: None,
+            server_config: false,
+            header_action: None,
+        }
+    }
+
+    pub fn choices(&self) -> Vec<Choice> {
+        if self.pages.is_empty() {
+            return Vec::new();
+        }
+        let mut choices = self
+            .pages
+            .iter()
+            .map(|p| {
+                Choice::new(&p.label, Command::Settings(p.page)).selected(self.category == p.page)
+            })
+            .collect::<Vec<_>>();
+        choices.push(Choice::new(
+            self.search_label(),
+            Command::Settings(Page::Search),
+        ));
+        choices
+    }
+
+    pub(in crate::app) fn same_page(&self, other: &Self) -> bool {
+        self.category == other.category && self.server_config == other.server_config
+    }
+
+    fn labels(&self) -> (&'static str, &'static str) {
+        if matches!(self.category, Page::Shortcuts(_)) {
+            ("Shortcuts", "Search shortcuts")
+        } else if self.properties.as_ref().is_some_and(|p| p.is_project()) {
+            ("Project", "Search Project Settings")
+        } else if self.properties.is_some() {
+            ("Properties", "Search Properties")
+        } else {
+            ("Settings", "Search Settings")
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        self.labels().0
+    }
+
+    pub fn search_label(&self) -> &'static str {
+        self.labels().1
+    }
+}
+
+impl Group {
+    pub fn new(title: impl Into<String>, rows: Vec<Row>) -> Self {
+        Self {
+            layer: None,
+            header: None,
+            title: title.into(),
+            rows,
+        }
+    }
+
+    pub fn rows(rows: Vec<Row>) -> Self {
+        Self::new(String::new(), rows)
+    }
+
+    pub fn radios(&self) -> impl DoubleEndedIterator<Item = usize> + Clone {
+        self.rows.iter().filter_map(|row| match row {
+            Row::Item {
+                selection: Some((index, true)),
+                ..
+            } => Some(*index),
+            _ => None,
+        })
+    }
+}
+
+pub enum Row {
+    Fields {
+        cells: Vec<(usize, String)>,
+        remove: usize,
+    },
+    Dimensions {
+        title: String,
+        lock: usize,
+        edits: [usize; 2],
+        property: std::rc::Rc<crate::app::Property>,
+        split: nori_ui::layout::FormRow,
+    },
+    Entry {
+        title: String,
+        field: usize,
+        add: String,
+        pills: Vec<(usize, nori_ui::canvas::Rect)>,
+        height: f32,
+    },
+    Detail {
+        label: String,
+        field: usize,
+        folder: Option<usize>,
+        layout: nori_ui::PropertyLayout,
+    },
+    Artwork(ika::gpu::canvas::Bitmap),
+    Footer(usize),
+    Add(usize),
+    Item {
+        title: String,
+        subtitle: String,
+        prefix: String,
+        suffix: String,
+        selection: Option<(usize, bool)>,
+        menu: Option<usize>,
+    },
+    Loading(String),
+    Spin {
+        title: String,
+        subtitle: String,
+        edit: usize,
+        steps: [usize; 2],
+    },
+    Setting {
+        title: String,
+        subtitle: String,
+        controls: Vec<RowControl>,
+    },
+}
+
+impl Row {
+    pub(in crate::app) fn combo(
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        choice: usize,
+    ) -> Self {
+        Self::Setting {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            controls: vec![RowControl::Button {
+                choice,
+                icon: String::new(),
+                swatch: None,
+            }],
+        }
+    }
+
+    pub(in crate::app) fn toggle(
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        choice: usize,
+        checked: bool,
+    ) -> Self {
+        Self::Setting {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            controls: vec![RowControl::Toggle { choice, checked }],
+        }
+    }
+
+    pub(in crate::app) fn entry(title: impl Into<String>, field: usize) -> Self {
+        Self::Entry {
+            title: title.into(),
+            field,
+            add: String::new(),
+            pills: Vec::new(),
+            height: 0.,
+        }
+    }
+
+    pub(in crate::app) fn spin(
+        choices: &mut Vec<Choice>,
+        title: &str,
+        subtitle: &str,
+        key: Option<&str>,
+        enabled: bool,
+        config: shrimply_components_nori::number::NumberConfig,
+        target: NumberTarget,
+    ) -> Self {
+        use shrimply_components_nori::number::{accepted_value, format_value};
+        let value = config.fallback;
+        let edit = choices.len();
+        let steps = [(-1, "Decrease", "decrease"), (1, "Increase", "increase")].map(
+            |(sign, label, suffix)| {
+                let next = accepted_value(
+                    &config,
+                    value + config.drag_step * panko_core::fraction_from_integer(sign),
+                );
+                let mut choice =
+                    Choice::new(format!("{label} {title}"), target.command(next.to_string()))
+                        .enabled(enabled && value != next);
+                if let Some(key) = key {
+                    choice = choice.selector(format!("{key}.{suffix}"));
+                }
+                choice
+            },
+        );
+        let choice = Choice::new(
+            title,
+            Command::Spin(format_value(&config, value), config, target),
+        )
+        .enabled(enabled)
+        .maybe_selector(key);
+        choices.push(choice);
+        choices.extend(steps);
+        Self::Spin {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            edit,
+            steps: [edit + 1, edit + 2],
+        }
+    }
 }
 
 pub enum RowControl {
     Value(String),
+    Font {
+        choice: usize,
+        google: bool,
+    },
     Button {
         choice: usize,
         icon: String,
@@ -33,291 +316,302 @@ pub enum RowControl {
     },
 }
 
-pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value[key].as_str().unwrap_or_default()
-}
-
-pub fn items(value: &Value) -> &[Value] {
-    value.as_array().map_or(&[], Vec::as_slice)
-}
-
-pub fn dialog(category: PreferencePage, document: &Value) -> Dialog {
-    let config = &document["server_config"];
-    let server_config = config.is_object();
-    let page = items(&document["controls"])
+pub(in crate::app) fn panel_dialog(category: Page, document: &SettingsDocument) -> Dialog {
+    let server_config = document.server_config.is_some();
+    let pages: Vec<_> = match category {
+        Page::Category(_) => PreferencePage::ALL
+            .into_iter()
+            .map(|page| Category {
+                page: Page::Category(page),
+                id: format!("preferences:{}", page.id()),
+                label: page.title().into(),
+                icon: page.icon().into(),
+                color: page.color(),
+            })
+            .collect(),
+        Page::Shortcuts(_) => {
+            use crate::app::shortcuts::Scope;
+            document
+                .pages
+                .iter()
+                .map(|page| {
+                    let key = page
+                        .id
+                        .strip_prefix("shortcuts:")
+                        .expect("shortcut page id");
+                    let key = std::iter::once("all")
+                        .chain(Scope::ALL.map(Scope::id))
+                        .find(|&id| id == key)
+                        .expect("shortcut scope");
+                    Category {
+                        page: Page::Shortcuts(key),
+                        id: page.id.clone(),
+                        label: page.label.clone(),
+                        icon: match page.icon.as_str() {
+                            "keys-symbolic" => "input-keyboard-symbolic",
+                            name => name,
+                        }
+                        .into(),
+                        color: page.color,
+                    }
+                })
+                .collect()
+        }
+        _ => unreachable!("category document"),
+    };
+    let current = pages
         .iter()
-        .find(|page| text(page, "id").strip_prefix("preferences:") == Some(category.id()));
-    let groups = if server_config {
-        items(&config["controls"])
+        .find(|p| p.page == category)
+        .expect("selected category");
+    let source_groups = if let Some(config) = &document.server_config {
+        config.groups.as_slice()
     } else {
-        page.map_or(&[][..], |page| items(&page["controls"]))
+        document
+            .pages
+            .iter()
+            .find(|p| p.id == current.id)
+            .map_or(&[][..], |p| p.groups.as_slice())
     };
-    let title = if server_config {
-        text(config, "title")
-    } else {
-        category.title()
+    let title = document
+        .server_config
+        .as_ref()
+        .map_or_else(|| current.label.clone(), |config| config.title.clone());
+    let current_id = current.id.clone();
+    let mut panel = Panel {
+        pages: if server_config { Vec::new() } else { pages },
+        server_config,
+        ..Panel::standalone(category)
     };
-    let mut choices = PreferencePage::ALL
-        .into_iter()
-        .map(|page| Choice {
-            selected: page == category,
-            ..Choice::new(page.title(), Command::Settings(Page::Category(page)))
-        })
-        .collect::<Vec<_>>();
-    choices.push(Choice::new(
-        "Search Settings",
-        Command::Settings(Page::Search),
-    ));
-
-    let mut groups = groups
+    let mut choices = panel.choices();
+    let mut groups: Vec<_> = source_groups
         .iter()
         .filter_map(|group| {
             let mut rows = Vec::new();
-            for control in items(&group["controls"]) {
-                rows.extend(rows_for(control, &mut choices));
+            for row in &group.rows {
+                rows.extend(rows_for(row, &mut choices));
             }
-            if group["header_action"].is_object() {
-                let action = &group["header_action"];
-                rows.push(Row {
-                    title: text(action, "label").into(),
-                    subtitle: String::new(),
-                    controls: vec![action_button(&mut choices, action, "go-next-symbolic")],
-                });
+            if group.id == "settings:copilot"
+                && let Some(login) = &document.copilot_login
+                && let Some(row) = copilot_prompt(login)
+            {
+                rows.extend(rows_for(&row, &mut choices));
             }
-            (!rows.is_empty()).then(|| Group {
-                title: text(group, "label").into(),
+            let header = group.header_action.as_ref().map(|action| {
+                (
+                    action_choice(action).push_to(&mut choices),
+                    action.icon.clone(),
+                )
+            });
+            (!rows.is_empty() || header.is_some()).then(|| Group {
+                layer: None,
+                header,
+                title: group.label.clone(),
                 rows,
             })
         })
-        .collect::<Vec<_>>();
-    if category == PreferencePage::Appearance && !server_config {
-        groups.push(Group {
-            title: "Interface".into(),
-            rows: [
+        .collect();
+    if let Some(header) = &document.header_action
+        && header.category.as_deref().is_none_or(|id| id == current_id)
+    {
+        panel.header_action = Some(action_choice(&header.action).push_to(&mut choices));
+    }
+    if category == Page::Category(PreferencePage::Appearance) && !server_config {
+        groups.push(Group::new(
+            "Interface",
+            [
                 ("Window Style", Command::Settings(Page::Theme)),
                 ("Color Scheme", Command::Settings(Page::ColorScheme)),
-                ("Primary Color", Command::ThemeColor(Accent::Primary)),
-                (
-                    "Material Palette Seed",
-                    Command::ThemeColor(Accent::MaterialSeed),
-                ),
+                ("Theme Color", Command::ThemeColor),
             ]
             .into_iter()
-            .map(|(title, command)| Row {
-                title: title.into(),
-                subtitle: String::new(),
-                controls: vec![push_button(
-                    &mut choices,
-                    Choice::new(title, command),
-                    "go-next-symbolic",
-                    None,
-                )],
+            .map(|(title, command)| {
+                Row::combo(title, "", Choice::new(title, command).push_to(&mut choices))
             })
             .collect(),
-        });
+        ));
     }
     let mut dialog = Dialog::new(title, choices);
-    dialog.panel = Some(Panel {
-        category,
-        groups,
-        server_config,
-    });
+    panel.groups = groups;
+    dialog.panel = Some(panel);
     dialog
 }
 
-fn rows_for(control: &Value, choices: &mut Vec<Choice>) -> Vec<Row> {
-    let title = text(control, "label");
-    let subtitle = text(control, "subtitle");
-    let enabled = control["enabled"] != false;
-    let display = text(control, "display");
-    let command = &control["command"];
-    let key = command["key"]
-        .as_str()
-        .or_else(|| control["editor"]["command"]["key"].as_str());
+fn copilot_prompt(login: &CopilotLogin) -> Option<SettingsRow> {
+    let (label, subtitle, actions) = if let Some(notice) = &login.notice {
+        let mut actions = notice.choices.clone();
+        actions.push(SettingsAction::command(
+            &notice.close_label,
+            notice.close_command.clone(),
+        ));
+        (notice.body.clone(), String::new(), actions)
+    } else {
+        let code = login.code.as_deref()?;
+        let mut actions = vec![SettingsAction::command(
+            &login.copy_label,
+            SettingsCommand::CopyCode(code.to_owned()),
+        )];
+        if let Some(url) = &login.browser_link {
+            actions.push(SettingsAction::command(
+                &login.browser_label,
+                SettingsCommand::OpenBrowserLink(url.clone()),
+            ));
+        }
+        (code.to_owned(), login.instruction.clone(), actions)
+    };
+    Some(SettingsRow::actions(label, subtitle, actions))
+}
+
+fn rows_for(row: &SettingsRow, choices: &mut Vec<Choice>) -> Vec<Row> {
     let setting = |label: &str, command| {
-        let choice = Choice::new(label, command).enabled(enabled);
-        if let Some(key) = key {
-            choice.selector(key)
-        } else {
-            choice
-        }
+        Choice::new(label, command)
+            .enabled(row.enabled)
+            .maybe_selector(row.selector.as_deref())
     };
-    let controls = match text(control, "widget") {
-        "settings_list" => {
-            let mut rows =
-                items(&control["rows"])
-                    .iter()
-                    .map(|item| {
-                        let label = text(item, "label");
-                        let select = &item["select"];
-                        let mut actions = Vec::new();
-                        if select.is_object() {
-                            let choice = choices.len();
-                            let checked = item["selected"] == true;
-                            let mut command = select.clone();
-                            if control["selection"] == "checkbox" {
-                                command["value"] = json!(!checked);
-                            }
-                            choices.push(
-                                Choice::new(label, Command::SettingsApply(command))
-                                    .enabled(item["enabled"] != false),
-                            );
-                            actions.push(RowControl::Toggle { choice, checked });
-                        }
-                        for action in [&item["details"], &item["remove"]] {
-                            if action["choices"].is_array() {
-                                actions.extend(items(&action["choices"]).iter().map(|action| {
-                                    action_button(choices, action, "go-next-symbolic")
-                                }));
-                            } else if action.is_object() {
-                                actions.push(action_button(choices, action, "go-next-symbolic"));
-                            }
-                        }
-                        Row {
-                            title: label.into(),
-                            subtitle: text(item, "subtitle").into(),
-                            controls: actions,
-                        }
-                    })
-                    .collect::<Vec<_>>();
-            let add = &control["add"];
-            if add.is_object() {
-                rows.push(Row {
-                    title: text(add, "label").into(),
-                    subtitle: String::new(),
-                    controls: vec![action_button(choices, add, "list-add-symbolic")],
-                });
-            }
-            return rows;
-        }
-        "toggle" => {
-            let choice = choices.len();
-            let checked = control["selected"] == true;
-            choices.push(Choice {
-                selected: checked,
-                ..setting(title, Command::SettingsApply(command.clone()))
-            });
-            vec![RowControl::Toggle { choice, checked }]
-        }
-        "choice" => vec![push_button(
-            choices,
-            setting(
-                display,
-                Command::SettingsChoices(title.into(), control["choices"].clone()),
-            ),
-            "pan-down-symbolic",
-            None,
-        )],
-        "editor" if control["number"].is_object() => {
-            let number = &control["number"];
-            let read = |key| number[key].as_i64().expect("shared numeric setting");
-            let value = read("value");
-            let step = read("step");
-            let scale = read("scale");
-            let step_button =
-                |choices: &mut Vec<Choice>, delta: i64, label: &str, icon: &str, suffix: &str| {
-                    let next = (value + delta).clamp(read("minimum"), read("maximum"));
-                    let mut request = control["editor"]["command"].clone();
-                    request["values"] = json!([panko_core::fraction_new(next, scale).to_string()]);
-                    let mut choice =
-                        Choice::new(format!("{label} {title}"), Command::SettingsApply(request))
-                            .enabled(enabled && value != next);
-                    if let Some(key) = key {
-                        choice = choice.selector(format!("{key}.{suffix}"));
+    let controls = match &row.kind {
+        ControlKind::List {
+            kind,
+            radio,
+            actions_label,
+            rows,
+            add,
+        } => {
+            let mut built: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let selection = item.select.as_ref().map(|cmd| {
+                        let choice = Choice::new(&item.label, Command::SettingsApply(cmd.clone()))
+                            .selected(item.selected)
+                            .selector(format!("{kind}.{index}.select"))
+                            .enabled(item.enabled)
+                            .push_to(choices);
+                        (choice, *radio)
+                    });
+                    let menu = (!item.actions.is_empty()).then(|| {
+                        let items = item.actions.iter().map(action_choice).collect();
+                        Choice::new(actions_label, Command::Options(items))
+                            .selector(format!("{kind}.{index}.menu"))
+                            .push_to(choices)
+                    });
+                    Row::Item {
+                        title: item.label.clone(),
+                        subtitle: item.subtitle.clone(),
+                        prefix: item.icon.clone(),
+                        suffix: item.suffix_icon.clone(),
+                        selection,
+                        menu,
                     }
-                    push_button(choices, choice, icon, None)
-                };
-            vec![
-                RowControl::Value(display.into()),
-                step_button(
-                    choices,
-                    -step,
-                    "Decrease",
-                    "list-remove-symbolic",
-                    "decrease",
-                ),
-                step_button(choices, step, "Increase", "list-add-symbolic", "increase"),
-            ]
+                })
+                .collect();
+            if let Some(add) = add {
+                built.push(Row::Add(action_choice(add).push_to(choices)));
+            }
+            return built;
         }
-        "editor" if control["color"].is_object() => {
-            let color: Color<u8> =
-                serde_json::from_value(control["color"].clone()).expect("shared settings color");
-            let value = format!(
-                "#{:02X}{:02X}{:02X}{:02X}",
-                color.r, color.g, color.b, color.a
-            );
-            let choice = setting(
-                &value,
-                Command::SettingsEditor(
-                    title.into(),
-                    value.clone(),
-                    control["editor"]["command"].clone(),
-                    Input::Color,
-                ),
-            );
-            vec![push_button(choices, choice, "", Some(color))]
+        ControlKind::Loading => return vec![Row::Loading(row.label.clone())],
+        ControlKind::Number { id, value, range } => {
+            use shrimply_components_nori::number::NumberConfig;
+            let scaled = |n| panko_core::fraction_new(n, range.scale);
+            let config = NumberConfig {
+                minimum: scaled(range.minimum),
+                maximum: scaled(range.maximum),
+                drag_step: scaled(range.step),
+                digits: match range.scale {
+                    1 => 0,
+                    10 => 1,
+                    _ => 2,
+                },
+                ..NumberConfig::new(scaled(*value))
+            };
+            return vec![Row::spin(
+                choices,
+                &row.label,
+                &row.subtitle,
+                Some(id.key()),
+                row.enabled,
+                config,
+                NumberTarget::Preference(*id),
+            )];
         }
-        "font" => vec![push_button(
+        ControlKind::Toggle { selected, command } => {
+            let choice = setting(&row.label, Command::SettingsApply(command.clone()))
+                .selected(*selected)
+                .push_to(choices);
+            return vec![Row::toggle(&row.label, &row.subtitle, choice, *selected)];
+        }
+        ControlKind::Choice {
+            display,
+            selected,
+            choices: options,
+        } => {
+            let items = options
+                .iter()
+                .enumerate()
+                .map(|(i, option)| action_choice(option).selected(*selected == Some(i)))
+                .collect();
+            let choice = setting(display, Command::Options(items)).push_to(choices);
+            return vec![Row::combo(&row.label, &row.subtitle, choice)];
+        }
+        ControlKind::Color { id, color } => vec![push_button(
+            choices,
+            setting(
+                &shrimply_components_nori::color::color_label(*color, true),
+                Command::EditColor(row.label.clone(), *color, *id),
+            ),
+            "",
+            Some(*color),
+        )],
+        ControlKind::Font { display, google } => {
+            let choice = Choice::new(display, Command::OpenFonts(display.clone(), *google))
+                .enabled(row.enabled)
+                .selector("default-text-font")
+                .push_to(choices);
+            vec![RowControl::Font {
+                choice,
+                google: *google,
+            }]
+        }
+        ControlKind::Shortcut { display, prompt } => vec![push_button(
             choices,
             setting(
                 display,
-                Command::SettingsEditor(
-                    title.into(),
-                    display.into(),
-                    Value::Null,
-                    Input::FontFamily,
-                ),
+                Command::SettingsForm(FormTarget::Shortcut(prompt.clone())),
             ),
-            "document-open-symbolic",
+            "",
             None,
         )],
-        "editor" | "button" => vec![action_button(choices, control, "go-next-symbolic")],
-        "action_row" => items(&control["actions"])
+        ControlKind::Actions(actions) => actions
             .iter()
-            .map(|item| action_button(choices, item, "go-next-symbolic"))
+            .map(|a| push_button(choices, action_choice(a), &a.icon, None))
             .collect(),
-        _ if !display.is_empty() => vec![RowControl::Value(display.into())],
-        _ => Vec::new(),
+        ControlKind::Text(display) if !display.is_empty() => {
+            vec![RowControl::Value(display.clone())]
+        }
+        ControlKind::Text(_) => Vec::new(),
     };
-    vec![Row {
-        title: title.into(),
-        subtitle: subtitle.into(),
+    vec![Row::Setting {
+        title: row.label.clone(),
+        subtitle: row.subtitle.clone(),
         controls,
     }]
 }
 
-fn action_button(choices: &mut Vec<Choice>, action: &Value, fallback: &str) -> RowControl {
-    let label = text(action, "label");
-    let editor = &action["editor"];
-    let command = if editor.is_object() {
-        let title = text(editor, "title");
-        let field = &editor["fields"][0];
-        Command::SettingsEditor(
-            title.into(),
-            text(field, "value").into(),
-            editor["command"].clone(),
-            Input::Value,
-        )
-    } else if action["choices"].is_array() {
-        Command::SettingsChoices(label.into(), action["choices"].clone())
-    } else {
-        Command::SettingsApply(action["command"].clone())
+pub(super) fn action_choice(action: &SettingsAction) -> Choice {
+    let command = match &action.target {
+        ActionTarget::Command(command) => Command::SettingsApply(command.clone()),
+        ActionTarget::Form(form) => Command::SettingsForm(form.clone()),
     };
-    let choice = Choice::new(label, command).enabled(action["enabled"] != false);
-    let icon = action["icon"].as_str().unwrap_or(fallback);
-    push_button(choices, choice, icon, None)
+    Choice::new(&action.label, command).enabled(action.enabled)
 }
 
-fn push_button(
+pub(in crate::app) fn push_button(
     choices: &mut Vec<Choice>,
     choice: Choice,
     icon: &str,
     swatch: Option<Color<u8>>,
 ) -> RowControl {
-    let index = choices.len();
-    choices.push(choice);
     RowControl::Button {
-        choice: index,
+        choice: choice.push_to(choices),
         icon: icon.into(),
         swatch,
     }

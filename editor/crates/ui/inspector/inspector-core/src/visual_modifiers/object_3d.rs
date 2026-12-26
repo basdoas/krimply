@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use shrimply_scene_3d::{MAX_IOR, MIN_IOR, MIN_ROUGHNESS};
+use shrimply_scene_3d::{MAX_IOR, MIN_IOR, MIN_ROUGHNESS, PbrMaterial, Transform3d};
 use shrimply_visual_modifiers::{
     ModifierEffect,
     scene_3d::{Object3dModifier, Scene3dModifierEffect},
@@ -9,7 +9,46 @@ use shrimply_visual_modifiers::{
 use crate::{
     ControlKind, InspectorControl, InspectorControlAction, InspectorController, InspectorRuntime,
     InspectorSection, InspectorTarget, NumberSpec,
+    present::{DEG_SYM, POS_3D, SectionBuilder, UNIT, action_button, enum_text, fields, range},
 };
+
+pub(super) const NORMAL_MODES: &[(&str, &str)] = &[
+    ("smooth", "Phong"),
+    ("spherical", "SLERP"),
+    ("pn_triangle", "PN triangles"),
+    ("flat", "Flat"),
+];
+
+pub(super) fn add_transform_and_material(
+    b: &mut SectionBuilder,
+    transform: &Transform3d,
+    material: &PbrMaterial,
+    normals_commit: &'static str,
+) {
+    fields!(b, transform, "transform/";
+        vec3 position => "Position", POS_3D;
+        vec3 anchor => "Anchor", POS_3D;
+        vec3 rotation_degrees => "Rotation", DEG_SYM;
+        vec3_lock scale => "Scale", NumberSpec { minimum: 0.0, ..POS_3D };
+    );
+    fields!(b, material, "material/";
+        color base_color => "Base color";
+        f32 metallic => "Metallic", UNIT;
+        f32 roughness => "Roughness", range(f64::from(MIN_ROUGHNESS), 1.0, "");
+        f32 subsurface => "Subsurface", UNIT;
+        f32 clearcoat => "Clearcoat", UNIT;
+        f32 sheen => "Sheen", UNIT;
+        f32 transmission => "Transmission", UNIT;
+        f32 ior => "Index of refraction", range(f64::from(MIN_IOR), f64::from(MAX_IOR), "");
+    );
+    b.choice(
+        "material/normal_mode",
+        "Normals",
+        enum_text(material.normal_mode),
+        NORMAL_MODES,
+        normals_commit,
+    );
+}
 
 pub(super) fn presentation(
     value: &Object3dModifier,
@@ -17,167 +56,62 @@ pub(super) fn presentation(
     modifier_id: uuid::Uuid,
     runtime: InspectorRuntime,
 ) -> InspectorSection {
-    let base = format!("/modifiers/{index}/effect/effect/config");
-    let mut section = InspectorSection::default();
+    let mut b = SectionBuilder::new(format!("/modifiers/{index}/effect/effect/config"), runtime)
+        .commits(
+            "visual-modifier-value",
+            "edit-scene-3d-vec3",
+            "visual-modifier-color",
+        );
     let filename = value
         .file
         .as_deref()
-        .and_then(std::path::Path::file_name)
-        .map(|name| name.to_string_lossy().into_owned())
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    section.add(
-        InspectorControl::new(ControlKind::ReadOnly, format!("{base}/file"), "Model")
+    b.add(
+        InspectorControl::new(ControlKind::ReadOnly, b.path("file"), "Model")
             .value(&filename)
             .tooltip(filename),
     );
-    let mut select = InspectorControl::new(ControlKind::Action, format!("{base}/file/select"), "")
-        .value(if value.file.is_some() {
+    b.add(action_button(
+        b.path("file/select"),
+        "",
+        if value.file.is_some() {
             "Replace model"
         } else {
             "Select model"
-        })
-        .action(InspectorControlAction::SelectObject3dModel { modifier_id });
-    select.prefix_icon = "folder-open-symbolic".to_string();
-    section.add(select);
-    let mut clear = InspectorControl::new(ControlKind::Action, format!("{base}/file/clear"), "")
-        .value("Clear model")
-        .tooltip("Clear model")
-        .sensitive(value.file.is_some())
-        .action(InspectorControlAction::ClearObject3dModel { modifier_id });
-    clear.prefix_icon = "window-close-symbolic".to_string();
-    section.add(clear);
-    for (field, label, timeline, degrees) in [
-        ("position", "Position", &value.transform.position, false),
-        ("anchor", "Anchor", &value.transform.anchor, false),
-        (
-            "rotation_degrees",
-            "Rotation",
-            &value.transform.rotation_degrees,
-            true,
-        ),
-    ] {
-        section.add(
-            super::modifier_vector3_control(
-                format!("{base}/transform/{field}"),
-                label,
-                timeline,
-                runtime,
-                NumberSpec {
-                    drag_step: if degrees { 1.0 } else { 0.1 },
-                    digits: 2,
-                    unit: if degrees { "°" } else { "" },
-                    ..NumberSpec::default()
-                },
-                false,
-                false,
-            )
-            .live_commit("edit-scene-3d-vec3"),
-        );
-    }
-    section.add(
-        super::modifier_vector3_control(
-            format!("{base}/transform/scale"),
-            "Scale",
-            &value.transform.scale,
-            runtime,
-            NumberSpec {
-                minimum: 0.0,
-                drag_step: 0.1,
-                digits: 2,
-                ..NumberSpec::default()
-            },
-            true,
-            false,
-        )
-        .live_commit("edit-scene-3d-vec3"),
-    );
-    section.add(super::modifier_color_control(
-        format!("{base}/material/base_color"),
-        "Base color",
-        &value.material.base_color,
-        runtime,
+        },
+        "folder-open-symbolic",
+        InspectorControlAction::SelectObject3dModel { modifier_id },
     ));
-    for (field, label, timeline, minimum, maximum) in [
-        ("metallic", "Metallic", &value.material.metallic, 0.0, 1.0),
-        (
-            "roughness",
-            "Roughness",
-            &value.material.roughness,
-            f64::from(MIN_ROUGHNESS),
-            1.0,
-        ),
-        (
-            "subsurface",
-            "Subsurface",
-            &value.material.subsurface,
-            0.0,
-            1.0,
-        ),
-        (
-            "clearcoat",
-            "Clearcoat",
-            &value.material.clearcoat,
-            0.0,
-            1.0,
-        ),
-        ("sheen", "Sheen", &value.material.sheen, 0.0, 1.0),
-        (
-            "transmission",
-            "Transmission",
-            &value.material.transmission,
-            0.0,
-            1.0,
-        ),
-        (
-            "ior",
-            "Index of refraction",
-            &value.material.ior,
-            f64::from(MIN_IOR),
-            f64::from(MAX_IOR),
-        ),
-    ] {
-        section.add(super::modifier_scalar_control(
-            format!("{base}/material/{field}"),
-            label,
-            timeline,
-            runtime,
-            NumberSpec {
-                minimum,
-                maximum,
-                drag_step: 0.01,
-                ..NumberSpec::default()
-            },
-            false,
-        ));
-    }
-    section.add(
-        crate::selector::selector(
-            format!("{base}/material/normal_mode"),
-            "Normals",
-            super::enum_text(value.material.normal_mode),
-            [
-                ("smooth".to_string(), "Phong".to_string()),
-                ("spherical".to_string(), "SLERP".to_string()),
-                ("pn_triangle".to_string(), "PN triangles".to_string()),
-                ("flat".to_string(), "Flat".to_string()),
-            ],
+    b.add(
+        action_button(
+            b.path("file/clear"),
+            "",
+            "Clear model",
+            "window-close-symbolic",
+            InspectorControlAction::ClearObject3dModel { modifier_id },
         )
-        .immediate_commit("edit-3d-object-normals"),
+        .tooltip("Clear model")
+        .sensitive(value.file.is_some()),
     );
-    section.set_target(modifier_id);
-    section
+    add_transform_and_material(
+        &mut b,
+        &value.transform,
+        &value.material,
+        "edit-3d-object-normals",
+    );
+    b.finish(Some(modifier_id))
 }
 
-pub(super) fn color<'a>(
-    value: &'a Object3dModifier,
-    field: &str,
-    timeline_id: uuid::Uuid,
-) -> Option<
-    &'a shrimply_property_model::timeline_value::TimelineValue<shrimply_property_model::Color<u8>>,
-> {
-    (field == "effect/effect/config/material/base_color"
-        && value.material.base_color.id == timeline_id)
-        .then_some(&value.material.base_color)
+fn extract_object(effect: &mut ModifierEffect) -> Option<&mut Object3dModifier> {
+    match effect {
+        ModifierEffect::Scene3d(e) => match &mut **e {
+            Scene3dModifierEffect::Object(v) => Some(&mut **v),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 impl InspectorController {
@@ -189,12 +123,17 @@ impl InspectorController {
     ) -> Result<(), String> {
         let asset = shrimply_project_document::project::Asset::new(path);
         shrimply_scene_3d::load_model(&asset.snapshot()?)?;
-        let mut project = self.project.borrow_mut();
-        object_mut(&mut project, target, modifier_id)?.file = Some(asset);
-        shrimply_project_document::project::commit_edit(&project, "edit-3d-object-file");
-        drop(project);
-        super::refresh(&self.player_state);
-        Ok(())
+        self.edit_visual_modifier(
+            target,
+            modifier_id,
+            "edit-3d-object-file",
+            "3D object modifier is no longer available",
+            extract_object,
+            |v| {
+                v.file = Some(asset);
+                Ok(true)
+            },
+        )
     }
 
     pub fn clear_object_3d_model(
@@ -202,33 +141,16 @@ impl InspectorController {
         target: &InspectorTarget,
         modifier_id: uuid::Uuid,
     ) -> Result<(), String> {
-        let mut project = self.project.borrow_mut();
-        object_mut(&mut project, target, modifier_id)?.file = None;
-        shrimply_project_document::project::commit_edit(&project, "clear-3d-object-file");
-        drop(project);
-        super::refresh(&self.player_state);
-        Ok(())
-    }
-}
-
-fn object_mut<'a>(
-    project: &'a mut shrimply_project_document::project::Project,
-    target: &InspectorTarget,
-    modifier_id: uuid::Uuid,
-) -> Result<&'a mut Object3dModifier, String> {
-    project
-        .video_item_mut(super::video_address(target)?)
-        .and_then(|item| {
-            item.modifiers
-                .iter_mut()
-                .find(|modifier| modifier.id == modifier_id)
-        })
-        .and_then(|modifier| match &mut modifier.effect {
-            ModifierEffect::Scene3d(effect) => match &mut **effect {
-                Scene3dModifierEffect::Object(value) => Some(&mut **value),
-                _ => None,
+        self.edit_visual_modifier(
+            target,
+            modifier_id,
+            "clear-3d-object-file",
+            "3D object modifier is no longer available",
+            extract_object,
+            |v| {
+                v.file = None;
+                Ok(true)
             },
-            _ => None,
-        })
-        .ok_or_else(|| "3D object modifier is no longer available".to_string())
+        )
+    }
 }

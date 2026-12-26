@@ -1,11 +1,8 @@
 //! GPU short-time FFT and oscilloscope plots for interleaved stereo samples.
 
-use wgpu::{BufferUsages, TextureUsages, util::DeviceExt};
-
-mod bindings {
-    #![allow(dead_code)]
-    include!(concat!(env!("OUT_DIR"), "/audio_scope_bindings.rs"));
-}
+use crate::gpu::{self, Stage};
+use crate::shaders::audio_scope::{self as bindings, AudioScopeParameters};
+use wgpu::{BufferUsages, TextureUsages};
 
 const COLUMNS: u32 = 512;
 const BANDS: u32 = 192;
@@ -20,14 +17,25 @@ pub enum Plot {
     Waveform,
 }
 
+#[derive(Clone, Copy)]
+pub struct Request<'a> {
+    pub id: u64,
+    pub samples: &'a [[f32; 2]],
+    pub rate: u32,
+    pub plot: Plot,
+    pub size: [u32; 2],
+    pub scale: f32,
+}
+
 pub struct AudioScope {
-    analyze: wgpu::ComputePipeline,
-    draw: wgpu::ComputePipeline,
+    analyze: Stage<wgpu::ComputePipeline>,
+    draw: Stage<wgpu::ComputePipeline>,
     params: wgpu::Buffer,
     powers: wgpu::Buffer,
     output: wgpu::TextureView,
+    output_size: [u32; 2],
     input: Option<Input>,
-    plotted: Option<Plot>,
+    plotted: Option<(Plot, [u32; 2], u32)>,
     spectrum_ready: bool,
 }
 
@@ -36,53 +44,62 @@ struct Input {
     rate: u32,
     frames: u32,
     samples: wgpu::Buffer,
+    analyze_bg: wgpu::BindGroup,
+    draw_bg: wgpu::BindGroup,
 }
 
 impl AudioScope {
     pub fn new(device: &wgpu::Device) -> Self {
-        let shader = crate::scene::slang_shader(
-            device,
-            "Ika audio FFT and plots",
-            include_str!(concat!(env!("OUT_DIR"), "/audio_scope.wgsl")),
-        );
-        let pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let shader = gpu::wgsl_module(device, "Ika audio FFT and plots", bindings::WGSL);
+        let output_size = [1, 1];
+        let output = Self::create_output(device, output_size);
         Self {
-            analyze: pipeline(bindings::ANALYZE_AUDIO_ENTRY),
-            draw: pipeline(bindings::DRAW_AUDIO_ENTRY),
-            params: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Audio plot settings"),
-                size: (4 * std::mem::size_of::<u32>()) as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            powers: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Audio FFT power"),
-                size: u64::from(COLUMNS * BANDS) * std::mem::size_of::<f32>() as u64,
-                usage: BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            }),
-            output: crate::texture_2d(
+            analyze: Stage::compute(device, &shader, bindings::ANALYZE_AUDIO_ENTRY, 0),
+            draw: Stage::compute(device, &shader, bindings::DRAW_AUDIO_ENTRY, 0),
+            params: gpu::buffer(
                 device,
-                "Audio plot",
-                [COLUMNS, BANDS],
-                wgpu::TextureFormat::Rgba8Unorm,
-                1,
-                TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-            )
-            .create_view(&Default::default()),
+                "Audio plot settings",
+                std::mem::size_of::<AudioScopeParameters>() as u64,
+                BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            ),
+            powers: gpu::buffer(
+                device,
+                "Audio FFT power",
+                u64::from(COLUMNS * BANDS) * std::mem::size_of::<f32>() as u64,
+                BufferUsages::STORAGE,
+            ),
+            output,
+            output_size,
             input: None,
             plotted: None,
             spectrum_ready: false,
         }
+    }
+
+    fn create_output(device: &wgpu::Device, size: [u32; 2]) -> wgpu::TextureView {
+        gpu::texture_view_2d(
+            device,
+            "Audio plot",
+            size,
+            wgpu::TextureFormat::Rgba8Unorm,
+            1,
+            TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+        )
+        .1
+    }
+
+    fn create_draw_bg(&self, device: &wgpu::Device, samples: &wgpu::Buffer) -> wgpu::BindGroup {
+        gpu::bind_group(
+            device,
+            "Audio draw",
+            &self.draw.layout,
+            &[
+                gpu::bg_buf(bindings::SAMPLES_BINDING, samples),
+                gpu::bg_buf(bindings::POWERS_BINDING, &self.powers),
+                gpu::bg_buf(bindings::PARAMETERS_BINDING, &self.params),
+                gpu::bg_tex(bindings::PLOT_BINDING, &self.output),
+            ],
+        )
     }
 
     /// The same input ID must identify the same samples and rate on subsequent calls.
@@ -90,78 +107,112 @@ impl AudioScope {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        id: u64,
-        samples: &[[f32; 2]],
-        rate: u32,
-        plot: Plot,
+        request: Request<'_>,
     ) -> Result<&wgpu::TextureView, String> {
+        let Request {
+            id,
+            samples,
+            rate,
+            plot,
+            size,
+            scale,
+        } = request;
         assert!(
             !samples.is_empty() && rate >= LOW_HZ * 2,
             "invalid audio scope input"
         );
+        let limits = device.limits();
+        let max_dim = limits
+            .max_texture_dimension_2d
+            .min(limits.max_compute_workgroups_per_dimension);
+        let size = size.map(|side| side.clamp(1, max_dim));
+        let scale = scale.max(1.0);
+        let resized = self.output_size != size;
+        if resized {
+            self.output = Self::create_output(device, size);
+            self.output_size = size;
+            self.plotted = None;
+        }
         if self.input.as_ref().is_none_or(|input| input.id != id) {
+            let data = bytemuck::cast_slice(samples);
+            let old = self
+                .input
+                .take()
+                .filter(|old| old.samples.size() >= data.len() as u64);
+            let (samples_buf, analyze_bg, draw_bg) = if let Some(old) = old {
+                let draw_bg = if resized {
+                    self.create_draw_bg(device, &old.samples)
+                } else {
+                    old.draw_bg
+                };
+                (old.samples, old.analyze_bg, draw_bg)
+            } else {
+                let buf = gpu::buffer(
+                    device,
+                    "Stereo scope samples",
+                    data.len().next_power_of_two() as u64,
+                    BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                );
+                let analyze_bg = gpu::bind_group(
+                    device,
+                    "Audio analyze",
+                    &self.analyze.layout,
+                    &[
+                        gpu::bg_buf(bindings::SAMPLES_BINDING, &buf),
+                        gpu::bg_buf(bindings::POWERS_BINDING, &self.powers),
+                        gpu::bg_buf(bindings::PARAMETERS_BINDING, &self.params),
+                    ],
+                );
+                let draw_bg = self.create_draw_bg(device, &buf);
+                (buf, analyze_bg, draw_bg)
+            };
+            queue.write_buffer(&samples_buf, 0, data);
             self.input = Some(Input {
                 id,
                 rate,
                 frames: samples.len().try_into().expect("audio scope sample count"),
-                samples: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Stereo scope samples"),
-                    contents: bytemuck::cast_slice(samples),
-                    usage: BufferUsages::STORAGE,
-                }),
+                samples: samples_buf,
+                analyze_bg,
+                draw_bg,
             });
             self.plotted = None;
             self.spectrum_ready = false;
+        } else if resized {
+            let draw_bg = {
+                let input = self.input.as_ref().expect("audio input uploaded");
+                self.create_draw_bg(device, &input.samples)
+            };
+            self.input.as_mut().expect("audio input uploaded").draw_bg = draw_bg;
         }
-        if self.plotted == Some(plot) {
+        let key = (plot, size, scale.to_bits());
+        if self.plotted == Some(key) {
             return Ok(&self.output);
         }
         let input = self.input.as_ref().expect("audio input uploaded");
-        queue.write_buffer(
-            &self.params,
-            0,
-            bytemuck::cast_slice(&[input.frames, input.rate, COLUMNS, plot as u32]),
-        );
-        let resources = [
-            wgpu::BindGroupEntry {
-                binding: bindings::SAMPLES_BINDING,
-                resource: input.samples.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: bindings::POWERS_BINDING,
-                resource: self.powers.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: bindings::PARAMETERS_BINDING,
-                resource: self.params.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: bindings::PLOT_BINDING,
-                resource: wgpu::BindingResource::TextureView(&self.output),
-            },
-        ];
+        let params =
+            AudioScopeParameters::new(input.frames, input.rate, COLUMNS, plot as u32, scale);
+        queue.write_buffer(&self.params, 0, params.as_bytes());
         let mut encoder = device.create_command_encoder(&Default::default());
-        let mut dispatch = |pipeline: &wgpu::ComputePipeline, entries| {
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Audio plot inputs"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries,
-            });
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(COLUMNS, 1, 1);
-        };
         let analyze = plot != Plot::Waveform && !self.spectrum_ready;
         if analyze {
-            dispatch(&self.analyze, &resources[..3]);
+            gpu::dispatch_compute(
+                &mut encoder,
+                None,
+                &self.analyze.pipeline,
+                &input.analyze_bg,
+                [COLUMNS, 1, 1],
+            );
         }
-        dispatch(&self.draw, &resources);
-        queue
-            .submit([encoder.finish()])
-            .ok_or("Compute Ika audio scope")?;
+        gpu::dispatch_compute(
+            &mut encoder,
+            None,
+            &self.draw.pipeline,
+            &input.draw_bg,
+            [size[0], 1, 1],
+        );
+        crate::submit(queue, encoder)?;
         self.spectrum_ready |= analyze;
-        self.plotted = Some(plot);
+        self.plotted = Some(key);
         Ok(&self.output)
     }
 }

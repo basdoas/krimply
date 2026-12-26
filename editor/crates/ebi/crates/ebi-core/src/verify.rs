@@ -13,21 +13,41 @@ pub struct Bounds {
 }
 
 impl Bounds {
-    pub fn union(self, other: Self) -> Self {
+    fn new(min: [f64; 2], max: [f64; 2]) -> Self {
         Self {
-            min: Vec2 {
-                values: std::array::from_fn(|axis| {
-                    self.min.values[axis].min(other.min.values[axis])
-                }),
-                unit: crate::Unit::Length,
-            },
-            max: Vec2 {
-                values: std::array::from_fn(|axis| {
-                    self.max.values[axis].max(other.max.values[axis])
-                }),
-                unit: crate::Unit::Length,
-            },
+            min: Vec2::length(min[0], min[1]),
+            max: Vec2::length(max[0], max[1]),
         }
+    }
+    fn from_rect([l, t, r, b]: [f64; 4]) -> Self {
+        Self::new([l, t], [r, b])
+    }
+    pub fn union(self, other: Self) -> Self {
+        Self::new(
+            std::array::from_fn(|i| self.min.values[i].min(other.min.values[i])),
+            std::array::from_fn(|i| self.max.values[i].max(other.max.values[i])),
+        )
+    }
+    fn intersection(self, other: Self) -> Self {
+        Self::new(
+            std::array::from_fn(|i| self.min.values[i].max(other.min.values[i])),
+            std::array::from_fn(|i| self.max.values[i].min(other.max.values[i])),
+        )
+    }
+    fn enclosing(items: impl IntoIterator<Item = Self>) -> Option<Self> {
+        items.into_iter().reduce(Self::union)
+    }
+    fn expand(self, outset: f64) -> Result<Self, String> {
+        Ok(Self::new(
+            [
+                calc("-", self.min.values[0], outset)?,
+                calc("-", self.min.values[1], outset)?,
+            ],
+            [
+                calc("+", self.max.values[0], outset)?,
+                calc("+", self.max.values[1], outset)?,
+            ],
+        ))
     }
 }
 
@@ -79,6 +99,8 @@ pub struct Contract {
 }
 
 fn test(relation: Relation, a: Bounds, b: Bounds, gap: f64) -> Option<bool> {
+    let overlaps =
+        (0..2).all(|i| a.min.values[i] < b.max.values[i] && a.max.values[i] > b.min.values[i]);
     Some(match relation {
         Relation::Above => calc("+", a.max.values[1], gap).ok()? <= b.min.values[1],
         Relation::Below => a.min.values[1] >= calc("+", b.max.values[1], gap).ok()?,
@@ -86,28 +108,18 @@ fn test(relation: Relation, a: Bounds, b: Bounds, gap: f64) -> Option<bool> {
         Relation::RightOf => a.min.values[0] >= calc("+", b.max.values[0], gap).ok()?,
         Relation::Contains => inside(b, a),
         Relation::InsideCanvas => inside(a, b),
-        Relation::Overlaps => {
-            a.min.values[0] < b.max.values[0]
-                && a.max.values[0] > b.min.values[0]
-                && a.min.values[1] < b.max.values[1]
-                && a.max.values[1] > b.min.values[1]
-        }
+        Relation::Overlaps => overlaps,
         Relation::Disjoint => {
-            a.max.values[0] <= b.min.values[0]
-                || b.max.values[0] <= a.min.values[0]
-                || a.max.values[1] <= b.min.values[1]
-                || b.max.values[1] <= a.min.values[1]
+            (0..2).any(|i| a.max.values[i] <= b.min.values[i] || b.max.values[i] <= a.min.values[i])
         }
         Relation::Touches => {
-            !test(Relation::Overlaps, a, b, gap)?
-                && (a.max.values[0] == b.min.values[0]
-                    || b.max.values[0] == a.min.values[0]
-                    || a.max.values[1] == b.min.values[1]
-                    || b.max.values[1] == a.min.values[1])
-                && a.min.values[0] <= b.max.values[0]
-                && a.max.values[0] >= b.min.values[0]
-                && a.min.values[1] <= b.max.values[1]
-                && a.max.values[1] >= b.min.values[1]
+            !overlaps
+                && (0..2).any(|i| {
+                    a.max.values[i] == b.min.values[i] || b.max.values[i] == a.min.values[i]
+                })
+                && (0..2).all(|i| {
+                    a.min.values[i] <= b.max.values[i] && a.max.values[i] >= b.min.values[i]
+                })
         }
     })
 }
@@ -123,12 +135,12 @@ pub fn evaluate_with(
     time: Fraction,
     mut native: impl FnMut(&mut Element, Fraction) -> Result<(), String>,
 ) -> Verification {
-    let result = |evidence, message: String, time| Verification {
+    let result = |evidence, message, time| Verification {
         evidence,
         message,
         time,
     };
-    let mut sample = |element: &Element, time: Fraction| -> Result<Bounds, String> {
+    let mut sample = |element: &Element, t: Fraction| -> Result<Bounds, String> {
         if animation.list_views.owner(&element.id).is_some() {
             return Err("list-child assertions require composed layout evidence; assert on the containing Box instead".into());
         }
@@ -141,94 +153,83 @@ pub fn evaluate_with(
         }
         let mut sampled = animation.sample_element_with(
             animation.find(&element.id).unwrap_or(element),
-            time,
+            t,
             &mut native,
         )?;
-        crate::layout::resolve(
-            &mut sampled,
-            crate::math::to_f64(animation.logical_size().0)?,
-            crate::math::to_f64(animation.logical_size().1)?,
-        )?;
+        let (w, h) = animation.logical_size();
+        crate::layout::resolve(&mut sampled, to_f64(w)?, to_f64(h)?)?;
         bounds(&sampled)
     };
     let target = predicate
         .right
         .as_ref()
-        .map(|v| format!("'{}'", v.id))
-        .unwrap_or_else(|| "the canvas".into());
+        .map_or_else(|| "the canvas".into(), |v| format!("'{}'", v.id));
     let describe = format!(
         "'{}' must be {:?} {target} (layout bounds, gap {}pt)",
         predicate.left.id, predicate.relation, predicate.gap
     );
+    let gap = to_f64(predicate.gap).unwrap_or(f64::NAN);
     let mut at = |t| -> Result<(Bounds, Bounds), String> {
         let a = sample(&predicate.left, t)?;
-        let b = if let Some(right) = &predicate.right {
-            sample(right, t)?
-        } else {
-            Bounds {
-                min: Vec2::zero(crate::Unit::Length),
-                max: Vec2 {
-                    values: [
-                        crate::math::to_f64(animation.logical_size().0)?,
-                        crate::math::to_f64(animation.logical_size().1)?,
-                    ],
-                    unit: crate::Unit::Length,
-                },
+        let b = match &predicate.right {
+            Some(right) => sample(right, t)?,
+            None => {
+                let (w, h) = animation.logical_size();
+                Bounds::new([0., 0.], [to_f64(w)?, to_f64(h)?])
             }
         };
         Ok((a, b))
     };
-    if !predicate.continuous {
-        return match at(time) {
-            Ok((a, b))
-                if test(
-                    predicate.relation,
-                    a,
-                    b,
-                    to_f64(predicate.gap).unwrap_or(f64::NAN),
-                )
-                .is_none() =>
-            {
-                result(
-                    Evidence::Unknown,
-                    format!("{describe}; relationship arithmetic overflow"),
-                    Some(time),
-                )
-            }
-            Ok((a, b)) => result(
-                if test(
-                    predicate.relation,
-                    a,
-                    b,
-                    to_f64(predicate.gap).unwrap_or(f64::NAN),
-                ) == Some(true)
-                {
-                    Evidence::Proved
+    let mut check_at = |t: Fraction, single: bool| -> Result<(Bounds, Bounds), Verification> {
+        let (a, b) = at(t).map_err(|e| {
+            let msg = if single {
+                format!("{describe}; cannot verify: {e}")
+            } else {
+                format!("{describe}; {e}")
+            };
+            result(Evidence::Unknown, msg, Some(t))
+        })?;
+        match test(predicate.relation, a, b, gap) {
+            None => Err(result(
+                Evidence::Unknown,
+                format!("{describe}; relationship arithmetic overflow"),
+                Some(t),
+            )),
+            Some(true) => Ok((a, b)),
+            Some(false) => Err(result(
+                Evidence::Refuted,
+                if single {
+                    format!(
+                        "{describe}; found left={a:?}, right={b:?} at {t}s. Adjust positions, sizes, or assertion timing."
+                    )
                 } else {
-                    Evidence::Refuted
+                    format!("{describe}; counterexample at {t}s: left={a:?}, right={b:?}")
                 },
+                Some(t),
+            )),
+        }
+    };
+    if !predicate.continuous {
+        return match check_at(time, true) {
+            Ok((a, b)) => result(
+                Evidence::Proved,
                 format!(
                     "{describe}; found left={a:?}, right={b:?} at {time}s. Adjust positions, sizes, or assertion timing."
                 ),
                 Some(time),
             ),
-            Err(e) => result(
-                Evidence::Unknown,
-                format!("{describe}; cannot verify: {e}"),
-                Some(time),
-            ),
+            Err(v) => v,
         };
     }
+    let targets = || std::iter::once(&predicate.left).chain(predicate.right.iter());
     if animation.reactive.has_bindings()
         || !animation.list_views.is_empty()
-        || std::iter::once(&predicate.left)
-            .chain(predicate.right.iter())
-            .any(|element| {
-                animation
-                    .code_views
-                    .get(&element.id)
-                    .is_some_and(|state| !state.events.is_empty())
-            })
+        || targets().any(|el| {
+            animation
+                .code_views
+                .get(&el.id)
+                .is_some_and(|s| !s.events.is_empty())
+        })
     {
         return result(
             Evidence::Unknown,
@@ -238,27 +239,30 @@ pub fn evaluate_with(
             None,
         );
     }
-    for element in std::iter::once(&predicate.left).chain(predicate.right.iter()) {
-        let mut ids = Vec::new();
-        element.ids(&mut ids);
-        if ids.iter().any(|id| {
-            animation.tracks.get(id).is_some_and(|v| {
-                v.contains_key(&Property::Rotation)
-                    || v.contains_key(&Property::Scale)
-                    || v.contains_key(&Property::StretchX)
-                    || v.get(&Property::Position).is_some_and(|tracks| {
-                        tracks.iter().any(|track| {
-                            track.curve.is_some()
-                                || matches!(
-                                    track.easing,
-                                    crate::Easing::Overshoot
-                                        | crate::Easing::SpringBouncy
-                                        | crate::Easing::Interpolation(_)
-                                )
+    for element in targets() {
+        let mut unsupported = false;
+        element.visit_ids(&mut |id| {
+            unsupported |= animation
+                .find(id)
+                .is_some_and(|el| el.layout.trace.is_some())
+                || animation.tracks.get(id).is_some_and(|v| {
+                    v.contains_key(&Property::Rotation)
+                        || v.contains_key(&Property::Scale)
+                        || v.contains_key(&Property::StretchX)
+                        || v.get(&Property::Position).is_some_and(|ts| {
+                            ts.iter().any(|t| {
+                                t.curve.is_some()
+                                    || matches!(
+                                        t.easing,
+                                        crate::Easing::Overshoot
+                                            | crate::Easing::SpringBouncy
+                                            | crate::Easing::Interpolation(_)
+                                    )
+                            })
                         })
-                    })
-            })
-        }) {
+                });
+        });
+        if unsupported {
             return result(
                 Evidence::Unknown,
                 format!(
@@ -268,90 +272,38 @@ pub fn evaluate_with(
             );
         }
     }
-    let mut times = vec![Fraction::from(0), animation.duration];
-    for element in std::iter::once(&predicate.left).chain(predicate.right.iter()) {
-        if let Some(tracks) = animation
+    let mut times = vec![0.into(), animation.duration];
+    for el in targets() {
+        if let Some(ts) = animation
             .tracks
-            .get(&element.id)
+            .get(&el.id)
             .and_then(|v| v.get(&Property::Position))
         {
-            for track in tracks {
-                times.extend([track.start, track.end]);
-            }
+            times.extend(ts.iter().flat_map(|t| [t.start, t.end]));
         }
     }
     times.sort();
     times.dedup();
-    let mut samples = vec![];
+    let mut samples = Vec::new();
     for t in times {
-        match at(t) {
-            Ok((a, b)) => {
-                if test(
-                    predicate.relation,
-                    a,
-                    b,
-                    to_f64(predicate.gap).unwrap_or(f64::NAN),
-                )
-                .is_none()
-                {
-                    return result(
-                        Evidence::Unknown,
-                        format!("{describe}; relationship arithmetic overflow"),
-                        Some(t),
-                    );
-                }
-                if test(
-                    predicate.relation,
-                    a,
-                    b,
-                    to_f64(predicate.gap).unwrap_or(f64::NAN),
-                ) == Some(false)
-                {
-                    return result(
-                        Evidence::Refuted,
-                        format!("{describe}; counterexample at {t}s: left={a:?}, right={b:?}"),
-                        Some(t),
-                    );
-                }
-                samples.push((a, b));
-            }
-            Err(e) => return result(Evidence::Unknown, format!("{describe}; {e}"), Some(t)),
+        match check_at(t, false) {
+            Ok(pair) => samples.push(pair),
+            Err(v) => return v,
         }
     }
     for pair in samples.windows(2) {
         let ((a, b), (c, d)) = (pair[0], pair[1]);
-        let intersection = |a: Bounds, b: Bounds| Bounds {
-            min: Vec2 {
-                values: [
-                    a.min.values[0].max(b.min.values[0]),
-                    a.min.values[1].max(b.min.values[1]),
-                ],
-                unit: crate::Unit::Length,
-            },
-            max: Vec2 {
-                values: [
-                    a.max.values[0].min(b.max.values[0]),
-                    a.max.values[1].min(b.max.values[1]),
-                ],
-                unit: crate::Unit::Length,
-            },
-        };
         let proved = match predicate.relation {
-            Relation::InsideCanvas => Some(inside(a.union(c), intersection(b, d))),
-            Relation::Contains => Some(inside(b.union(d), intersection(a, c))),
+            Relation::InsideCanvas => Some(inside(a.union(c), b.intersection(d))),
+            Relation::Contains => Some(inside(b.union(d), a.intersection(c))),
             Relation::Overlaps => test(
                 Relation::Overlaps,
-                intersection(a, c),
-                intersection(b, d),
-                to_f64(predicate.gap).unwrap_or(f64::NAN),
+                a.intersection(c),
+                b.intersection(d),
+                gap,
             ),
             Relation::Touches => Some(a == c && b == d),
-            relation => test(
-                relation,
-                a.union(c),
-                b.union(d),
-                to_f64(predicate.gap).unwrap_or(f64::NAN),
-            ),
+            rel => test(rel, a.union(c), b.union(d), gap),
         };
         if proved != Some(true) {
             return result(
@@ -374,7 +326,7 @@ pub fn evaluate_with(
 }
 
 pub fn bounds(element: &Element) -> Result<Bounds, String> {
-    if element.horizontal.scale != Fraction::from(1) {
+    if element.horizontal.scale != 1.into() {
         return Err("horizontal stretch bounds require renderer evidence".into());
     }
     bounds_at(
@@ -399,156 +351,71 @@ pub(crate) fn bounds_at(
     {
         return Err("rotated bounds require renderer evidence".into());
     }
-    let zero = 0.0_f64;
-    let (mut min, mut max) = match element.geometry.as_ref() {
-        Geometry::Circle { radius } => (
-            Vec2 {
-                values: [-to_f64(*radius)?; 2],
-                unit: crate::Unit::Length,
-            },
-            Vec2 {
-                values: [to_f64(*radius)?; 2],
-                unit: crate::Unit::Length,
-            },
-        ),
-        Geometry::Media { width, height, .. } => (
-            Vec2 {
-                values: [
-                    -calc("/", to_f64(*width)?, 2.0)?,
-                    -calc("/", to_f64(*height)?, 2.0)?,
-                ],
-                unit: crate::Unit::Length,
-            },
-            Vec2 {
-                values: [
-                    calc("/", to_f64(*width)?, 2.0)?,
-                    calc("/", to_f64(*height)?, 2.0)?,
-                ],
-                unit: crate::Unit::Length,
-            },
-        ),
-        Geometry::Line { end, .. } => (
-            Vec2 {
-                values: [zero.min(end.values[0]), zero.min(end.values[1])],
-                unit: crate::Unit::Length,
-            },
-            Vec2 {
-                values: [zero.max(end.values[0]), zero.max(end.values[1])],
-                unit: crate::Unit::Length,
-            },
-        ),
+    let local = match element.geometry.as_ref() {
+        Geometry::Circle { radius } => {
+            let r = to_f64(*radius)?;
+            Bounds::new([-r, -r], [r, r])
+        }
+        Geometry::Media { width, height, .. } => {
+            let (hw, hh) = (
+                calc("/", to_f64(*width)?, 2.0)?,
+                calc("/", to_f64(*height)?, 2.0)?,
+            );
+            Bounds::new([-hw, -hh], [hw, hh])
+        }
+        Geometry::Line { end, .. } => {
+            Bounds::new([0., 0.], [0., 0.]).union(Bounds::new(end.values, end.values))
+        }
         Geometry::Polygon { points } | Geometry::Polyline { points, .. } => {
-            let first = points.first().ok_or("empty path")?;
-            let (mut low, mut high) = (first.values, first.values);
-            for point in points.iter().skip(1) {
-                for axis in 0..2 {
-                    low[axis] = low[axis].min(point.values[axis]);
-                    high[axis] = high[axis].max(point.values[axis]);
-                }
-            }
-            (
-                Vec2 {
-                    values: low,
-                    unit: crate::Unit::Length,
-                },
-                Vec2 {
-                    values: high,
-                    unit: crate::Unit::Length,
-                },
-            )
+            Bounds::enclosing(points.iter().map(|p| Bounds::new(p.values, p.values)))
+                .ok_or("empty path")?
         }
         Geometry::Box { .. } | Geometry::Code { .. } if element.layout.clips() => {
-            let viewport = crate::scrolling::viewport(element)?;
-            (
-                Vec2 {
-                    values: [viewport[0], viewport[1]],
-                    unit: crate::Unit::Length,
-                },
-                Vec2 {
-                    values: [viewport[2], viewport[3]],
-                    unit: crate::Unit::Length,
-                },
-            )
+            Bounds::from_rect(crate::scrolling::viewport(element)?)
         }
         Geometry::Box { children, .. } => {
-            let dimension = |number: Option<crate::Number>| -> Result<f64, String> {
-                let number = number.ok_or("Box bounds require resolved layout dimensions")?;
-                if number.unit != crate::Unit::Length {
-                    return Err("Box bounds require resolved layout dimensions".into());
-                }
-                to_f64(number.value)
+            let dim = |n: Option<crate::Number>| -> Result<f64, String> {
+                to_f64(
+                    n.filter(|n| n.unit == crate::Unit::Length)
+                        .ok_or("Box bounds require resolved layout dimensions")?
+                        .value,
+                )
             };
-            let mut min = Vec2::zero(crate::Unit::Length);
-            let mut max = Vec2 {
-                values: [
-                    dimension(element.layout.width)?,
-                    dimension(element.layout.height)?,
-                ],
-                unit: crate::Unit::Length,
-            };
-            for child in children {
-                let child = bounds(child)?;
-                for axis in 0..2 {
-                    min.values[axis] = min.values[axis].min(child.min.values[axis]);
-                    max.values[axis] = max.values[axis].max(child.max.values[axis]);
-                }
+            let size = [dim(element.layout.width)?, dim(element.layout.height)?];
+            let mut init = Bounds::new([0., 0.], size);
+            if let Some(crate::math::projection::Plot::Plane(plane)) =
+                element.layout.plot.as_deref()
+                && let Some(bounds) = plane.discs.as_ref().and_then(|batch| batch.bounds)
+            {
+                init = init.union(Bounds::from_rect(std::array::from_fn(|i| {
+                    size[i % 2] * 0.5 + f64::from(bounds[i])
+                })));
             }
-            (min, max)
+            children
+                .iter()
+                .try_fold(init, |acc, c| Ok::<_, String>(acc.union(bounds(c)?)))?
         }
         Geometry::Code { pending: true, .. } => {
             return Err("code layout is unresolved; native layout must resolve the sampled source/styles before computing visual bounds".into());
         }
         Geometry::Code { children, .. } => {
-            let bounds = children.iter().map(bounds).collect::<Result<Vec<_>, _>>()?;
-            (
-                Vec2 {
-                    values: [
-                        bounds
-                            .iter()
-                            .map(|b| b.min.values[0])
-                            .min_by(f64::total_cmp)
-                            .ok_or("empty group")?,
-                        bounds
-                            .iter()
-                            .map(|b| b.min.values[1])
-                            .min_by(f64::total_cmp)
-                            .ok_or("empty group")?,
-                    ],
-                    unit: crate::Unit::Length,
-                },
-                Vec2 {
-                    values: [
-                        bounds
-                            .iter()
-                            .map(|b| b.max.values[0])
-                            .max_by(f64::total_cmp)
-                            .ok_or("empty group")?,
-                        bounds
-                            .iter()
-                            .map(|b| b.max.values[1])
-                            .max_by(f64::total_cmp)
-                            .ok_or("empty group")?,
-                    ],
-                    unit: crate::Unit::Length,
-                },
-            )
+            Bounds::enclosing(children.iter().map(bounds).collect::<Result<Vec<_>, _>>()?)
+                .ok_or("empty group")?
         }
-        Geometry::Outline { bounds, .. } | Geometry::Path { bounds, .. } => {
-            (bounds.min, bounds.max)
-        }
+        Geometry::Outline { bounds, .. } | Geometry::Path { bounds, .. } => *bounds,
         Geometry::Text {
             bounds, pending, ..
         } => {
             if *pending {
                 return Err("text shaping is unresolved; native layout must resolve the sampled text/font before computing visual bounds".into());
             }
-            (bounds.min, bounds.max)
+            *bounds
         }
     };
     let border = element
         .stroke
         .as_ref()
-        .map(|stroke| to_f64(stroke.width))
+        .map(|s| to_f64(s.width))
         .transpose()?
         .unwrap_or(0.);
     let path_width = element
@@ -564,29 +431,20 @@ pub(crate) fn bounds_at(
         border.max(path_width),
         !matches!(element.geometry.as_ref(), Geometry::Line { .. }),
     );
-    for axis in 0..2 {
-        min.values[axis] = calc("-", min.values[axis], outset)?;
-        max.values[axis] = calc("+", max.values[axis], outset)?;
-    }
-    let [left, top, right, bottom] = transform::bounds(
+    let local = local.expand(outset)?;
+    Ok(Bounds::from_rect(transform::bounds(
         transform::element_at(element, position.values, rotation, scale)?,
-        [min.values[0], min.values[1], max.values[0], max.values[1]],
-    )?;
-    Ok(Bounds {
-        min: Vec2 {
-            values: [left, top],
-            unit: crate::Unit::Length,
-        },
-        max: Vec2 {
-            values: [right, bottom],
-            unit: crate::Unit::Length,
-        },
-    })
+        [
+            local.min.values[0],
+            local.min.values[1],
+            local.max.values[0],
+            local.max.values[1],
+        ],
+    )?))
 }
 
 pub fn inside(inner: Bounds, outer: Bounds) -> bool {
-    inner.min.values[0] >= outer.min.values[0]
-        && inner.min.values[1] >= outer.min.values[1]
-        && inner.max.values[0] <= outer.max.values[0]
-        && inner.max.values[1] <= outer.max.values[1]
+    (0..2).all(|i| {
+        inner.min.values[i] >= outer.min.values[i] && inner.max.values[i] <= outer.max.values[i]
+    })
 }

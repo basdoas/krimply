@@ -40,23 +40,20 @@ pub struct TrackingCameraSource {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrackingSettings {
-    #[serde(default = "default_tracking_model")]
     pub model: String,
-    #[serde(default)]
     pub quality: ColmapQuality,
-    #[serde(default = "default_analysis_fps")]
     pub analysis_fps: u32,
-    #[serde(default)]
     pub camera_model: ColmapCameraModel,
 }
 
 impl Default for TrackingSettings {
     fn default() -> Self {
         Self {
-            model: default_tracking_model(),
+            model: COLMAP_TRACKING_MODEL.to_string(),
             quality: ColmapQuality::Medium,
-            analysis_fps: default_analysis_fps(),
+            analysis_fps: 10,
             camera_model: ColmapCameraModel::SimpleRadial,
         }
     }
@@ -65,27 +62,7 @@ impl Default for TrackingSettings {
 pub const COLMAP_TRACKING_MODEL: &str = "colmap/colmap";
 pub const VGGT_SLAM_TRACKING_MODEL: &str = "MIT-SPARK/VGGT-SLAM";
 
-fn default_tracking_model() -> String {
-    COLMAP_TRACKING_MODEL.to_string()
-}
-
-const fn default_analysis_fps() -> u32 {
-    10
-}
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    Eq,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    strum::Display,
-    strum::EnumIter,
-)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_model_macros::model_enum(display)]
 pub enum ColmapQuality {
     Low,
     #[default]
@@ -94,19 +71,7 @@ pub enum ColmapQuality {
     Extreme,
 }
 
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    Eq,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    strum::Display,
-    strum::EnumIter,
-)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_model_macros::model_enum(display)]
 pub enum ColmapCameraModel {
     #[default]
     #[strum(to_string = "Simple Radial")]
@@ -119,19 +84,7 @@ pub enum ColmapCameraModel {
     Equirectangular,
 }
 
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    Eq,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    strum::Display,
-    strum::EnumIter,
-)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_model_macros::model_enum(display)]
 pub enum Projection {
     #[default]
     Perspective,
@@ -141,8 +94,7 @@ pub enum Projection {
     Fisheye,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[shrimply_model_macros::model_enum]
 pub enum RotationOrder {
     #[default]
     Xyz,

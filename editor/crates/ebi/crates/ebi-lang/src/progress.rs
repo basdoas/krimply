@@ -83,6 +83,15 @@ impl Reporter {
     pub fn enabled(&self) -> bool {
         self.observer.is_some()
     }
+    fn publish(&self, mut progress: Progress) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        progress.elapsed_micros = crate::elapsed_micros(self.started);
+        // Release the borrow before invoking user code, including reentrant observers.
+        self.last.replace(progress.clone());
+        observer(progress);
+    }
     pub fn emit(
         &self,
         phase: Phase,
@@ -90,30 +99,22 @@ impl Reporter {
         total: Option<u64>,
         resource: Option<&str>,
     ) {
-        let Some(observer) = &self.observer else {
+        if self.observer.is_none() {
             return;
-        };
-        let progress = Progress {
+        }
+        self.publish(Progress {
             state: State::Running,
             phase,
             completed,
             total,
             resource: resource.map(str::to_owned),
-            elapsed_micros: self
-                .started
-                .elapsed()
-                .as_micros()
-                .try_into()
-                .unwrap_or(u64::MAX),
-        };
-        // Release the borrow before invoking user code, including reentrant observers.
-        self.last.replace(progress.clone());
-        observer(progress);
+            elapsed_micros: 0,
+        });
     }
     pub fn finish(&self, error: Option<&ebi_core::Diagnostic>) {
-        let Some(observer) = &self.observer else {
+        if self.observer.is_none() {
             return;
-        };
+        }
         let mut progress = self.last.borrow().clone();
         progress.state = if error.is_some() {
             State::Failed
@@ -125,14 +126,7 @@ impl Reporter {
         {
             progress.resource = Some(error.source.clone());
         }
-        progress.elapsed_micros = self
-            .started
-            .elapsed()
-            .as_micros()
-            .try_into()
-            .unwrap_or(u64::MAX);
-        self.last.replace(progress.clone());
-        observer(progress);
+        self.publish(progress);
     }
 }
 
@@ -141,14 +135,7 @@ pub(crate) struct ObservedSources<'a> {
     pub reporter: &'a Reporter,
 }
 impl Sources for ObservedSources<'_> {
-    #[cfg(not(target_arch = "wasm32"))]
-    fn open_video(&self, path: &str) -> Result<shrimply_asset::AssetSnapshot, String> {
-        self.reporter.emit(Phase::Reading, None, None, Some(path));
-        self.provider.open_video(path)
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn open_video(&self, path: &str) -> Result<ika::video::Source, String> {
+    fn open_video(&self, path: &str) -> Result<crate::source::VideoSource, String> {
         self.reporter.emit(Phase::Reading, None, None, Some(path));
         self.provider.open_video(path)
     }

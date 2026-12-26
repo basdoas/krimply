@@ -1,185 +1,98 @@
-import logging
-import multiprocessing
 from collections.abc import Callable
-from dataclasses import dataclass
-from multiprocessing.connection import Connection
-from multiprocessing.process import BaseProcess
+import logging
+import math
+from pathlib import Path
+from typing import cast
 
-import msgspec
+import env
+from fastapi import Request
+from fastapi.responses import Response
+from safetensors import SafetensorError, safe_open
 
-from api import gpu, resource
-from api.pneuma import resources as pneuma_resources
-from api.pneuma.catalog import MODEL_DIRECTORY
+from api import gpu, handle_msgpack_job, resource
+from api.media import raw_audio_bytes
 from api.pneuma.protocol import (
-    ConversionRequest,
-    ErrorEvent,
-    ProgressEvent,
-    ResultEvent,
-    WorkerEvent,
-    WORKER_EVENT_VALIDATOR,
+    CONVERSION_REQUEST_VALIDATOR, ConversionRequest, ModelInfo, ModelMetadata,
+    ProgressEvent, WORKER_EVENT_VALIDATOR, WorkerEvent, WorkerState,
 )
+from api.protocol import encode_event
 
 logger = logging.getLogger("shrimply.pneuma")
-spawn_context = multiprocessing.get_context("spawn")
+server_logger = logging.getLogger("shrimply.server")
+MODEL_DIRECTORY = env.PNEUMA_MODEL_DIRECTORY
+WEIGHT_EXTENSIONS = frozenset((".safetensors", ".pth"))
+GIB, RAM_WORKSPACE = 1024**3, 512 * 1024**2 * 4
+_INT_DTYPE_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "I16": 2, "U16": 2, "I32": 4, "U32": 4, "I64": 8, "U64": 8}
 
 
-def run_worker(connection: Connection, device: str) -> None:
-    from api.pneuma.worker import run
-
-    run(connection, device)
-
-
-@dataclass(slots=True)
-class PneumaWorker:
-    key: resource.WorkerKey
-    profile: resource.ResourceProfile
-    process: BaseProcess
-    connection: Connection
-    state: resource.WorkerState = "loading"
-    reusable: bool = True
-
-    def healthy(self) -> bool:
-        return self.process.is_alive() and not self.connection.closed
-
-    def force_stop(self) -> None:
-        pid = self.process.pid
-        resource.force_stop_process(self.process, self.connection)
-        self.state = "stopped"
-        logger.info(
-            "Stopped Pneuma worker pid=%s exit_code=%s",
-            pid,
-            self.process.exitcode,
-        )
-
-
-def start_worker(
-    key: resource.WorkerKey, profile: resource.ResourceProfile
-) -> PneumaWorker:
-    parent_connection, child_connection = spawn_context.Pipe()
-    process = spawn_context.Process(
-        target=run_worker,
-        args=(child_connection, gpu.device),
-        name=f"pneuma:{key.model}",
-    )
+def _model_metadata(path: Path) -> ModelMetadata:
+    if path.suffix != ".safetensors":
+        return ModelMetadata()
     try:
-        process.start()
-    except Exception:
-        parent_connection.close()
-        child_connection.close()
-        raise
-    child_connection.close()
-    logger.info("Started Pneuma worker pid=%s model=%s", process.pid, key.model)
-    return PneumaWorker(key, profile, process, parent_connection)
+        with safe_open(path, framework="pt", device="cpu") as ckpt:
+            meta = ckpt.metadata() or {}
+    except (OSError, SafetensorError) as exc:
+        logger.warning("Could not read Pneuma model metadata path=%s: %s", path, exc)
+        return ModelMetadata()
+    return ModelMetadata(experiment_name=meta.get("experiment_name"), version=meta.get("version"), saved_at=meta.get("saved_at"))
 
 
-def _receive(worker: PneumaWorker, job: resource.ManagedJob) -> WorkerEvent:
-    while True:
-        job.check_cancelled()
-        if worker.connection.poll(resource.WORKER_POLL_SECONDS):
-            return WORKER_EVENT_VALIDATOR.validate_python(
-                msgspec.msgpack.decode(worker.connection.recv_bytes())
-            )
-        if not worker.healthy():
-            raise RuntimeError("Pneuma worker stopped unexpectedly")
-
-
-def convert(
-    request: ConversionRequest,
-    job: resource.ManagedJob,
-    send_event: Callable[[WorkerEvent | resource.QueuedEvent], None],
-) -> None:
-    key = resource.WorkerKey("pneuma", request.model)
-    profile = pneuma_resources.request(request.model, MODEL_DIRECTORY)
-    payload = msgspec.msgpack.encode(request.model_dump(mode="python"))
-    lease = resource.scheduler.acquire(
-        job,
-        key,
-        profile,
-        lambda: start_worker(key, profile),
-        send_event,
-    )
-    retried_after_oom = False
+def models() -> list[ModelInfo]:
+    found: dict[str, ModelInfo] = {}
     try:
-        while True:
-            worker = lease.worker
-            if not isinstance(worker, PneumaWorker):
-                raise TypeError("Scheduler returned an invalid Pneuma worker")
-            starting = worker.state == "loading"
-            send_event(
-                ProgressEvent(
-                    message="Starting worker..." if starting else "Worker ready",
-                    model=request.model,
-                    state="loading" if starting else "ready",
-                )
-            )
-            sent_request = False
-            loading_model = False
-            processing = False
-            if not starting:
-                job.check_cancelled()
-                worker.connection.send_bytes(payload)
-                sent_request = True
-            retry = False
-            while True:
-                event = _receive(worker, job)
-                match event:
-                    case ProgressEvent():
-                        send_event(event)
-                        loading_model = loading_model or event.state == "loading"
-                        if event.state == "ready" and not sent_request:
-                            job.check_cancelled()
-                            worker.connection.send_bytes(payload)
-                            sent_request = True
-                        elif (
-                            sent_request
-                            and not processing
-                            and event.state == "converting"
-                            and (
-                                request.model == "none"
-                                or loading_model
-                                and event.message.startswith("Extracted F0 with ")
-                            )
-                        ):
-                            lease.set_state("running")
-                            processing = True
-                    case ResultEvent():
-                        lease.complete()
-                        send_event(event)
-                        logger.info(
-                            "Pneuma worker pid=%s model=%s completed request",
-                            worker.process.pid,
-                            request.model,
-                        )
-                        return
-                    case ErrorEvent():
-                        if (
-                            not retried_after_oom
-                            and gpu.is_out_of_memory(event.message)
-                        ):
-                            retried_after_oom = True
-                            lease = lease.retry_after_oom()
-                            send_event(
-                                ProgressEvent(
-                                    message="Retrying after freeing GPU memory...",
-                                    model=request.model,
-                                    state="loading",
-                                )
-                            )
-                            retry = True
-                            break
-                        send_event(event)
-                        lease.discard()
-                        logger.error(
-                            "Pneuma worker pid=%s model=%s failed: %s: %s",
-                            worker.process.pid,
-                            request.model,
-                            event.code,
-                            event.message,
-                        )
-                        return
-            if retry:
-                continue
-    except Exception:
-        lease.discard()
-        job.check_cancelled()
-        raise
+        entries = tuple(MODEL_DIRECTORY.iterdir()) if MODEL_DIRECTORY.is_dir() else ()
+    except OSError as exc:
+        logger.warning("Could not read Pneuma model directory path=%s: %s", MODEL_DIRECTORY, exc)
+        entries = ()
+    for path in sorted((p for p in entries if p.is_file() and p.suffix in WEIGHT_EXTENSIONS and p.stem != "none"), key=lambda p: (p.stem, p.suffix != ".safetensors", p.name)):
+        found.setdefault(path.stem, ModelInfo(name=path.stem, metadata=_model_metadata(path)))
+    return [*found.values(), ModelInfo(name="none")]
+
+
+def _profile(model_id: str) -> resource.ResourceProfile:
+    if model_id == "none":
+        return resource.ResourceProfile(active_ram=RAM_WORKSPACE)
+    path = MODEL_DIRECTORY / model_id
+    if not path.suffix:
+        path = st if (st := path.with_suffix(".safetensors")).is_file() else path.with_suffix(".pth")
+    weight_bytes = 0
+    if path.is_file():
+        if path.suffix == ".safetensors":
+            try:
+                with safe_open(path, framework="pt", device="cpu") as ckpt:
+                    weight_bytes = sum(math.prod((t := ckpt.get_slice(n)).get_shape()) * _INT_DTYPE_BYTES.get(str(t.get_dtype()), 2) for n in ckpt.keys())
+            except (OSError, SafetensorError) as exc:
+                raise ValueError(f"Could not inspect Pneuma model {path}: {exc}") from exc
+        else:
+            weight_bytes = path.stat().st_size
+    return resource.ResourceProfile(resident_vram=weight_bytes + 2 * GIB, active_ram=RAM_WORKSPACE, active_vram=GIB)
+
+
+def convert(request: ConversionRequest, job: resource.ManagedJob, send_event: Callable[[WorkerEvent | resource.QueuedEvent], None]) -> None:
+    payload = encode_event(request)
+    loading_model = processing = False
+
+    def on_progress(lease: resource.WorkerLease, event: ProgressEvent, sent: bool) -> bool:
+        nonlocal loading_model, processing
+        loading_model = loading_model or event.state == "loading"
+        if sent and not processing and event.state == "converting" and (request.model == "none" or (loading_model and event.message.startswith("Extracted F0 with "))):
+            lease.set_state("running")
+            processing = True
+        return sent
+
+    resource.run_worker_job(
+        job, resource.WorkerKey("pneuma", request.model), _profile(request.model),
+        "api.pneuma.worker", (gpu.device,), name=f"pneuma:{request.model}", label="Pneuma", model_id=request.model,
+        payload_fn=lambda: payload, validator=WORKER_EVENT_VALIDATOR,
+        make_progress=lambda msg, state: ProgressEvent(message=msg, model=request.model, state=cast(WorkerState, state)),
+        send_event=send_event, job_logger=logger, on_progress=on_progress,
+    )
+
+
+async def handle_request(request: Request) -> Response:
+    return await handle_msgpack_job(
+        request, operation="Pneuma conversion", max_bytes=65 * 1024 * 1024,
+        label="Pneuma request", max_label="65 MiB", validator=CONVERSION_REQUEST_VALIDATOR,
+        thread_name="pneuma-request", run_job=convert,
+        on_accepted=lambda client, req: server_logger.info("Accepted Pneuma request from %s model=%s audio_bytes=%d", client, req.model, len(raw_audio_bytes(req.audio))),
+    )

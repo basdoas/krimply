@@ -1,120 +1,76 @@
 //! Syntax-only formatting and explicitly requested atomic source replacement.
-use crate::{Args, diagnostic};
+use crate::{Args, atomic_file, diagnostic, ensure, read_path_bounded};
 use ebi_lang::{Sources, formatter::format_source, is_source_extension};
-use std::{
-    io::{Read, Write},
-    path::Path,
-};
+use std::io::Write;
+
+fn format_utf8<'a>(
+    args: &Args,
+    source: &str,
+    bytes: &'a [u8],
+) -> Result<(&'a str, String), String> {
+    let original = std::str::from_utf8(bytes).map_err(|e| format!("source must be UTF-8: {e}"))?;
+    let formatted = format_source(source, original, args.format, args.limits.max_parse_steps)
+        .map_err(|e| diagnostic(&e, args.json))?;
+    Ok((original, formatted))
+}
 
 pub(crate) fn run(args: &Args) -> Result<u8, String> {
-    if args.write
-        && !args
-            .path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(is_source_extension)
-    {
-        return Err("--write only replaces .ebi source files".into());
-    }
-    let limits = args.limits();
-    let mut bytes = Vec::new();
-    if args.path == Path::new("-") {
-        std::io::stdin()
-            .lock()
-            .take(limits.max_source_bytes as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-    } else {
-        std::fs::File::open(&args.path)
-            .map_err(|error| format!("cannot open source {}: {error}", args.path.display()))?
-            .take(limits.max_source_bytes as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-    }
-    if bytes.len() > limits.max_source_bytes {
+    let is_ebi = args
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_source_extension);
+    ensure(
+        !args.write || is_ebi,
+        "--write only replaces .ebi source files",
+    )?;
+    let limit = args.limits.max_source_bytes;
+    let bytes = read_path_bounded(&args.path, limit)?;
+    if bytes.len() > limit {
         return Err(format!(
-            "source exceeds the {}-byte formatting input limit",
-            limits.max_source_bytes
+            "source exceeds the {limit}-byte formatting input limit"
         ));
     }
-    let original =
-        String::from_utf8(bytes).map_err(|error| format!("source must be UTF-8: {error}"))?;
     let source = args.path.to_str().ok_or("source path must be UTF-8")?;
-    let formatted = format_source(
-        source,
-        &original,
-        args.format_options(),
-        limits.max_parse_steps,
-    )
-    .map_err(|error| diagnostic(&error, args.json))?;
+    let (original, formatted) = format_utf8(args, source, &bytes)?;
     let changed = formatted != original;
     if args.write && changed {
-        let target = args
-            .path
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
-        let metadata = std::fs::metadata(&target).map_err(|error| error.to_string())?;
-        if !metadata.is_file() || metadata.permissions().readonly() {
-            return Err("source is not a writable regular file".into());
-        }
-        let directory = target.parent().ok_or("source has no parent directory")?;
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".ebi-fmt-")
-            .tempfile_in(directory)
-            .map_err(|error| error.to_string())?;
-        temporary
-            .write_all(formatted.as_bytes())
-            .map_err(|error| error.to_string())?;
-        temporary
-            .as_file()
-            .set_permissions(metadata.permissions())
-            .map_err(|error| error.to_string())?;
-        temporary
-            .as_file()
-            .sync_all()
-            .map_err(|error| error.to_string())?;
-        let mut current = Vec::new();
-        std::fs::File::open(&target)
-            .map_err(|error| error.to_string())?
-            .take(limits.max_source_bytes as u64 + 1)
-            .read_to_end(&mut current)
-            .map_err(|error| error.to_string())?;
-        if current != original.as_bytes() {
-            return Err(
-                "source changed while formatting; retry after the current edit is saved".into(),
-            );
-        }
-        temporary
-            .persist(&target)
-            .map_err(|error| format!("cannot publish formatted source: {error}"))?;
+        let target = args.path.canonicalize().map_err(|e| e.to_string())?;
+        let metadata = std::fs::metadata(&target).map_err(|e| e.to_string())?;
+        ensure(
+            metadata.is_file() && !metadata.permissions().readonly(),
+            "source is not a writable regular file",
+        )?;
+        atomic_file(&target, ".ebi-fmt-", "", |temp| {
+            temp.write_all(formatted.as_bytes())
+                .map_err(|e| e.to_string())?;
+            temp.as_file()
+                .set_permissions(metadata.permissions())
+                .map_err(|e| e.to_string())?;
+            temp.as_file().sync_all().map_err(|e| e.to_string())?;
+            ensure(
+                read_path_bounded(&target, limit)? == original.as_bytes(),
+                "source changed while formatting; retry after the current edit is saved",
+            )
+        })
+        .map_err(|e| format!("cannot publish formatted source: {e}"))?;
     }
     let accepted = !args.format_check || !changed;
     if args.json {
-        let mut result = serde_json::json!({"ok":accepted,"source":args.path,"changed":changed,"written":args.write&&changed});
+        let mut result = serde_json::json!({
+            "ok": accepted, "source": args.path, "changed": changed, "written": args.write && changed
+        });
         if !args.format_check && !args.write {
             result["formatted"] = formatted.into();
         }
         println!("{result}");
-    } else if args.format_check {
-        println!(
-            "{}: {}",
-            if changed {
-                "Needs formatting"
-            } else {
-                "Formatted"
-            },
-            args.path.display()
-        );
-    } else if args.write {
-        println!(
-            "{}: {}",
-            if changed {
-                "Formatted"
-            } else {
-                "Already formatted"
-            },
-            args.path.display()
-        );
+    } else if args.format_check || args.write {
+        let status = match (args.format_check, changed) {
+            (true, true) => "Needs formatting",
+            (false, false) => "Already formatted",
+            _ => "Formatted",
+        };
+        println!("{status}: {}", args.path.display());
     } else {
         print!("{formatted}");
     }
@@ -128,17 +84,15 @@ pub(crate) fn check_lint(
     lint: &mut ebi_lang::LintReport,
 ) -> Result<(), String> {
     let bytes = sources.read(entry)?;
-    let original =
-        std::str::from_utf8(&bytes).map_err(|error| format!("source must be UTF-8: {error}"))?;
-    let formatted = format_source(
-        entry,
-        original,
-        args.format_options(),
-        args.limits().max_parse_steps,
-    )
-    .map_err(|error| diagnostic(&error, args.json))?;
+    let (original, formatted) = format_utf8(args, entry, &bytes)?;
     if formatted != original {
-        lint.diagnostics.push(ebi_lang::LintDiagnostic {severity:ebi_lang::LintSeverity::Warning,code:"F101".into(),message:"source is not canonically formatted; run shrimply ebi fmt FILE --write (or --check to validate without writing)".into(),source:entry.into(),span:ebi_core::Span {line:1,column:1,..Default::default()}});
+        lint.diagnostics.push(ebi_lang::LintDiagnostic {
+            severity: ebi_lang::LintSeverity::Warning,
+            code: "F101".into(),
+            message: "source is not canonically formatted; run shrimply ebi fmt FILE --write (or --check to validate without writing)".into(),
+            source: entry.into(),
+            span: ebi_core::Span { line: 1, column: 1, ..Default::default() },
+        });
     }
     Ok(())
 }

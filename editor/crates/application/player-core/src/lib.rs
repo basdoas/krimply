@@ -5,12 +5,12 @@ pub use audio::connect_audio_playback;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 use panko_core::{Fraction, frame_index, time_from_frame, time_from_signed_frame};
 use shrimply_project_document::project::{
     ItemAddress, Project, SequenceScopeId, Time, TrackAddress, default_playback_speed,
-    scaled_time_delta,
+    playback_speed_is_negative, scaled_time_delta,
 };
 
 pub type SharedPlayerState = Rc<RefCell<PlayerState>>;
@@ -74,52 +74,53 @@ pub struct Collaborator {
     pub selected_tracks: Vec<TrackAddress>,
 }
 
+type ListenerEntry = (
+    &'static str,
+    Rc<dyn Fn(PlayerEvent)>,
+    Option<Rc<dyn Fn() -> bool>>,
+);
+
 pub struct PlayerState {
-    position: Time,
-    duration: Time,
-    frame_rate: Fraction,
-    playing: bool,
-    scrubbing: bool,
-    playback_speed: Fraction,
-    clock: Option<PlaybackAnchor>,
+    state: Snapshot,
+    clock: Option<(Time, Instant)>,
     #[cfg(feature = "audio")]
     audio_player: std::rc::Weak<shrimply_audio_engine::AudioPlayer>,
-    revision: u64,
     listeners: Vec<ListenerEntry>,
     collaborators: Rc<[Collaborator]>,
 }
 
-#[derive(Clone, Copy)]
-struct PlaybackAnchor {
-    position: Time,
-    started_at: Instant,
-}
-
-type PlayerListener = Rc<dyn Fn(PlayerEvent)>;
-type ListenerAlive = Rc<dyn Fn() -> bool>;
-
-struct ListenerEntry {
-    label: &'static str,
-    listener: PlayerListener,
-    alive: Option<ListenerAlive>,
-}
-
 pub fn new(duration: Time, frame_rate: Fraction) -> SharedPlayerState {
-    assert_positive_frame_rate(frame_rate);
+    assert_positive(frame_rate, "playback frame rate");
     Rc::new(RefCell::new(PlayerState {
-        position: Time::ZERO,
-        duration: duration.max(Time::ZERO),
-        frame_rate,
-        playing: false,
-        scrubbing: false,
-        playback_speed: default_playback_speed(),
+        state: Snapshot {
+            position: Time::ZERO,
+            duration: duration.max(Time::ZERO),
+            frame_rate,
+            playing: false,
+            scrubbing: false,
+            playback_speed: default_playback_speed(),
+            revision: 0,
+        },
         clock: None,
         #[cfg(feature = "audio")]
         audio_player: std::rc::Weak::new(),
-        revision: 0,
         listeners: Vec::new(),
         collaborators: Rc::from([]),
     }))
+}
+
+pub fn from_project(project: &Project) -> SharedPlayerState {
+    let duration = project.duration();
+    let player = new(duration, project.fps);
+    if let Some(position) = project.cursor_position {
+        let position = if duration > Time::ZERO {
+            position.min(last_frame_time(duration, project.fps))
+        } else {
+            position
+        };
+        seek_time(&player, position);
+    }
+    player
 }
 
 pub fn connect_named(
@@ -127,11 +128,10 @@ pub fn connect_named(
     label: &'static str,
     listener: impl Fn(PlayerEvent) + 'static,
 ) {
-    state.borrow_mut().listeners.push(ListenerEntry {
-        label,
-        listener: Rc::new(listener),
-        alive: None,
-    });
+    state
+        .borrow_mut()
+        .listeners
+        .push((label, Rc::new(listener), None));
 }
 
 pub fn connect_while_alive_named(
@@ -140,16 +140,14 @@ pub fn connect_while_alive_named(
     alive: impl Fn() -> bool + 'static,
     listener: impl Fn(PlayerEvent) + 'static,
 ) {
-    // Use for UI owned by rebuildable trees. Plain connect leaks stale callbacks.
-    state.borrow_mut().listeners.push(ListenerEntry {
-        label,
-        listener: Rc::new(listener),
-        alive: Some(Rc::new(alive)),
-    });
+    state
+        .borrow_mut()
+        .listeners
+        .push((label, Rc::new(listener), Some(Rc::new(alive))));
 }
 
 pub fn snapshot(state: &SharedPlayerState) -> Snapshot {
-    snapshot_inner(&state.borrow())
+    state.borrow().state
 }
 
 pub fn collaborators(state: &SharedPlayerState) -> Rc<[Collaborator]> {
@@ -157,182 +155,188 @@ pub fn collaborators(state: &SharedPlayerState) -> Rc<[Collaborator]> {
 }
 
 pub fn set_collaborators(state: &SharedPlayerState, collaborators: Vec<Collaborator>) {
-    update(state, |state| {
-        if state.collaborators.as_ref() == collaborators.as_slice() {
-            return None;
-        }
-        state.collaborators = collaborators.into();
-        Some(PlayerEvent::Presence)
+    update(state, |s| {
+        (s.collaborators.as_ref() != collaborators.as_slice()).then(|| {
+            s.collaborators = collaborators.into();
+            PlayerEvent::Presence
+        })
     });
 }
 
-/// The authoritative rational project time.
 pub fn current_time(state: &SharedPlayerState) -> Time {
-    state.borrow().position
+    state.borrow().state.position
 }
 
 pub fn refresh_project(state: &SharedPlayerState, change: ProjectChange) {
-    update(state, |state| {
+    update(state, |s| {
         let now = Instant::now();
-        advance_to(state, now, false);
+        advance_to(s, now, false);
         if let Some(frame_rate) = change.frame_rate {
-            assert_positive_frame_rate(frame_rate);
-            state.frame_rate = frame_rate;
-            state.position = state.position.snapped(frame_step(frame_rate));
+            assert_positive(frame_rate, "playback frame rate");
+            s.state.frame_rate = frame_rate;
+            s.state.position = s.state.position.snapped(frame_step(frame_rate));
         }
         if let Some(duration) = change.duration {
-            state.duration = duration.max(Time::ZERO);
+            s.state.duration = duration.max(Time::ZERO);
         }
         if change.audio {
-            reset_clock(state, now);
+            reset_clock(s, now);
         }
-        state.revision = state.revision.wrapping_add(1);
+        s.state.revision = s.state.revision.wrapping_add(1);
         Some(PlayerEvent::Project(change))
     });
 }
 
 pub fn seek_time(state: &SharedPlayerState, requested: Time) {
-    update(state, |state| {
-        seek_inner(state, requested, PositionChange::Seek)
-    });
+    seek(state, requested, PositionChange::Seek);
 }
 
 pub fn seek_step(state: &SharedPlayerState, requested: Time) {
-    update(state, |state| {
-        seek_inner(state, requested, PositionChange::Step)
-    });
+    seek(state, requested, PositionChange::Step);
 }
 
-pub fn step_frames(state: &SharedPlayerState, delta: i32) {
-    let snapshot = snapshot(state);
-    let frame = frame_index(snapshot.position, snapshot.frame_rate).unwrap_or(0);
-    let target = frame.saturating_add(i64::from(delta)).max(0);
-    if let Some(position) = time_from_signed_frame(target, snapshot.frame_rate) {
-        seek_step(state, position);
+/// The duration is exclusive, including when it ends partway through a frame.
+pub fn last_frame_time(end: Time, rate: Fraction) -> Time {
+    time_from_frame(end.as_frame_ceil(rate).saturating_sub(1), rate)
+        .expect("validated playback frame rate")
+}
+
+pub fn step_frames(state: &SharedPlayerState, delta: i32, range: Option<[Time; 2]>) {
+    set_playing(state, false);
+    let snap = snapshot(state);
+    let [start, end] = range.unwrap_or([Time::ZERO, snap.duration]);
+    let first = start.as_frame_ceil(snap.frame_rate);
+    let last = end
+        .as_frame_ceil(snap.frame_rate)
+        .saturating_sub(1)
+        .max(first);
+    let target = snap
+        .position
+        .as_frame(snap.frame_rate)
+        .saturating_add_signed(i64::from(delta))
+        .clamp(first, last);
+    if let Some(pos) = time_from_frame(target, snap.frame_rate) {
+        seek_step(state, pos);
     }
 }
 
-/// Interaction quality hint; seeking itself remains the source of position events.
 pub fn set_scrubbing(state: &SharedPlayerState, scrubbing: bool) {
-    state.borrow_mut().scrubbing = scrubbing;
+    state.borrow_mut().state.scrubbing = scrubbing;
 }
 
 pub fn set_duration(state: &SharedPlayerState, duration: Time) {
-    update(state, |state| {
+    update(state, |s| {
         let duration = duration.max(Time::ZERO);
-        if state.duration == duration {
-            return None;
-        }
-        state.duration = duration;
-        Some(PlayerEvent::State(StateChange {
-            duration: true,
-            ..StateChange::default()
-        }))
+        (s.state.duration != duration).then(|| {
+            s.state.duration = duration;
+            PlayerEvent::State(StateChange {
+                duration: true,
+                ..Default::default()
+            })
+        })
     });
 }
 
 pub fn set_playing(state: &SharedPlayerState, playing: bool) {
-    set_playing_at(state, playing, Instant::now());
+    set_transport(state, playing, None);
 }
 
-/// Lifecycle events may be processed after file I/O; their clock cutoff is the event time.
-pub fn set_playing_at(state: &SharedPlayerState, playing: bool, now: Instant) {
-    update(state, |state| {
-        if playing {
-            state.scrubbing = false;
-        }
-        let position_changed = advance_to(state, now, !playing);
-        if state.playing == playing {
-            return position_changed.then_some(PlayerEvent::State(StateChange {
-                position: Some(PositionChange::Playback),
-                ..StateChange::default()
-            }));
-        }
-        tracing::trace!(
-            "Player playing changed: {} -> {} at {}",
-            state.playing,
-            playing,
-            state.position.as_label()
-        );
-        let speed_changed = state.playback_speed != default_playback_speed();
-        state.playback_speed = default_playback_speed();
-        state.playing = playing;
-        reset_clock(state, now);
-        Some(PlayerEvent::State(StateChange {
-            position: position_changed.then_some(PositionChange::Playback),
-            playing: true,
-            playback_speed: speed_changed,
-            ..StateChange::default()
-        }))
-    });
+pub fn toggle_playing(state: &SharedPlayerState, range: Option<[Time; 2]>) {
+    let snap = snapshot(state);
+    let [start, end] = range.unwrap_or([Time::ZERO, snap.duration]);
+    if !snap.playing
+        && (snap.position < start || snap.position >= last_frame_time(end, snap.frame_rate))
+    {
+        seek_time(state, start);
+    }
+    set_playing(state, !snap.playing);
 }
 
-pub fn set_playback_speed(state: &SharedPlayerState, playback_speed: Fraction) {
-    assert!(
-        time_from_frame(0, playback_speed).is_some(),
-        "playback speed must be positive"
-    );
-    update(state, |state| {
-        let now = Instant::now();
-        let position_changed = advance_to(state, now, false);
-        if state.playback_speed == playback_speed {
-            return position_changed.then_some(PlayerEvent::State(StateChange {
-                position: Some(PositionChange::Playback),
-                ..StateChange::default()
-            }));
-        }
-        tracing::info!(
-            "Player playback speed changed: {} -> {}",
-            state.playback_speed,
-            playback_speed
-        );
-        state.playback_speed = playback_speed;
-        reset_clock(state, now);
-        Some(PlayerEvent::State(StateChange {
-            position: position_changed.then_some(PositionChange::Playback),
-            playback_speed: true,
-            ..StateChange::default()
-        }))
-    });
+pub fn step_playback_speed_forward(state: &SharedPlayerState) {
+    let snap = snapshot(state);
+    let n = shrimply_project_document::project::fraction_numerator(snap.playback_speed);
+    let speed = if !snap.playing || n <= 0 {
+        default_playback_speed()
+    } else {
+        Fraction::new_raw(
+            if n < 2 {
+                2
+            } else if n < 4 {
+                4
+            } else {
+                8
+            },
+            1,
+        )
+    };
+    set_transport(state, true, Some(speed));
+}
+
+pub fn step_playback_speed_reverse(state: &SharedPlayerState) {
+    let snap = snapshot(state);
+    let n = shrimply_project_document::project::fraction_numerator(snap.playback_speed);
+    let mag: i64 = if !snap.playing || n >= 0 {
+        1
+    } else if -n < 2 {
+        2
+    } else if -n < 4 {
+        4
+    } else {
+        8
+    };
+    let speed = panko_core::fraction_new(-mag, 1);
+    set_transport(state, true, Some(speed));
 }
 
 pub fn tick(state: &SharedPlayerState) {
-    update(state, |state| {
-        let position_changed = advance_to(state, Instant::now(), false);
-        position_changed.then_some(PlayerEvent::State(StateChange {
-            position: Some(PositionChange::Playback),
-            ..StateChange::default()
+    update(state, |s| {
+        let previous = s.state.position;
+        let stopped = advance_to(s, Instant::now(), false);
+        let speed_changed = stopped && s.state.playback_speed != default_playback_speed();
+        if stopped {
+            s.state.playing = false;
+            s.state.playback_speed = default_playback_speed();
+            s.clock = None;
+        }
+        let moved = previous != s.state.position;
+        (moved || stopped).then_some(PlayerEvent::State(StateChange {
+            position: moved.then_some(PositionChange::Playback),
+            playing: stopped,
+            playback_speed: speed_changed,
+            ..Default::default()
         }))
     });
 }
 
 /// Wake at the next nearest-frame boundary of the anchored playback clock.
-/// Other UI wakeups must not restart this deadline and lose project frames.
 pub fn next_update(state: &SharedPlayerState, minimum_interval: Duration) -> Option<Duration> {
     assert!(
         !minimum_interval.is_zero(),
         "playback wake interval must be positive"
     );
-    let state = state.borrow();
-    let anchor = state.clock?;
+    let s = state.borrow();
+    let anchor = s.clock?;
     let now = Instant::now();
-    let elapsed = now.saturating_duration_since(anchor.started_at);
-    let step = frame_step(state.frame_rate).seconds / state.playback_speed;
+    let elapsed = Time::from_duration(now.saturating_duration_since(anchor.1));
+    let step = frame_step(s.state.frame_rate).seconds / s.state.playback_speed.abs();
     let interval = Time::from_duration(minimum_interval);
     let delay = if step < interval.seconds {
-        // Fast playback samples at host cadence, without restarting its anchor on UI events.
-        let refresh_rate = Fraction::from(1_u64) / interval.seconds;
-        let next = frame_index(Time::from_duration(elapsed), refresh_rate)
+        let rate = Fraction::from(1_u64) / interval.seconds;
+        let next = frame_index(elapsed, rate)
             .expect("validated refresh cadence")
             .checked_add(1)
             .expect("playback refresh index overflow");
-        time_from_signed_frame(next, refresh_rate)
+        time_from_signed_frame(next, rate)
             .expect("validated refresh cadence")
-            .saturating_sub(Time::from_duration(elapsed))
+            .saturating_sub(elapsed)
     } else {
-        let position = playback_time_at(&state, anchor, now);
         Time {
-            seconds: state.position.signed_sub(position).seconds / state.playback_speed
+            seconds: s
+                .state
+                .position
+                .signed_sub(playback_time_at(&s, anchor, now))
+                .seconds
+                / s.state.playback_speed
                 + step / Fraction::from(2_u64),
         }
     };
@@ -343,139 +347,154 @@ pub fn next_update(state: &SharedPlayerState, minimum_interval: Duration) -> Opt
     )
 }
 
-pub fn step_playback_speed_forward(state: &SharedPlayerState) {
-    let snapshot = snapshot(state);
-    if !snapshot.playing {
-        set_playback_speed(state, default_playback_speed());
-        set_playing(state, true);
-        return;
+fn set_transport(state: &SharedPlayerState, playing: bool, speed: Option<Fraction>) {
+    if let Some(speed) = speed {
+        assert!(
+            panko_core::fraction_is_finite(speed)
+                && !shrimply_project_document::project::playback_speed_is_zero(speed),
+            "playback speed must be finite and non-zero, got {speed}"
+        );
     }
-
-    let next = match shrimply_project_document::project::fraction_numerator(snapshot.playback_speed)
-    {
-        value if value < 2 => 2,
-        value if value < 4 => 4,
-        _ => 8,
-    };
-    set_playback_speed(state, Fraction::new_raw(next, 1));
+    update(state, |s| {
+        let now = Instant::now();
+        if playing {
+            s.state.scrubbing = false;
+        }
+        let previous = s.state.position;
+        advance_to(s, now, !playing);
+        let moved = previous != s.state.position;
+        let playing_changed = s.state.playing != playing;
+        let next_speed = speed.unwrap_or_else(|| {
+            if playing_changed {
+                default_playback_speed()
+            } else {
+                s.state.playback_speed
+            }
+        });
+        let speed_changed = s.state.playback_speed != next_speed;
+        if !playing_changed && !speed_changed {
+            return moved.then_some(PlayerEvent::State(StateChange {
+                position: Some(PositionChange::Playback),
+                ..Default::default()
+            }));
+        }
+        if playing_changed {
+            tracing::trace!(
+                "Player playing changed: {} -> {} at {}",
+                s.state.playing,
+                playing,
+                s.state.position.as_label()
+            );
+        } else {
+            tracing::info!(
+                "Player playback speed changed: {} -> {}",
+                s.state.playback_speed,
+                next_speed
+            );
+        }
+        s.state.playing = playing;
+        s.state.playback_speed = next_speed;
+        reset_clock(s, now);
+        Some(PlayerEvent::State(StateChange {
+            position: moved.then_some(PositionChange::Playback),
+            playing: playing_changed,
+            playback_speed: speed_changed,
+            ..Default::default()
+        }))
+    });
 }
 
-pub fn toggle_playing(state: &SharedPlayerState) {
-    let snapshot = snapshot(state);
-    set_playing(state, !snapshot.playing);
+fn seek(state: &SharedPlayerState, requested: Time, change: PositionChange) {
+    update(state, |s| {
+        let position = requested
+            .max(Time::ZERO)
+            .snapped(frame_step(s.state.frame_rate));
+        if s.state.position == position {
+            return None;
+        }
+        tracing::trace!(
+            "Player seek: {} -> {}",
+            s.state.position.as_label(),
+            position.as_label()
+        );
+        s.state.position = position;
+        reset_clock(s, Instant::now());
+        Some(PlayerEvent::State(StateChange {
+            position: Some(change),
+            ..Default::default()
+        }))
+    });
 }
 
-fn snapshot_inner(state: &PlayerState) -> Snapshot {
-    Snapshot {
-        position: state.position,
-        duration: state.duration,
-        frame_rate: state.frame_rate,
-        playing: state.playing,
-        scrubbing: state.scrubbing,
-        playback_speed: state.playback_speed,
-        revision: state.revision,
-    }
-}
-
-fn seek_inner(
-    state: &mut PlayerState,
-    requested: Time,
-    change: PositionChange,
-) -> Option<PlayerEvent> {
-    let position = requested
+/// Advance the clock and report whether playback reached its boundary.
+fn advance_to(s: &mut PlayerState, now: Instant, stopping: bool) -> bool {
+    let Some(anchor) = s.clock else { return false };
+    let pos = playback_time_at(s, anchor, now)
         .max(Time::ZERO)
-        .snapped(frame_step(state.frame_rate));
-    if state.position == position {
-        return None;
-    }
-    let previous = state.position;
-    state.position = position;
-    reset_clock(state, Instant::now());
-    tracing::trace!(
-        "Player seek: {} -> {}",
-        previous.as_label(),
-        position.as_label()
-    );
-    Some(PlayerEvent::State(StateChange {
-        position: Some(change),
-        ..StateChange::default()
-    }))
-}
-
-fn advance_to(state: &mut PlayerState, now: Instant, stopping: bool) -> bool {
-    let Some(anchor) = state.clock else {
-        return false;
-    };
-    let position = playback_time_at(state, anchor, now).snapped(frame_step(state.frame_rate));
-    // Device latency estimates can fluctuate. Only an explicit stop may apply
-    // an earlier event time to a playhead that has already advanced.
-    let position = if stopping {
-        position
+        .snapped(frame_step(s.state.frame_rate));
+    let reverse = playback_speed_is_negative(s.state.playback_speed);
+    s.state.position = if stopping {
+        pos
+    } else if reverse {
+        pos.min(s.state.position)
     } else {
-        position.max(state.position)
+        pos.max(s.state.position)
     };
-    std::mem::replace(&mut state.position, position) != position
+    if reverse {
+        return s.state.position == Time::ZERO;
+    }
+    if s.state.position < s.state.duration {
+        return false;
+    }
+    s.state.position = last_frame_time(s.state.duration, s.state.frame_rate);
+    true
 }
 
-fn playback_time_at(state: &PlayerState, anchor: PlaybackAnchor, now: Instant) -> Time {
+fn playback_time_at(s: &PlayerState, (origin, started_at): (Time, Instant), now: Instant) -> Time {
     #[cfg(feature = "audio")]
-    if let Some(position) = state
+    if let Some(pos) = s
         .audio_player
         .upgrade()
-        .and_then(|audio| audio.playback_time_at(now))
+        .and_then(|a| a.playback_time_at(now))
     {
-        return position;
+        return pos;
     }
-    let elapsed = now.saturating_duration_since(anchor.started_at);
-    let delta = scaled_time_delta(Time::from_duration(elapsed), state.playback_speed);
-    anchor.position.saturating_add(delta)
+    origin
+        .saturating_add(scaled_time_delta(
+            Time::from_duration(now.saturating_duration_since(started_at)),
+            s.state.playback_speed,
+        ))
+        .max(Time::ZERO)
 }
 
-fn reset_clock(state: &mut PlayerState, now: Instant) {
-    state.clock = state.playing.then_some(PlaybackAnchor {
-        position: state.position,
-        started_at: now,
-    });
+fn reset_clock(s: &mut PlayerState, now: Instant) {
+    s.clock = s.state.playing.then_some((s.state.position, now));
 }
 
 fn frame_step(frame_rate: Fraction) -> Time {
     time_from_frame(1, frame_rate).expect("validated playback FPS must produce an exact frame step")
 }
 
-fn assert_positive_frame_rate(frame_rate: Fraction) {
+fn assert_positive(rate: Fraction, label: &str) {
     assert!(
-        time_from_frame(0, frame_rate).is_some(),
-        "playback frame rate must be positive"
+        time_from_frame(0, rate).is_some(),
+        "{label} must be positive"
     );
 }
 
 fn update(state: &SharedPlayerState, change: impl FnOnce(&mut PlayerState) -> Option<PlayerEvent>) {
     let (event, listeners) = {
-        let mut state = state.borrow_mut();
-        let Some(event) = change(&mut state) else {
-            return;
-        };
-        state
-            .listeners
-            .retain(|entry| entry.alive.as_ref().is_none_or(|alive| alive()));
-        let listeners = state
-            .listeners
-            .iter()
-            .map(|entry| (entry.label, entry.listener.clone(), entry.alive.clone()))
-            .collect::<Vec<_>>();
-        (event, listeners)
+        let mut s = state.borrow_mut();
+        let Some(event) = change(&mut s) else { return };
+        s.listeners
+            .retain(|(_, _, alive)| alive.as_ref().is_none_or(|a| a()));
+        (event, s.listeners.clone())
     };
-
-    let listener_count = listeners.len();
-    let _span = tracing::debug_span!(
-        "player.dispatch",
-        event = ?event,
-        listener_count,
-    )
-    .entered();
+    let _span =
+        tracing::debug_span!("player.dispatch", ?event, listener_count = listeners.len()).entered();
     let _measurement = shrimply_profiling::measure("Player / Dispatch");
     for (index, (label, listener, alive)) in listeners.into_iter().enumerate() {
-        if alive.as_ref().is_some_and(|alive| !alive()) {
+        if alive.as_ref().is_some_and(|a| !a()) {
             continue;
         }
         let _listener_span = tracing::debug_span!("player.listener", label, index).entered();
@@ -487,33 +506,4 @@ fn update(state: &SharedPlayerState, change: impl FnOnce(&mut PlayerState) -> Op
             "player listener end {label} event={event:?}"
         ));
     }
-}
-
-pub fn change_history(
-    project: &Rc<RefCell<Project>>,
-    player: &SharedPlayerState,
-    change: fn(&mut Project) -> bool,
-) {
-    if !change(&mut project.borrow_mut()) {
-        return;
-    }
-    let (duration, frame_rate) = {
-        let project = project.borrow();
-        (project.duration(), project.fps)
-    };
-    refresh_project(
-        player,
-        ProjectChange {
-            duration: Some(duration),
-            frame_rate: Some(frame_rate),
-            audio: true,
-            audio_beats: true,
-            audio_waveforms: true,
-            video: true,
-            live_preview: false,
-            captions: true,
-            inspector: true,
-            ..Default::default()
-        },
-    );
 }

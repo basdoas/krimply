@@ -119,13 +119,22 @@ impl HardwareDevice {
     /// Hardware decoding for consumers which need addressable pixels. A MediaCodec
     /// device without an output surface delivers its decoded YUV buffers to FFmpeg.
     pub fn hardware_for_readback(parameters: &ffmpeg::codec::Parameters) -> Result<Self, String> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
         use sys::AVHWDeviceType::*;
+        static CACHE: OnceLock<Mutex<HashMap<sys::AVHWDeviceType, HardwareDevice>>> =
+            OnceLock::new();
         #[cfg(target_os = "android")]
         let kinds = [AV_HWDEVICE_TYPE_MEDIACODEC];
         #[cfg(target_os = "macos")]
         let kinds = [AV_HWDEVICE_TYPE_VIDEOTOOLBOX];
         #[cfg(target_os = "windows")]
-        let kinds = [AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_CUDA];
+        let kinds = [
+            AV_HWDEVICE_TYPE_CUDA,
+            AV_HWDEVICE_TYPE_QSV,
+            AV_HWDEVICE_TYPE_D3D11VA,
+            AV_HWDEVICE_TYPE_AMF,
+        ];
         #[cfg(target_os = "linux")]
         let kinds = [AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_VAAPI];
         #[cfg(not(any(
@@ -135,13 +144,31 @@ impl HardwareDevice {
             target_os = "macos"
         )))]
         let kinds = [];
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let mut reasons = Vec::new();
         for kind in kinds {
             if hardware_codec(parameters, kind).is_none() {
                 continue;
             }
+            // Only share thread-safe device handles globally; VAAPI's VADisplay is not
+            // thread-safe across concurrent decoder lanes, and D3D11VA can experience
+            // device-loss/reset.
+            let shareable = matches!(kind, AV_HWDEVICE_TYPE_CUDA | AV_HWDEVICE_TYPE_VIDEOTOOLBOX);
+            if shareable
+                && let Some(device) = cache.lock().expect("hw device cache").get(&kind).cloned()
+            {
+                return Ok(device);
+            }
             match Self::create(kind, None) {
-                Ok(device) => return Ok(device),
+                Ok(device) => {
+                    if shareable {
+                        cache
+                            .lock()
+                            .expect("hw device cache")
+                            .insert(kind, device.clone());
+                    }
+                    return Ok(device);
+                }
                 Err(error) => reasons.push(error),
             }
         }
@@ -152,28 +179,44 @@ impl HardwareDevice {
     }
 }
 
-pub struct VideoDecoder(ffmpeg::decoder::Video);
+pub struct VideoDecoder {
+    inner: ffmpeg::decoder::Video,
+    scratch: ffmpeg::frame::Video,
+}
 
 impl VideoDecoder {
+    fn new(inner: ffmpeg::decoder::Video) -> Self {
+        Self {
+            inner,
+            scratch: ffmpeg::frame::Video::empty(),
+        }
+    }
+
     pub fn info(&self) -> &ffmpeg::decoder::Video {
-        &self.0
+        &self.inner
     }
 
     pub fn submit(&mut self, packet: Option<&ffmpeg::Packet>) -> Result<(), ffmpeg::Error> {
         match packet {
-            Some(packet) => self.0.send_packet(packet),
-            None => self.0.send_eof(),
+            Some(packet) => self.inner.send_packet(packet),
+            None => self.inner.send_eof(),
         }
     }
 
     pub fn receive(&mut self) -> Result<ffmpeg::frame::Video, ffmpeg::Error> {
-        let mut frame = ffmpeg::frame::Video::empty();
-        self.0.receive_frame(&mut frame)?;
-        Ok(frame)
+        self.inner.receive_frame(&mut self.scratch)?;
+        Ok(std::mem::replace(
+            &mut self.scratch,
+            ffmpeg::frame::Video::empty(),
+        ))
+    }
+
+    pub fn set_skip_frame(&mut self, discard: sys::AVDiscard) {
+        unsafe { (*self.inner.as_mut_ptr()).skip_frame = discard };
     }
 
     pub fn flush(&mut self) {
-        self.0.flush();
+        self.inner.flush();
     }
 }
 
@@ -217,10 +260,11 @@ impl DecoderOptions<'_> {
             let codec = ffmpeg::decoder::find(parameters.id())
                 .ok_or_else(|| format!("No software video decoder for {:?}", parameters.id()))?;
             let capabilities = codec.capabilities();
-            let (kind, count) = if capabilities.contains(Capabilities::SLICE_THREADS) {
-                (threading::Type::Slice, 4)
-            } else if capabilities.contains(Capabilities::FRAME_THREADS) {
-                (threading::Type::Frame, 2)
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 4));
+            let (kind, count) = if capabilities.contains(Capabilities::FRAME_THREADS) {
+                (threading::Type::Frame, threads)
+            } else if capabilities.contains(Capabilities::SLICE_THREADS) {
+                (threading::Type::Slice, threads)
             } else {
                 (threading::Type::None, 1)
             };
@@ -230,7 +274,7 @@ impl DecoderOptions<'_> {
             return context
                 .open_as(codec)
                 .and_then(|opened| opened.video())
-                .map(VideoDecoder)
+                .map(VideoDecoder::new)
                 .map_err(|error| format!("open {} software video decoder: {error}", codec.name()));
         };
         let codec = hardware_codec(parameters, device.kind()).ok_or_else(|| {
@@ -244,6 +288,7 @@ impl DecoderOptions<'_> {
             let reference = device.ffmpeg_reference()?;
             unsafe {
                 (*context.as_mut_ptr()).hw_device_ctx = reference;
+                (*context.as_mut_ptr()).extra_hw_frames = 4;
                 (*context.as_mut_ptr()).get_format = Some(if prefer_hardware {
                     preferred_format
                 } else {
@@ -258,7 +303,7 @@ impl DecoderOptions<'_> {
         context
             .open_as_with(codec, options)
             .and_then(|opened| opened.video())
-            .map(VideoDecoder)
+            .map(VideoDecoder::new)
             .map_err(|error| format!("open {} video decoder: {error}", codec.name()))
     }
 }
@@ -333,6 +378,8 @@ fn hardware_codec(
 fn pixel_format(kind: sys::AVHWDeviceType) -> sys::AVPixelFormat {
     match kind {
         sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA => sys::AVPixelFormat::AV_PIX_FMT_CUDA,
+        sys::AVHWDeviceType::AV_HWDEVICE_TYPE_QSV => sys::AVPixelFormat::AV_PIX_FMT_QSV,
+        sys::AVHWDeviceType::AV_HWDEVICE_TYPE_AMF => sys::AVPixelFormat::AV_PIX_FMT_AMF_SURFACE,
         sys::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA => sys::AVPixelFormat::AV_PIX_FMT_D3D11,
         sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI => sys::AVPixelFormat::AV_PIX_FMT_VAAPI,
         sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN => sys::AVPixelFormat::AV_PIX_FMT_VULKAN,

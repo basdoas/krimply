@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/asset",
+    "crates/dependency-queue",
     "crates/i18n",
     "crates/ika-fonts",
     "crates/integrations/compute-client",
@@ -17,6 +18,7 @@ members = [
     "crates/media/visual/background",
     "crates/media/visual/video/video-generation",
     "crates/media/visual/visual-modifiers",
+    "crates/model-macros",
     "crates/paint-interpolation",
     "crates/paint-model",
     "crates/panko",
@@ -41,14 +43,12 @@ version = "0.2.1"
 
 [workspace.dependencies]
 async-channel = "2"
-autodiff = "0.7"
 cached = { version = "4", default-features = false, features = ["ahash"] }
-cairo = { package = "cairo-rs", version = "0.22" }
 ebi-core = { path = "../editor/crates/ebi/crates/ebi-core" }
-ffmpeg-next = "9.1"
+ffmpeg-next = "9"
+flate2 = "1"
 fraction = "0.17"
-gdk = { package = "gdk4", version = "0.11", features = ["v4_22"] }
-glib = "0.22"
+futures-util = "0.3"
 gltf = { version = "1", features = ["KHR_texture_transform"] }
 hashbrown = { version = "0.17", features = ["serde"] }
 icu_locale = "2"
@@ -62,8 +62,6 @@ notify = "9"
 num-traits = "0.2"
 objc2-foundation = "0.3"
 oklab = "1"
-pango = "0.22"
-pangocairo = "0.22"
 panko = { path = "crates/panko" }
 panko-core = { path = "crates/panko/crates/panko-core" }
 panko-geometry = { path = "crates/panko/crates/panko-geometry" }
@@ -72,13 +70,11 @@ panko-media = { path = "crates/panko/crates/panko-media" }
 parley = { version = "0.14", default-features = false, features = ["std"] }
 pest = "2"
 pest_derive = "2"
-prost = "0.14.4"
-protoc-bin-vendored = "3.3"
-quick-xml = "0.42"
+prost = "0.14"
+protoc-bin-vendored = "3"
 rayon = "1"
 reqwest = { version = "0.13", default-features = false }
 rmp-serde = "1"
-rusqlite = "0.43"
 rust-i18n = "4"
 schemars = "1"
 serde = "1"
@@ -93,6 +89,7 @@ shrimply-audio-modifiers = { path = "crates/media/audio/audio-modifiers" }
 shrimply-background = { path = "crates/media/visual/background" }
 shrimply-compute-client = { path = "crates/integrations/compute-client" }
 shrimply-i18n = { path = "crates/i18n" }
+shrimply-model-macros = { path = "crates/model-macros" }
 shrimply-paint-edit-nori = { path = "../editor/crates/ui/paint/paint-edit-nori" }
 shrimply-paint-interpolation = { path = "crates/paint-interpolation" }
 shrimply-paint-model = { path = "crates/paint-model" }
@@ -100,6 +97,7 @@ shrimply-path-core = { path = "crates/path-core" }
 shrimply-preview-provider-nori = { path = "../editor/crates/ui/preview/preview-provider-nori" }
 shrimply-project-types = { path = "crates/project-types" }
 shrimply-property-model = { path = "crates/property-model" }
+shrimply-dependency-queue = { path = "crates/dependency-queue" }
 shrimply-resource-pipeline = { path = "crates/resource-pipeline" }
 shrimply-rpc = { path = "crates/rpc" }
 shrimply-scene-3d = { path = "crates/media/visual/3d/scene-3d" }
@@ -114,11 +112,15 @@ shrimply-video-generation = { path = "crates/media/visual/video/video-generation
 shrimply-visual-modifiers = { path = "crates/media/visual/visual-modifiers", default-features = false }
 strum = "0.28"
 tempfile = "3"
-tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread"] }
-tonic = "0.14.9"
-tonic-prost = "0.14.9"
-tonic-prost-build = "0.14.9"
+tokio = { version = "1", features = ["fs", "io-std", "macros", "rt-multi-thread", "sync", "time"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
 tracing = "0.1"
 unicode-segmentation = "1"
 uuid = "1"
 windows = "0.101"
+
+[patch.crates-io]
+naga = { path = "../target/wgpu/naga" }
+wgpu = { path = "../target/wgpu/wgpu" }

@@ -1,56 +1,68 @@
 use crate::timeline_value::*;
-use crate::{Color, Time, VideoSampleMethod};
-use hashbrown::HashSet;
+use crate::{Color, VideoSampleMethod};
 use panko::{Vec2, Vec3};
 use uuid::Uuid;
 
-pub type KeyframeSpan = Option<(Time, Time)>;
+pub use shrimply_timeline_value::{
+    KeyframeSpan, TimelineVisitor, TimelineVisitorMut, VisitTimelines, combine_spans as combine,
+    ensure_timeline_value_ids, ensure_unique_id, impl_visit_timelines, timeline_value_span,
+};
 
-pub trait ModifierModel {
+pub trait ModifierModel: VisitTimelines {
     fn display_name(&self) -> &'static str;
     fn keywords(&self) -> &'static [&'static str] {
         &[]
     }
-    fn ensure_ids(&mut self, seen: &mut HashSet<Uuid>);
-    fn keyframe_span(&self) -> KeyframeSpan;
-    fn number(&self, _id: Uuid) -> Option<&TimelineValue<f32>> {
-        None
+    fn params(&self) -> Vec<crate::Param<'_>> {
+        Vec::new()
     }
-    fn number_mut(&mut self, _id: Uuid) -> Option<&mut TimelineValue<f32>> {
-        None
+    fn number(&self, id: Uuid) -> Option<&TimelineValue<f32>> {
+        self.timeline(id)
     }
-    fn number2(&self, _id: Uuid) -> Option<&TimelineValue<panko::Vec2>> {
-        None
+    fn number_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<f32>> {
+        self.timeline_mut(id)
     }
-    fn number2_mut(&mut self, _id: Uuid) -> Option<&mut TimelineValue<panko::Vec2>> {
-        None
+    fn number2(&self, id: Uuid) -> Option<&TimelineValue<Vec2>> {
+        self.timeline(id)
     }
-    fn number3(&self, _id: Uuid) -> Option<&TimelineValue<panko::Vec3>> {
-        None
+    fn number2_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<Vec2>> {
+        self.timeline_mut(id)
     }
-    fn number3_mut(&mut self, _id: Uuid) -> Option<&mut TimelineValue<panko::Vec3>> {
-        None
+    fn number3(&self, id: Uuid) -> Option<&TimelineValue<Vec3>> {
+        self.timeline(id)
     }
-    fn color_mut(&mut self, _id: Uuid) -> Option<&mut TimelineValue<Color<u8>>> {
-        None
+    fn number3_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<Vec3>> {
+        self.timeline_mut(id)
     }
-    fn text(&self, _id: Uuid) -> Option<&TimelineValue<String>> {
-        None
+    fn color(&self, id: Uuid) -> Option<&TimelineValue<Color<u8>>> {
+        self.timeline(id)
     }
-    fn text_mut(&mut self, _id: Uuid) -> Option<&mut TimelineValue<String>> {
-        None
+    fn color_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<Color<u8>>> {
+        self.timeline_mut(id)
     }
-    fn integer(&self, _id: Uuid) -> Option<&TimelineValue<u32>> {
-        None
+    fn text(&self, id: Uuid) -> Option<&TimelineValue<String>> {
+        self.timeline(id)
     }
-    fn integer_mut(&mut self, _id: Uuid) -> Option<&mut TimelineValue<u32>> {
-        None
+    fn text_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<String>> {
+        self.timeline_mut(id)
     }
-    fn sample_method(&self, _id: Uuid) -> Option<&TimelineValue<VideoSampleMethod>> {
-        None
+    fn integer(&self, id: Uuid) -> Option<&TimelineValue<u32>> {
+        self.timeline(id)
     }
-    fn sample_method_mut(&mut self, _id: Uuid) -> Option<&mut TimelineValue<VideoSampleMethod>> {
-        None
+    fn integer_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<u32>> {
+        self.timeline_mut(id)
+    }
+    fn sample_method(&self, id: Uuid) -> Option<&TimelineValue<VideoSampleMethod>> {
+        self.timeline(id)
+    }
+    fn sample_method_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<VideoSampleMethod>> {
+        self.timeline_mut(id)
+    }
+    fn boolean(&self, id: Uuid) -> Option<&TimelineValue<TimelineBool>> {
+        self.timeline(id)
+    }
+    fn boolean_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<TimelineBool>> {
+        self.timeline_mut(id)
     }
 }
 
@@ -58,69 +70,11 @@ impl<T: ModifierModel + ?Sized> ModifierModel for Box<T> {
     fn display_name(&self) -> &'static str {
         (**self).display_name()
     }
-
     fn keywords(&self) -> &'static [&'static str] {
         (**self).keywords()
     }
-
-    fn ensure_ids(&mut self, seen: &mut HashSet<Uuid>) {
-        (**self).ensure_ids(seen)
-    }
-
-    fn keyframe_span(&self) -> KeyframeSpan {
-        (**self).keyframe_span()
-    }
-
-    fn number(&self, id: Uuid) -> Option<&TimelineValue<f32>> {
-        (**self).number(id)
-    }
-
-    fn number_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<f32>> {
-        (**self).number_mut(id)
-    }
-
-    fn number2(&self, id: Uuid) -> Option<&TimelineValue<Vec2>> {
-        (**self).number2(id)
-    }
-
-    fn number2_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<Vec2>> {
-        (**self).number2_mut(id)
-    }
-
-    fn number3(&self, id: Uuid) -> Option<&TimelineValue<Vec3>> {
-        (**self).number3(id)
-    }
-
-    fn number3_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<Vec3>> {
-        (**self).number3_mut(id)
-    }
-
-    fn color_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<Color<u8>>> {
-        (**self).color_mut(id)
-    }
-
-    fn text(&self, id: Uuid) -> Option<&TimelineValue<String>> {
-        (**self).text(id)
-    }
-
-    fn text_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<String>> {
-        (**self).text_mut(id)
-    }
-
-    fn integer(&self, id: Uuid) -> Option<&TimelineValue<u32>> {
-        (**self).integer(id)
-    }
-
-    fn integer_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<u32>> {
-        (**self).integer_mut(id)
-    }
-
-    fn sample_method(&self, id: Uuid) -> Option<&TimelineValue<VideoSampleMethod>> {
-        (**self).sample_method(id)
-    }
-
-    fn sample_method_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<VideoSampleMethod>> {
-        (**self).sample_method_mut(id)
+    fn params(&self) -> Vec<crate::Param<'_>> {
+        (**self).params()
     }
 }
 
@@ -129,75 +83,294 @@ pub trait TimelineValueModel<T: TimelineValueType> {
     fn timeline_value_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<T>>;
 }
 
-macro_rules! model_access {
-    ($ty:ty, $get:ident, $get_mut:ident) => {
-        impl<M: ModifierModel> TimelineValueModel<$ty> for M {
-            fn timeline_value(&self, id: Uuid) -> Option<&TimelineValue<$ty>> {
-                self.$get(id)
-            }
+impl<M: VisitTimelines, T: TimelineValueType + 'static> TimelineValueModel<T> for M {
+    fn timeline_value(&self, id: Uuid) -> Option<&TimelineValue<T>> {
+        self.timeline(id)
+    }
+    fn timeline_value_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<T>> {
+        self.timeline_mut(id)
+    }
+}
 
-            fn timeline_value_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<$ty>> {
-                self.$get_mut(id)
+#[macro_export]
+macro_rules! impl_modifier_model {
+    (
+        $ty:ty,
+        $name:expr,
+        keywords: [$($kw:expr),* $(,)?]
+        $(, $bucket:ident : [$($($field:ident).+),* $(,)?])*
+        $(,)?
+    ) => {
+        $crate::modifier_model::impl_visit_timelines!(
+            $ty,
+            fields: [$($($($field).+),*),*]
+        );
+
+        impl $crate::modifier_model::ModifierModel for $ty {
+            fn display_name(&self) -> &'static str {
+                $name
+            }
+            fn keywords(&self) -> &'static [&'static str] {
+                &[$($kw),*]
+            }
+        }
+    };
+    (
+        $ty:ty,
+        $name:expr
+        $(, $bucket:ident : [$($($field:ident).+),* $(,)?])*
+        $(,)?
+    ) => {
+        $crate::modifier_model::impl_visit_timelines!(
+            $ty,
+            fields: [$($($($field).+),*),*]
+        );
+
+        impl $crate::modifier_model::ModifierModel for $ty {
+            fn display_name(&self) -> &'static str {
+                $name
             }
         }
     };
 }
 
-model_access!(f32, number, number_mut);
-model_access!(Vec2, number2, number2_mut);
-model_access!(Vec3, number3, number3_mut);
-model_access!(u32, integer, integer_mut);
-model_access!(VideoSampleMethod, sample_method, sample_method_mut);
-model_access!(String, text, text_mut);
-
-impl<M: ModifierModel> TimelineValueModel<Color<u8>> for M {
-    fn timeline_value(&self, _id: Uuid) -> Option<&TimelineValue<Color<u8>>> {
-        None
-    }
-
-    fn timeline_value_mut(&mut self, id: Uuid) -> Option<&mut TimelineValue<Color<u8>>> {
-        self.color_mut(id)
-    }
-}
-
-pub fn ensure_unique_id(id: &mut Uuid, seen: &mut HashSet<Uuid>) {
-    while id.is_nil() || !seen.insert(*id) {
-        *id = Uuid::new_v4();
-    }
-}
-pub fn ensure_timeline_value_ids<T: TimelineValueType>(
-    value: &mut TimelineValue<T>,
-    seen: &mut HashSet<Uuid>,
-) {
-    ensure_unique_id(&mut value.id, seen);
-    if let Some(value) = &mut value.expression {
-        ensure_unique_id(&mut value.id, seen);
-    }
-    if let TimelineBase::Keyframes(values) = &mut value.base {
-        for value in values {
-            ensure_unique_id(value.id_mut(), seen);
+#[macro_export]
+macro_rules! impl_modifier_model_enum {
+    ($name:ty, $($variant:ident),+ $(,)?) => {
+        impl $crate::modifier_model::VisitTimelines for $name {
+            fn visit_timelines<'a, V: $crate::modifier_model::TimelineVisitor<'a>>(&'a self, v: &mut V) {
+                match self { $(Self::$variant(value) => value.visit_timelines(v)),+ }
+            }
+            fn visit_timelines_mut<'a, V: $crate::modifier_model::TimelineVisitorMut<'a>>(&'a mut self, v: &mut V) {
+                match self { $(Self::$variant(value) => value.visit_timelines_mut(v)),+ }
+            }
         }
-    }
+
+        impl $crate::modifier_model::ModifierModel for $name {
+            fn display_name(&self) -> &'static str {
+                match self { $(Self::$variant(value) => $crate::modifier_model::ModifierModel::display_name(value)),+ }
+            }
+            fn keywords(&self) -> &'static [&'static str] {
+                match self { $(Self::$variant(value) => $crate::modifier_model::ModifierModel::keywords(value)),+ }
+            }
+            fn params(&self) -> Vec<$crate::Param<'_>> {
+                match self { $(Self::$variant(value) => $crate::modifier_model::ModifierModel::params(value)),+ }
+            }
+        }
+    };
 }
 
-pub fn timeline_value_span<T: TimelineValueType>(value: &TimelineValue<T>) -> KeyframeSpan {
-    match &value.base {
-        TimelineBase::Const(_) => None,
-        TimelineBase::Keyframes(values) => endpoint_span(values.iter().map(TimelineKeyframe::time)),
-    }
+/// Declare one or more modifier structs together with `Default`, `VisitTimelines`,
+/// and `ModifierModel` in a single concise definition.
+#[macro_export]
+macro_rules! define_modifier {
+    ($(
+        $(#[$meta:meta])*
+        pub struct $name:ident ($display:expr $(, [$($kw:expr),* $(,)?])?) {
+            $($fields:tt)*
+        }
+        $(params($pself:ident) => $pbody:expr;)?
+    )+) => {
+        $(
+            $crate::__define_modifier_parse! {
+                @struct [$(#[$meta])*] $name ($display, [$($($kw),*)?]) [$(($pself) => $pbody)?]
+                @fields []
+                @tl []
+                @rest $($fields)*
+            }
+        )+
+    };
 }
-pub fn combine(spans: impl IntoIterator<Item = KeyframeSpan>) -> KeyframeSpan {
-    endpoint_span(
-        spans
-            .into_iter()
-            .flatten()
-            .flat_map(|(start, end)| [start, end]),
-    )
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __define_modifier_parse {
+    (
+        @struct [$(#[$meta:meta])*] $name:ident ($display:expr, [$($kw:expr),*]) [$(($pself:ident) => $pbody:expr)?]
+        @fields [$( ( [$(#[$fmeta:meta])*] $fname:ident : $fty:ty = $fdef:expr ) )*]
+        @tl [$($tl:ident)*]
+        @rest
+    ) => {
+        #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+        $(#[$meta])*
+        pub struct $name {
+            $(
+                $(#[$fmeta])*
+                pub $fname: $fty,
+            )*
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self {
+                    $($fname: $fdef,)*
+                }
+            }
+        }
+
+        $crate::modifier_model::impl_visit_timelines!($name, fields: [$($tl),*]);
+
+        impl $crate::modifier_model::ModifierModel for $name {
+            fn display_name(&self) -> &'static str {
+                $display
+            }
+            fn keywords(&self) -> &'static [&'static str] {
+                &[$($kw),*]
+            }
+            $(
+                fn params(&$pself) -> Vec<$crate::Param<'_>> {
+                    $pbody
+                }
+            )?
+        }
+    };
+
+    (@struct $hdr:tt $name:ident $meta:tt $params:tt @fields [$($fields:tt)*] @tl [$($tl:ident)*]
+     @rest $(#[$fmeta:meta])* number $fname:ident = $fdef:expr $(, $($rest:tt)*)?) => {
+        $crate::__define_modifier_parse! {
+            @struct $hdr $name $meta $params
+            @fields [$($fields)* ([$(#[$fmeta])*] $fname : $crate::timeline_value::TimelineValue<f32> = $crate::timeline_value::TimelineValue::new_const($fdef))]
+            @tl [$($tl)* $fname] @rest $($($rest)*)?
+        }
+    };
+    (@struct $hdr:tt $name:ident $meta:tt $params:tt @fields [$($fields:tt)*] @tl [$($tl:ident)*]
+     @rest $(#[$fmeta:meta])* number2 $fname:ident = $fdef:expr $(, $($rest:tt)*)?) => {
+        $crate::__define_modifier_parse! {
+            @struct $hdr $name $meta $params
+            @fields [$($fields)* ([$(#[$fmeta])*] $fname : $crate::timeline_value::TimelineValue<panko::Vec2> = $crate::timeline_value::TimelineValue::new_const($fdef))]
+            @tl [$($tl)* $fname] @rest $($($rest)*)?
+        }
+    };
+    (@struct $hdr:tt $name:ident $meta:tt $params:tt @fields [$($fields:tt)*] @tl [$($tl:ident)*]
+     @rest $(#[$fmeta:meta])* number3 $fname:ident = $fdef:expr $(, $($rest:tt)*)?) => {
+        $crate::__define_modifier_parse! {
+            @struct $hdr $name $meta $params
+            @fields [$($fields)* ([$(#[$fmeta])*] $fname : $crate::timeline_value::TimelineValue<panko::Vec3> = $crate::timeline_value::TimelineValue::new_const($fdef))]
+            @tl [$($tl)* $fname] @rest $($($rest)*)?
+        }
+    };
+    (@struct $hdr:tt $name:ident $meta:tt $params:tt @fields [$($fields:tt)*] @tl [$($tl:ident)*]
+     @rest $(#[$fmeta:meta])* color $fname:ident = $fdef:expr $(, $($rest:tt)*)?) => {
+        $crate::__define_modifier_parse! {
+            @struct $hdr $name $meta $params
+            @fields [$($fields)* ([$(#[$fmeta])*] $fname : $crate::timeline_value::TimelineValue<$crate::Color<u8>> = $crate::timeline_value::TimelineValue::new_const($fdef))]
+            @tl [$($tl)* $fname] @rest $($($rest)*)?
+        }
+    };
+    (@struct $hdr:tt $name:ident $meta:tt $params:tt @fields [$($fields:tt)*] @tl [$($tl:ident)*]
+     @rest $(#[$fmeta:meta])* text $fname:ident = $fdef:expr $(, $($rest:tt)*)?) => {
+        $crate::__define_modifier_parse! {
+            @struct $hdr $name $meta $params
+            @fields [$($fields)* ([$(#[$fmeta])*] $fname : $crate::timeline_value::TimelineValue<String> = $crate::timeline_value::TimelineValue::new_const($fdef))]
+            @tl [$($tl)* $fname] @rest $($($rest)*)?
+        }
+    };
+    (@struct $hdr:tt $name:ident $meta:tt $params:tt @fields [$($fields:tt)*] @tl [$($tl:ident)*]
+     @rest $(#[$fmeta:meta])* integer $fname:ident = $fdef:expr $(, $($rest:tt)*)?) => {
+        $crate::__define_modifier_parse! {
+            @struct $hdr $name $meta $params
+            @fields [$($fields)* ([$(#[$fmeta])*] $fname : $crate::timeline_value::TimelineValue<u32> = $crate::timeline_value::TimelineValue::new_const($fdef))]
+            @tl [$($tl)* $fname] @rest $($($rest)*)?
+        }
+    };
+    (@struct $hdr:tt $name:ident $meta:tt $params:tt @fields [$($fields:tt)*] @tl [$($tl:ident)*]
+     @rest $(#[$fmeta:meta])* sample_method $fname:ident = $fdef:expr $(, $($rest:tt)*)?) => {
+        $crate::__define_modifier_parse! {
+            @struct $hdr $name $meta $params
+            @fields [$($fields)* ([$(#[$fmeta])*] $fname : $crate::timeline_value::TimelineValue<$crate::VideoSampleMethod> = $crate::timeline_value::TimelineValue::new_const($fdef))]
+            @tl [$($tl)* $fname] @rest $($($rest)*)?
+        }
+    };
+    (@struct $hdr:tt $name:ident $meta:tt $params:tt @fields [$($fields:tt)*] @tl [$($tl:ident)*]
+     @rest $(#[$fmeta:meta])* other $fname:ident : $fty:ty = $fdef:expr $(, $($rest:tt)*)?) => {
+        $crate::__define_modifier_parse! {
+            @struct $hdr $name $meta $params
+            @fields [$($fields)* ([$(#[$fmeta])*] $fname : $crate::timeline_value::TimelineValue<$fty> = $crate::timeline_value::TimelineValue::new_const($fdef))]
+            @tl [$($tl)* $fname] @rest $($($rest)*)?
+        }
+    };
+    (@struct $hdr:tt $name:ident $meta:tt $params:tt @fields [$($fields:tt)*] @tl [$($tl:ident)*]
+     @rest $(#[$fmeta:meta])* plain $fname:ident : $fty:ty = $fdef:expr $(, $($rest:tt)*)?) => {
+        $crate::__define_modifier_parse! {
+            @struct $hdr $name $meta $params
+            @fields [$($fields)* ([$(#[$fmeta])*] $fname : $fty = $fdef)]
+            @tl [$($tl)*] @rest $($($rest)*)?
+        }
+    };
 }
-fn endpoint_span(times: impl IntoIterator<Item = Time>) -> KeyframeSpan {
-    let mut times = times.into_iter();
-    let first = times.next()?;
-    Some(times.fold((first, first), |(start, end), time| {
-        (start.min(time), end.max(time))
-    }))
+
+/// Declare a modifier enum together with `CATALOG`, `VisitTimelines`, and `ModifierModel`.
+/// Prefix variants omitted from `CATALOG` with `#[no_catalog]`.
+#[macro_export]
+macro_rules! define_modifier_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($body:tt)*
+        }
+    ) => {
+        $crate::__define_modifier_enum_parse! {
+            @hdr [$(#[$meta])*] $name
+            @variants []
+            @catalog []
+            @rest $($body)*
+        }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __define_modifier_enum_parse {
+    (
+        @hdr [$(#[$meta:meta])*] $name:ident
+        @variants [$( $var:ident ($ty:ty) )*]
+        @catalog [$($cat:ident)*]
+        @rest
+    ) => {
+        #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+        $(#[$meta])*
+        pub enum $name {
+            $($var($ty),)*
+        }
+
+        impl $name {
+            pub const CATALOG: &[fn() -> Self] = &[
+                $(|| Self::$cat(Default::default()),)*
+            ];
+
+            pub fn default_same_kind(&self) -> Self {
+                match self {
+                    $(Self::$var(_) => Self::$var(Default::default()),)*
+                }
+            }
+        }
+
+        $crate::impl_modifier_model_enum!($name, $($var),*);
+    };
+    (
+        @hdr $hdr:tt $name:ident
+        @variants [$($vars:tt)*]
+        @catalog [$($cat:ident)*]
+        @rest #[no_catalog] $var:ident ($ty:ty) $(, $($rest:tt)*)?
+    ) => {
+        $crate::__define_modifier_enum_parse! {
+            @hdr $hdr $name
+            @variants [$($vars)* $var ($ty)]
+            @catalog [$($cat)*]
+            @rest $($($rest)*)?
+        }
+    };
+    (
+        @hdr $hdr:tt $name:ident
+        @variants [$($vars:tt)*]
+        @catalog [$($cat:ident)*]
+        @rest $var:ident ($ty:ty) $(, $($rest:tt)*)?
+    ) => {
+        $crate::__define_modifier_enum_parse! {
+            @hdr $hdr $name
+            @variants [$($vars)* $var ($ty)]
+            @catalog [$($cat)* $var]
+            @rest $($($rest)*)?
+        }
+    };
 }

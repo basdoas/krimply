@@ -1,6 +1,6 @@
 # Animation
 
-Ebi lays out animations in time the way a [Box](elements/box.md) lays out elements in space. An `Animation` schedules its children. Its `gap`, `padding`, and `margin` take durations such as `250ms`, while the shapes still use points or percentages for their positions.
+Ebi lays out animations in time the way a [Box](layout.md) lays out elements in space. An `Animation` schedules its children. Its `gap`, `padding`, and `margin` take durations such as `250ms`, while the shapes still use points or percentages for their positions.
 
 ```ebi-demo-open
 fn caption(x: Percent, title: String): Element {
@@ -55,7 +55,6 @@ let green = square(33%, Color("green3"))
 </Animation>
 ```
 
-The blue and purple squares have separate movement and rotation actions. The blue square bobs and rotates at the same time. The purple square rises, pauses for the gap plus the turn’s leading margin, turns in place, then comes back down. The orange square starts at `750ms`, and the green square runs four short cycles. Try changing the purple square’s `gap` to `0ms` or the orange square’s `offset` to `1s`.
 
 ## Flow and spacing
 
@@ -64,11 +63,22 @@ The blue and purple squares have separate movement and rotation actions. The blu
 | `flow="parallel"` | Children run together by default. Each has its own duration. An auto-sized group takes the longest in-flow span plus its own padding. |
 | `flow="sequence"` | Children play in order. Top-level animation statements also play in order. |
 | `gap` | Inserts time between adjacent children in a sequence. |
+| `stagger={150ms}` | In parallel flow, adds 150ms to each successive child’s start delay. Absolute children keep their own timing and do not count toward the delay. |
 | `padding`, `padding_start`, `padding_end` | Reserve time at the start and end of a group. `padding` sets both sides, and the side-specific attributes can override it. |
 | `margin`, `margin_start`, `margin_end` | Reserve time around a child in its parent’s flow. `margin` sets both sides. |
 | `wait(500ms)` | Adds an explicit pause as a child or top-level statement. |
+| `wait_until("reveal", at=2s)` | Holds the current scene until two seconds from the start of the Ebi source. |
 
-Nest the two flows to build independent sequences inside one parallel group. In the demo, the blue square’s upward and downward moves form one sequence while its rotation runs alongside it.
+
+### Sync with narration
+
+Use `wait_until` directly in the entry script, once per unique literal name. A cue must come at or after the preceding animation ends. The next action starts at the cue, so editing an earlier pause leaves later cues at their specified times.
+
+```ebi-scene
+scenes/cues.ebi
+```
+
+In Shrimply, drag a name along the bottom of the Ebi clip to change its time for that clip. The marker snaps to a project frame and stays within the available pauses. Release to save one edit, or undo to restore its old time. Clip trim handles take precedence at the edges. Labels appear on the original pass at the top level. You can also edit the time in the inspector, including when labels are too close together to show. The CLI accepts a duration override such as `--set cue.reveal='"3/2s"'`.
 
 ## Align work in a fixed duration
 
@@ -116,7 +126,6 @@ fn compare(x: Percent, mode: Alignment): Animation {
 | `overflow="hidden"` | The default. Clips child actions to the group’s window. A clipped move holds the value it reached at the boundary. |
 | `overflow="visible"` | Lets children keep running beyond the group’s window, within any enclosing time limits. |
 
-The blue square takes the full padded window to go up and down. The purple square’s rise starts `250ms` early in its sequence, and its return keeps its original start. The orange square freezes halfway down when its group ends. The green square completes the same move because its group allows overflow.
 
 ```ebi-demo-open
 fn marker(x: Percent, color: Color): Element {
@@ -179,15 +188,44 @@ Call these methods on an element or a list of elements. An action shows its targ
 | --- | --- |
 | `move_to([x, y])`, `shift([dx, dy])` | Set a position or add an offset. Use lengths or percentages. |
 | `rotate_to(angle)`, `scale_to(number)` | Rotate or scale. A `Box` rotates around the center of its resolved layout rectangle. |
+| `transform_to(to)` | Morph a shape into a target shape while keeping the receiver's identity. |
+| `transform_from_copy(from)` | Animate the receiver from a copy of the source, leaving the source in place. |
 | `fill_to(color)` | Change the fill. |
 | `fade_in()`, `fade_out()` | Animate opacity. |
 | `create()`, `uncreate()` | Draw or erase a vector outline. |
 | `write()`, `unwrite()` | Trace and fill or erase an outline. |
 | `grow_from_center()`, `shrink_to_center()` | Scale a fixed-size, centered, unrotated element. |
 | `expand_x(origin=50%)`, `stretch_x_to(number, origin=50%)` | Reveal or scale horizontally from an origin. |
-| `ripple()` | Play a [press ripple](elements/box.md#ripple-effects) on a Box. The default duration is `825ms`. |
+| `ripple(origin=[0.5, 0.5], tint=..., grain=1)` | Play a transient press wave across a `Box` (`[0, 0]` top-left to `[1, 1]` bottom-right; default duration `825ms`). |
 
-Use `animate(input, to=value, duration=1s)` to change a [mutable variable](variables.md). Pass `curve=` to animate through [keyframes](types/curves.md).
+Use `animate(input, to=value, duration=1s)` to change a [mutable variable](variables.md), or pass `curve=` to animate through [keyframes](types/curves.md).
+
+### XML animation tags
+
+Every element animation method also has a matching capitalized tag (such as
+`<MoveTo>`, `<Shift>`, `<RotateTo>`, `<ScaleTo>`, `<FadeIn>`, `<FadeOut>`,
+`<FillTo>`, `<Create>`, `<Write>`, `<TransformTo>`, and `<Ripple>`) that inherits
+`target={element}` from an enclosing `<Animation target={...}>` group (as in the
+`duration="match_parent"` example above).
+
+### Transform shapes
+
+```ebi-scene
+scenes/transform.ebi
+```
+
+
+Pass equally sized lists to transform several shapes together. Pairing follows
+list order. With `match_shapes=true`, identical local geometry pairs first,
+ignoring position, rotation, scale and color. Remaining shapes pair in order.
+
+Use static `Path` elements or empty `Box` elements with fixed lengths and solid
+fills. Pair open strokes with open strokes, closed strokes with closed strokes,
+and filled shapes with filled shapes. Use the same parent coordinates, alignment,
+stroke style, border, effects, stretch and reveal for each pair. For a centered
+path, set both Box alignments to `Align.Center`. Leave padding, clipping and
+materials on a containing Box. The transform controls shape, position, rotation,
+scale, fill and opacity together.
 
 ## Visual checks
 

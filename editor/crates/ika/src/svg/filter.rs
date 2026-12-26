@@ -6,11 +6,13 @@ use crate::{
         canvas::Canvas,
         scene::{Composite, LayerEffect, LayerLight, LayerValues, LightSource},
     },
+    svg_brush::svg_color,
+    with_save,
 };
-use panko::{Color, Vec2, Vec3, math::color_matrix};
+use panko::{Affine2, Color, Vec2, Vec3, math::color_matrix};
 use std::{collections::HashMap, sync::Arc};
 use usvg::filter::{
-    ColorChannel, ColorInterpolation, ColorMatrixKind, CompositeOperator, Filter, Kind,
+    ColorChannel, ColorInterpolation, ColorMatrixKind, CompositeOperator, Filter, Input, Kind,
     MorphologyOperator, TransferFunction, TurbulenceKind,
 };
 
@@ -30,52 +32,230 @@ struct Stage {
 
 enum Operation {
     Source,
-    Empty,
-    Region(usize),
-    Effect(usize, LayerEffect),
-    Offset(usize, Vec2),
-    Lighting {
-        source: usize,
-        light: LayerLight,
-        filter_region: Rect,
-    },
-    Turbulence {
-        frequency: Vec2,
-        octaves: u32,
-        fractal: bool,
-        linear: bool,
-        stitch: bool,
-        lattice: LayerValues,
-    },
-    Blur {
-        source: usize,
-        deviation: Vec2,
-        linear: bool,
-    },
-    Flood(Color),
+    Pass(Option<usize>),
+    Unary(usize, UnaryOp),
+    Binary(usize, usize, BinaryOp),
+    Leaf(LeafOp),
     Merge(Vec<usize>),
-    Pair {
-        source: usize,
-        backdrop: usize,
-        effect: LayerEffect,
-    },
-    Displacement {
-        source: usize,
-        map: usize,
-        scale: f32,
-        channels: [u8; 2],
-        linear: bool,
-    },
-    Morphology {
-        source: usize,
-        radius: Vec2,
-        erode: bool,
-    },
-    Image {
-        filter: Arc<Filter>,
+}
+
+enum UnaryOp {
+    Effect(LayerEffect),
+    Offset(Vec2),
+    Blur(Vec2, bool),
+    Lighting(LayerLight, Rect),
+    Morphology(Vec2, bool),
+}
+
+enum BinaryOp {
+    Effect(LayerEffect),
+    Displacement(f32, [u8; 2], bool),
+}
+
+enum LeafOp {
+    Flood(Color),
+    Turbulence(Vec2, u32, [bool; 3], LayerValues),
+    Image(Arc<Filter>, usize, Vec2),
+}
+
+struct Lowerer<'p, 'f> {
+    plan: &'p mut Plan,
+    region: Rect,
+    source: usize,
+    alpha: Option<usize>,
+    refs: HashMap<&'f str, usize>,
+}
+
+impl Lowerer<'_, '_> {
+    fn input(&mut self, inp: &Input) -> Result<usize, String> {
+        match inp {
+            Input::SourceGraphic => Ok(self.source),
+            Input::SourceAlpha => match self.alpha {
+                Some(i) => Ok(i),
+                None => {
+                    let i = self.plan.add(
+                        None,
+                        Operation::Unary(
+                            self.source,
+                            UnaryOp::Effect(tint_matrix(Color::BLACK, 1.)),
+                        ),
+                    )?;
+                    self.alpha = Some(i);
+                    Ok(i)
+                }
+            },
+            Input::Reference(name) => self
+                .refs
+                .get(name.as_str())
+                .copied()
+                .ok_or_else(|| format!("SVG filter references an unavailable input: {name}")),
+        }
+    }
+
+    fn lower(
+        &mut self,
+        filter: &Arc<Filter>,
         index: usize,
-        origin: Vec2,
-    },
+        prim: &usvg::filter::Primitive,
+    ) -> Result<Operation, String> {
+        let linear = prim.color_interpolation() == ColorInterpolation::LinearRGB;
+        Ok(match prim.kind() {
+            Kind::ComponentTransfer(t) => {
+                let mut values = Vec::new();
+                let channels = [t.func_r(), t.func_g(), t.func_b(), t.func_a()]
+                    .map(|c| transfer_function(c, &mut values));
+                Operation::Unary(
+                    self.input(t.input())?,
+                    UnaryOp::Effect(LayerEffect::ComponentTransfer {
+                        channels,
+                        values: LayerValues::new(values),
+                        linear,
+                    }),
+                )
+            }
+            Kind::ColorMatrix(m) => Operation::Unary(
+                self.input(m.input())?,
+                UnaryOp::Effect(LayerEffect::ColorMatrix {
+                    rows: matrix_rows(m.kind()),
+                    linear,
+                }),
+            ),
+            Kind::GaussianBlur(b) => Operation::Unary(
+                self.input(b.input())?,
+                UnaryOp::Blur(Vec2::new(b.std_dev_x().get(), b.std_dev_y().get()), linear),
+            ),
+            Kind::DropShadow(s) => {
+                let src = self.input(s.input())?;
+                let tint = tint_matrix(svg_color(s.color()), s.opacity().get());
+                let t = self
+                    .plan
+                    .add(None, Operation::Unary(src, UnaryOp::Effect(tint)))?;
+                let b = self.plan.add(
+                    None,
+                    Operation::Unary(
+                        t,
+                        UnaryOp::Blur(Vec2::new(s.std_dev_x().get(), s.std_dev_y().get()), linear),
+                    ),
+                )?;
+                let o = self.plan.add(
+                    None,
+                    Operation::Unary(b, UnaryOp::Offset(Vec2::new(s.dx(), s.dy()))),
+                )?;
+                Operation::Merge(vec![o, src])
+            }
+            Kind::Offset(o) => Operation::Unary(
+                self.input(o.input())?,
+                UnaryOp::Offset(Vec2::new(o.dx(), o.dy())),
+            ),
+            Kind::Flood(f) => Operation::Leaf(LeafOp::Flood(
+                svg_color(f.color()).with_alpha(f.opacity().get()),
+            )),
+            Kind::Merge(m) => Operation::Merge(
+                m.inputs()
+                    .iter()
+                    .map(|i| self.input(i))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Kind::Blend(b) => Operation::Binary(
+                self.input(b.input1())?,
+                self.input(b.input2())?,
+                BinaryOp::Effect(super::blend_effect(b.mode(), linear)),
+            ),
+            Kind::Composite(c) => Operation::Binary(
+                self.input(c.input1())?,
+                self.input(c.input2())?,
+                BinaryOp::Effect(LayerEffect::Composite {
+                    operation: match c.operator() {
+                        CompositeOperator::Over => Composite::Over,
+                        CompositeOperator::In => Composite::In,
+                        CompositeOperator::Out => Composite::Out,
+                        CompositeOperator::Atop => Composite::Atop,
+                        CompositeOperator::Xor => Composite::Xor,
+                        CompositeOperator::Lighter => super::LIGHTER,
+                        CompositeOperator::Arithmetic { k1, k2, k3, k4 } => {
+                            Composite::Arithmetic([k1, k2, k3, k4])
+                        }
+                    },
+                    linear,
+                }),
+            ),
+            Kind::DisplacementMap(m) => {
+                let ch = [m.x_channel_selector(), m.y_channel_selector()].map(|c| match c {
+                    ColorChannel::R => 0,
+                    ColorChannel::G => 1,
+                    ColorChannel::B => 2,
+                    ColorChannel::A => 3,
+                });
+                Operation::Binary(
+                    self.input(m.input1())?,
+                    self.input(m.input2())?,
+                    BinaryOp::Displacement(m.scale(), ch, linear),
+                )
+            }
+            Kind::Morphology(m) => Operation::Unary(
+                self.input(m.input())?,
+                UnaryOp::Morphology(
+                    Vec2::new(m.radius_x().get(), m.radius_y().get()),
+                    m.operator() == MorphologyOperator::Erode,
+                ),
+            ),
+            Kind::DiffuseLighting(s) => self.lighting(
+                s.input(),
+                s.light_source(),
+                s.lighting_color(),
+                [s.surface_scale(), s.diffuse_constant()],
+                None,
+                linear,
+            )?,
+            Kind::SpecularLighting(s) => self.lighting(
+                s.input(),
+                s.light_source(),
+                s.lighting_color(),
+                [s.surface_scale(), s.specular_constant()],
+                Some(s.specular_exponent()),
+                linear,
+            )?,
+            Kind::Turbulence(n) => Operation::Leaf(LeafOp::Turbulence(
+                Vec2::new(n.base_frequency_x().get(), n.base_frequency_y().get()),
+                n.num_octaves(),
+                [
+                    n.kind() == TurbulenceKind::FractalNoise,
+                    linear,
+                    n.stitch_tiles(),
+                ],
+                LayerValues::new(panko::math::noise::svg_lattice(n.seed())),
+            )),
+            Kind::Image(_) => Operation::Leaf(LeafOp::Image(
+                Arc::clone(filter),
+                index,
+                Vec2::new(prim.rect().left(), prim.rect().top()),
+            )),
+            other => return Err(format!("Unsupported SVG filter primitive: {other:?}")),
+        })
+    }
+
+    fn lighting(
+        &mut self,
+        inp: &Input,
+        src: usvg::filter::LightSource,
+        color: usvg::Color,
+        [surface_scale, strength]: [f32; 2],
+        specular_exponent: Option<f32>,
+        linear: bool,
+    ) -> Result<Operation, String> {
+        let light = LayerLight {
+            source: light_source(src),
+            color: svg_color(color),
+            surface_scale,
+            strength,
+            specular_exponent,
+            linear,
+        };
+        Ok(Operation::Unary(
+            self.input(inp)?,
+            UnaryOp::Lighting(light, self.region),
+        ))
+    }
 }
 
 impl Plan {
@@ -89,249 +269,38 @@ impl Plan {
             }],
         };
         for filter in filters {
-            let region = filter.rect();
-            let region = draw::rect([region.left(), region.top(), region.right(), region.bottom()]);
-            let source = plan.add(Some(region), Operation::Region(plan.output))?;
-            let mut references = HashMap::new();
-            let mut source_alpha = None;
-            for (index, primitive) in filter.primitives().iter().enumerate() {
-                let rect = primitive.rect();
-                let bounds = draw::rect([rect.left(), rect.top(), rect.right(), rect.bottom()]);
-                let crop = region.intersection(&bounds);
-                let mut input = |input: &usvg::filter::Input| match input {
-                    usvg::filter::Input::SourceGraphic => Ok(source),
-                    usvg::filter::Input::SourceAlpha => {
-                        if let Some(index) = source_alpha {
-                            return Ok(index);
-                        }
-                        let index = plan.add(
-                            None,
-                            Operation::Effect(
-                                source,
-                                LayerEffect::ColorMatrix {
-                                    rows: [[0.; 5], [0.; 5], [0.; 5], [0., 0., 0., 1., 0.]],
-                                    linear: false,
-                                },
-                            ),
-                        )?;
-                        source_alpha = Some(index);
-                        Ok(index)
-                    }
-                    usvg::filter::Input::Reference(name) => {
-                        references.get(name.as_str()).copied().ok_or_else(|| {
-                            format!("SVG filter references an unavailable input: {name}")
-                        })
-                    }
-                };
-                let linear = primitive.color_interpolation() == ColorInterpolation::LinearRGB;
-                let operation = match primitive.kind() {
-                    Kind::ComponentTransfer(transfer) => {
-                        let mut values = Vec::new();
-                        let channels = [
-                            transfer.func_r(),
-                            transfer.func_g(),
-                            transfer.func_b(),
-                            transfer.func_a(),
-                        ]
-                        .map(|channel| transfer_function(channel, &mut values));
-                        Operation::Effect(
-                            input(transfer.input())?,
-                            LayerEffect::ComponentTransfer {
-                                channels,
-                                values: LayerValues::new(values),
-                                linear,
-                            },
-                        )
-                    }
-                    Kind::ColorMatrix(matrix) => Operation::Effect(
-                        input(matrix.input())?,
-                        LayerEffect::ColorMatrix {
-                            rows: matrix_rows(matrix.kind()),
-                            linear,
-                        },
-                    ),
-                    Kind::GaussianBlur(blur) => Operation::Blur {
-                        source: input(blur.input())?,
-                        deviation: Vec2::new(blur.std_dev_x().get(), blur.std_dev_y().get()),
-                        linear,
-                    },
-                    Kind::DropShadow(shadow) => {
-                        let source = input(shadow.input())?;
-                        let color = shadow.color();
-                        let rows = [
-                            [0., 0., 0., 0., f32::from(color.red) / 255.],
-                            [0., 0., 0., 0., f32::from(color.green) / 255.],
-                            [0., 0., 0., 0., f32::from(color.blue) / 255.],
-                            [0., 0., 0., shadow.opacity().get(), 0.],
-                        ];
-                        let tinted = plan.add(
-                            None,
-                            Operation::Effect(
-                                source,
-                                LayerEffect::ColorMatrix {
-                                    rows,
-                                    linear: false,
-                                },
-                            ),
-                        )?;
-                        let blurred = plan.add(
-                            None,
-                            Operation::Blur {
-                                source: tinted,
-                                deviation: Vec2::new(
-                                    shadow.std_dev_x().get(),
-                                    shadow.std_dev_y().get(),
-                                ),
-                                linear,
-                            },
-                        )?;
-                        let shifted = plan.add(
-                            None,
-                            Operation::Offset(blurred, Vec2::new(shadow.dx(), shadow.dy())),
-                        )?;
-                        Operation::Merge(vec![shifted, source])
-                    }
-                    Kind::Offset(offset) => Operation::Offset(
-                        input(offset.input())?,
-                        Vec2::new(offset.dx(), offset.dy()),
-                    ),
-                    Kind::Flood(flood) => {
-                        let color = flood.color();
-                        Operation::Flood(
-                            Color::from_rgb8(color.red, color.green, color.blue)
-                                .with_alpha(flood.opacity().get()),
-                        )
-                    }
-                    Kind::Merge(merge) => Operation::Merge(
-                        merge.inputs().iter().map(input).collect::<Result<_, _>>()?,
-                    ),
-                    Kind::Blend(blend) => Operation::Pair {
-                        source: input(blend.input1())?,
-                        backdrop: input(blend.input2())?,
-                        effect: super::blend_effect(blend.mode(), linear),
-                    },
-                    Kind::Composite(composite) => Operation::Pair {
-                        source: input(composite.input1())?,
-                        backdrop: input(composite.input2())?,
-                        effect: LayerEffect::Composite {
-                            operation: match composite.operator() {
-                                CompositeOperator::Over => Composite::Over,
-                                CompositeOperator::In => Composite::In,
-                                CompositeOperator::Out => Composite::Out,
-                                CompositeOperator::Atop => Composite::Atop,
-                                CompositeOperator::Xor => Composite::Xor,
-                                CompositeOperator::Lighter => super::LIGHTER,
-                                CompositeOperator::Arithmetic { k1, k2, k3, k4 } => {
-                                    Composite::Arithmetic([k1, k2, k3, k4])
-                                }
-                            },
-                            linear,
-                        },
-                    },
-                    Kind::DisplacementMap(map) => Operation::Displacement {
-                        source: input(map.input1())?,
-                        map: input(map.input2())?,
-                        scale: map.scale(),
-                        channels: [map.x_channel_selector(), map.y_channel_selector()].map(
-                            |channel| match channel {
-                                ColorChannel::R => 0,
-                                ColorChannel::G => 1,
-                                ColorChannel::B => 2,
-                                ColorChannel::A => 3,
-                            },
-                        ),
-                        linear,
-                    },
-                    Kind::Morphology(morphology) => Operation::Morphology {
-                        source: input(morphology.input())?,
-                        radius: Vec2::new(morphology.radius_x().get(), morphology.radius_y().get()),
-                        erode: morphology.operator() == MorphologyOperator::Erode,
-                    },
-                    Kind::DiffuseLighting(spec) => {
-                        let color = spec.lighting_color();
-                        Operation::Lighting {
-                            source: input(spec.input())?,
-                            light: LayerLight {
-                                source: light_source(spec.light_source()),
-                                color: Color::from_rgb8(color.red, color.green, color.blue),
-                                surface_scale: spec.surface_scale(),
-                                strength: spec.diffuse_constant(),
-                                specular_exponent: None,
-                                linear,
-                            },
-                            filter_region: region,
-                        }
-                    }
-                    Kind::SpecularLighting(spec) => {
-                        let color = spec.lighting_color();
-                        Operation::Lighting {
-                            source: input(spec.input())?,
-                            light: LayerLight {
-                                source: light_source(spec.light_source()),
-                                color: Color::from_rgb8(color.red, color.green, color.blue),
-                                surface_scale: spec.surface_scale(),
-                                strength: spec.specular_constant(),
-                                specular_exponent: Some(spec.specular_exponent()),
-                                linear,
-                            },
-                            filter_region: region,
-                        }
-                    }
-                    Kind::Turbulence(noise) => Operation::Turbulence {
-                        frequency: Vec2::new(
-                            noise.base_frequency_x().get(),
-                            noise.base_frequency_y().get(),
-                        ),
-                        octaves: noise.num_octaves(),
-                        fractal: noise.kind() == TurbulenceKind::FractalNoise,
-                        linear,
-                        stitch: noise.stitch_tiles(),
-                        lattice: LayerValues::new(panko::math::noise::svg_lattice(noise.seed())),
-                    },
-                    Kind::Image(_) => Operation::Image {
-                        filter: Arc::clone(filter),
-                        index,
-                        origin: Vec2::new(rect.left(), rect.top()),
-                    },
-                    other => return Err(format!("Unsupported SVG filter primitive: {other:?}")),
-                };
-                plan.output = plan.add(
+            let region = draw::svg::rect(filter.rect().to_rect());
+            let source = plan.add(Some(region), Operation::Pass(Some(plan.output)))?;
+            let mut ctx = Lowerer {
+                plan: &mut plan,
+                region,
+                source,
+                alpha: None,
+                refs: HashMap::new(),
+            };
+            for (index, prim) in filter.primitives().iter().enumerate() {
+                let crop = region.intersection(&draw::svg::rect(prim.rect().to_rect()));
+                let op = ctx.lower(filter, index, prim)?;
+                ctx.plan.output = ctx.plan.add(
                     crop,
                     if crop.is_some() {
-                        operation
+                        op
                     } else {
-                        Operation::Empty
+                        Operation::Pass(None)
                     },
                 )?;
-                references.insert(primitive.result(), plan.output);
+                ctx.refs.insert(prim.result(), ctx.plan.output);
             }
         }
         Ok(plan)
     }
 
     fn add(&mut self, crop: Option<Rect>, operation: Operation) -> Result<usize, String> {
-        let work = |i: usize| self.stages[i].work;
         let work = 1 + match &operation {
-            Operation::Source
-            | Operation::Empty
-            | Operation::Flood(_)
-            | Operation::Image { .. }
-            | Operation::Turbulence { .. } => 0,
-            Operation::Effect(source, _)
-            | Operation::Lighting { source, .. }
-            | Operation::Region(source)
-            | Operation::Blur { source, .. }
-            | Operation::Offset(source, _)
-            | Operation::Morphology { source, .. } => work(*source),
-            Operation::Merge(inputs) => inputs.iter().map(|&input| work(input)).sum(),
-            Operation::Pair {
-                source, backdrop, ..
-            }
-            | Operation::Displacement {
-                source,
-                map: backdrop,
-                ..
-            } => work(*source) + work(*backdrop),
+            Operation::Source | Operation::Pass(None) | Operation::Leaf(_) => 0,
+            Operation::Pass(Some(s)) | Operation::Unary(s, _) => self.stages[*s].work,
+            Operation::Binary(a, b, _) => self.stages[*a].work + self.stages[*b].work,
+            Operation::Merge(xs) => xs.iter().map(|&i| self.stages[i].work).sum(),
         };
         let index = self.stages.len();
         if index >= MAX_PRIMITIVES || work > MAX_REPLAY {
@@ -354,13 +323,18 @@ impl Plan {
         if let Operation::Source = stage.operation {
             return content(None);
         }
-        if let Some(crop) = stage.crop {
-            canvas.mask(
+        if let Operation::Leaf(LeafOp::Flood(c)) = stage.operation {
+            if let Some(crop) = stage.crop {
+                canvas.rect(crop, Corners::SQUARE, c);
+            }
+            return;
+        }
+        match stage.crop {
+            Some(crop) => canvas.mask(
                 || self.operation(canvas, &stage.operation, Some(crop), content),
-                || canvas.rect(crop, Corners::Round(0.), Color::WHITE),
-            );
-        } else {
-            self.operation(canvas, &stage.operation, None, content);
+                || canvas.rect(crop, Corners::SQUARE, Color::WHITE),
+            ),
+            None => self.operation(canvas, &stage.operation, None, content),
         }
     }
 
@@ -371,191 +345,139 @@ impl Plan {
         crop: Option<Rect>,
         content: &impl Fn(Option<&usvg::Group>),
     ) {
-        let layer = |index, effect| {
-            canvas.save_layer_with(1., effect);
-            self.stage(canvas, index, content);
+        let dev = canvas.local_to_device();
+        let t = dev.matrix2;
+        let run = |region: Option<Rect>, effect: LayerEffect, draw: &dyn Fn()| {
+            match region {
+                Some(r) => canvas.save_layer_in(r, effect),
+                None => canvas.save_layer_with(1., effect),
+            }
+            draw();
             canvas.restore();
         };
+        let layer = |i, r, e| run(r, e, &|| self.stage(canvas, i, content));
         match operation {
             Operation::Source => unreachable!("source renders directly"),
-            Operation::Empty => (),
-            Operation::Region(source) => self.stage(canvas, *source, content),
-            Operation::Effect(source, effect) => {
-                let affects_empty = match effect {
-                    LayerEffect::ColorMatrix { rows, .. } => rows[3][4] > 0.,
-                    LayerEffect::ComponentTransfer { .. } => true,
-                    _ => false,
-                };
-                if let Some(crop) = crop.filter(|_| affects_empty) {
-                    canvas.save_layer_in(crop, effect.clone());
-                    self.stage(canvas, *source, content);
-                    canvas.restore();
-                } else {
-                    layer(*source, effect.clone());
-                }
+            Operation::Pass(None) => (),
+            Operation::Pass(Some(s)) => self.stage(canvas, *s, content),
+            Operation::Merge(xs) => xs.iter().for_each(|&i| self.stage(canvas, i, content)),
+            Operation::Unary(s, UnaryOp::Effect(e)) => {
+                let empty = matches!(e, LayerEffect::ColorMatrix { rows, .. } if rows[3][4] > 0.)
+                    || matches!(e, LayerEffect::ComponentTransfer { .. });
+                layer(*s, crop.filter(|_| empty), e.clone());
             }
-            Operation::Lighting {
-                source,
-                light,
-                filter_region,
-            } => {
-                if let Some(crop) = crop {
-                    let to_local = canvas.local_to_device().inverse();
+            Operation::Unary(s, UnaryOp::Offset(o)) => {
+                layer(*s, None, LayerEffect::Offset(dev.transform_vector2(*o)))
+            }
+            Operation::Unary(s, UnaryOp::Blur(d, linear)) => {
+                let blur = |sigma| LayerEffect::DirectionalBlur {
+                    sigma,
+                    linear: *linear,
+                };
+                run(None, blur(t.y_axis * d.y), &|| {
+                    layer(*s, None, blur(t.x_axis * d.x))
+                });
+            }
+            Operation::Unary(s, UnaryOp::Lighting(light, region)) => {
+                if let Some(c) = crop {
+                    let to_local = dev.inverse();
                     let halo = to_local.matrix2.x_axis.abs() + to_local.matrix2.y_axis.abs();
-                    if let Some(input) = crop.inflate(halo.x, halo.y).intersection(filter_region) {
-                        canvas.save_layer_in(
-                            input,
+                    if let Some(r) = c.inflate(halo.x, halo.y).intersection(region) {
+                        layer(
+                            *s,
+                            Some(r),
                             LayerEffect::Lighting {
                                 light: *light,
                                 to_local,
                             },
                         );
-                        self.stage(canvas, *source, content);
-                        canvas.restore();
                     }
                 }
             }
-            Operation::Offset(source, offset) => layer(
-                *source,
-                LayerEffect::Offset(canvas.local_to_device().transform_vector2(*offset)),
-            ),
-            Operation::Blur {
-                source,
-                deviation,
-                linear,
-            } => {
-                let transform = canvas.local_to_device().matrix2;
-                canvas.save_layer_with(
-                    1.,
-                    LayerEffect::DirectionalBlur {
-                        sigma: transform.y_axis * deviation.y,
-                        linear: *linear,
-                    },
-                );
-                layer(
-                    *source,
-                    LayerEffect::DirectionalBlur {
-                        sigma: transform.x_axis * deviation.x,
-                        linear: *linear,
-                    },
-                );
-                canvas.restore();
+            Operation::Unary(s, UnaryOp::Morphology(r, erode)) => {
+                canvas.morphology([t.x_axis * r.x, t.y_axis * r.y], *erode, || {
+                    self.stage(canvas, *s, content)
+                });
             }
-            Operation::Flood(color) => {
-                if let Some(rect) = crop {
-                    canvas.rect(rect, Corners::Round(0.), *color);
+            Operation::Binary(s, other, op) => {
+                self.stage(canvas, *other, content);
+                let Some(c) = crop else { return };
+                match op {
+                    BinaryOp::Effect(e) => layer(*s, Some(c), e.clone()),
+                    BinaryOp::Displacement(sc, ch, linear) => {
+                        let pad = sc.abs() * 0.5;
+                        layer(
+                            *s,
+                            Some(c.inflate(pad, pad)),
+                            LayerEffect::DisplacementMap {
+                                axes: [t.x_axis * *sc, t.y_axis * *sc],
+                                channels: *ch,
+                                linear: *linear,
+                            },
+                        );
+                    }
                 }
             }
-            Operation::Merge(inputs) => {
-                for &index in inputs {
-                    self.stage(canvas, index, content);
-                }
-            }
-            Operation::Pair {
-                source,
-                backdrop,
-                effect,
-            } => {
-                self.stage(canvas, *backdrop, content);
-                if let Some(crop) = crop {
-                    canvas.save_layer_in(crop, effect.clone());
-                    self.stage(canvas, *source, content);
-                    canvas.restore();
-                }
-            }
-            Operation::Displacement {
-                source,
-                map,
-                scale,
-                channels,
-                linear,
-            } => {
-                let transform = canvas.local_to_device().matrix2;
-                let axes = [transform.x_axis * *scale, transform.y_axis * *scale];
-                self.stage(canvas, *map, content);
-                if let Some(crop) = crop {
-                    let pad = scale.abs() * 0.5;
-                    canvas.save_layer_in(
-                        crop.inflate(pad, pad),
-                        LayerEffect::DisplacementMap {
-                            axes,
-                            channels: *channels,
-                            linear: *linear,
-                        },
-                    );
-                    self.stage(canvas, *source, content);
-                    canvas.restore();
-                }
-            }
-            Operation::Morphology {
-                source,
-                radius,
-                erode,
-            } => {
-                let transform = canvas.local_to_device().matrix2;
-                canvas.morphology(
-                    [transform.x_axis * radius.x, transform.y_axis * radius.y],
-                    *erode,
-                    || self.stage(canvas, *source, content),
-                );
-            }
-            Operation::Turbulence {
-                frequency,
-                octaves,
-                fractal,
-                linear,
-                stitch,
-                lattice,
-            } => {
-                if let Some(bounds) = crop {
-                    canvas.save_layer_in(
-                        bounds,
+            Operation::Leaf(LeafOp::Flood(_)) => unreachable!("flood handled directly"),
+            Operation::Leaf(LeafOp::Turbulence(freq, oct, [fractal, linear, stitch], lattice)) => {
+                if let Some(b) = crop {
+                    run(
+                        Some(b),
                         LayerEffect::Turbulence {
-                            to_local: canvas.local_to_device().inverse(),
-                            frequency: *frequency,
-                            tile: stitch.then_some(bounds),
-                            octaves: *octaves,
+                            to_local: dev.inverse(),
+                            frequency: *freq,
+                            tile: stitch.then_some(b),
+                            octaves: *oct,
                             fractal: *fractal,
                             linear: *linear,
                             lattice: lattice.clone(),
                         },
+                        &|| {},
                     );
-                    canvas.restore();
                 }
             }
-            Operation::Image {
-                filter,
-                index,
-                origin,
-            } => {
-                let Kind::Image(image) = filter.primitives()[*index].kind() else {
+            Operation::Leaf(LeafOp::Image(filter, index, origin)) => {
+                let Kind::Image(img) = filter.primitives()[*index].kind() else {
                     unreachable!("normalized SVG filter image")
                 };
-                canvas.save();
-                canvas.transform(panko::Affine2::from_translation(*origin));
-                content(Some(image.root()));
-                canvas.restore();
+                with_save(canvas, || {
+                    canvas.transform(Affine2::from_translation(*origin));
+                    content(Some(img.root()));
+                });
             }
         }
     }
 }
 
+fn tint_matrix(color: Color, alpha: f32) -> LayerEffect {
+    let [r, g, b, _] = color.to_array();
+    LayerEffect::ColorMatrix {
+        rows: [
+            [0., 0., 0., 0., r],
+            [0., 0., 0., 0., g],
+            [0., 0., 0., 0., b],
+            [0., 0., 0., alpha, 0.],
+        ],
+        linear: false,
+    }
+}
+
 fn matrix_rows(kind: &ColorMatrixKind) -> [[f32; 5]; 4] {
     match kind {
-        ColorMatrixKind::Matrix(values) => std::array::from_fn(|row| {
-            values[row * 5..]
+        ColorMatrixKind::Matrix(v) => std::array::from_fn(|r| {
+            v[r * 5..]
                 .first_chunk::<5>()
                 .copied()
                 .expect("normalized SVG matrix")
         }),
-        ColorMatrixKind::Saturate(amount) => color_matrix::saturation(amount.get()),
-        ColorMatrixKind::HueRotate(degrees) => color_matrix::hue_rotation(degrees.to_radians()),
+        ColorMatrixKind::Saturate(a) => color_matrix::saturation(a.get()),
+        ColorMatrixKind::HueRotate(d) => color_matrix::hue_rotation(d.to_radians()),
         ColorMatrixKind::LuminanceToAlpha => color_matrix::LUMINANCE_TO_ALPHA,
     }
 }
 
-fn transfer_function(function: &TransferFunction, values: &mut Vec<f32>) -> [f32; 4] {
-    match function {
+fn transfer_function(func: &TransferFunction, values: &mut Vec<f32>) -> [f32; 4] {
+    match func {
         TransferFunction::Identity => [0.; 4],
         TransferFunction::Linear { slope, intercept } => [1., *slope, *intercept, 0.],
         TransferFunction::Gamma {
@@ -563,45 +485,43 @@ fn transfer_function(function: &TransferFunction, values: &mut Vec<f32>) -> [f32
             exponent,
             offset,
         } => [2., *amplitude, *exponent, *offset],
-        TransferFunction::Table(table) | TransferFunction::Discrete(table) => {
-            if table.is_empty() {
+        TransferFunction::Table(t) | TransferFunction::Discrete(t) => {
+            if t.is_empty() {
                 return [0.; 4];
             }
             let start = values.len();
-            values.extend_from_slice(table);
-            let mode = if matches!(function, TransferFunction::Table(_)) {
+            values.extend_from_slice(t);
+            let mode = if matches!(func, TransferFunction::Table(_)) {
                 3.
             } else {
                 4.
             };
-            [mode, start as f32, table.len() as f32, 0.]
+            [mode, start as f32, t.len() as f32, 0.]
         }
     }
 }
 
 fn light_source(source: usvg::filter::LightSource) -> LightSource {
-    use usvg::filter::LightSource as Svg;
+    use usvg::filter::LightSource as S;
     match source {
-        Svg::DistantLight(light) => {
-            let (azimuth_sin, azimuth_cos) = light.azimuth.to_radians().sin_cos();
-            let (elevation_sin, elevation_cos) = light.elevation.to_radians().sin_cos();
-            LightSource::Distant(Vec3::new(
-                azimuth_cos * elevation_cos,
-                azimuth_sin * elevation_cos,
-                elevation_sin,
-            ))
+        S::DistantLight(l) => {
+            let ((as_, ac), (es, ec)) = (
+                l.azimuth.to_radians().sin_cos(),
+                l.elevation.to_radians().sin_cos(),
+            );
+            LightSource::Distant(Vec3::new(ac * ec, as_ * ec, es))
         }
-        Svg::PointLight(light) => LightSource::Point(Vec3::new(light.x, light.y, light.z)),
-        Svg::SpotLight(light) => {
-            let position = Vec3::new(light.x, light.y, light.z);
-            let target = Vec3::new(light.points_at_x, light.points_at_y, light.points_at_z);
+        S::PointLight(l) => LightSource::Point(Vec3::new(l.x, l.y, l.z)),
+        S::SpotLight(l) => {
+            let pos = Vec3::new(l.x, l.y, l.z);
+            let tgt = Vec3::new(l.points_at_x, l.points_at_y, l.points_at_z);
             LightSource::Spot {
-                position,
-                direction: (target - position).normalize_or_zero(),
-                exponent: light.specular_exponent.get(),
-                cone_cosine: light
+                position: pos,
+                direction: (tgt - pos).normalize_or_zero(),
+                exponent: l.specular_exponent.get(),
+                cone_cosine: l
                     .limiting_cone_angle
-                    .map_or(0., |angle| angle.to_radians().cos())
+                    .map_or(0., |a| a.to_radians().cos())
                     .max(0.),
             }
         }

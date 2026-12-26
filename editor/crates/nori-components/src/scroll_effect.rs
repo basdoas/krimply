@@ -1,78 +1,170 @@
 use crate::{
     Component, Frame, Theme,
-    canvas::{Rect, Stroke, TimelinePainter, ika_rect, vec2},
-    desktop::icon,
+    canvas::{Affine2, Rect, ika_rect, vec2},
+    icon,
+    math::{activity_elapsed, hbar, is_empty, square_at},
 };
-use nori::animation::Instant;
-use nori_theme::{RefreshGlyph, RefreshIndicator, ScrollEffect, ScrollEffectPainter};
-use panko::{Affine2, Color, Vec2};
-use std::sync::LazyLock;
+use nori_theme::{RefreshGlyph, RefreshIndicator, ScrollEffect};
+use panko::{Color, Vec2};
+
+pub use nori_theme::{OVERSHOOT_MAX_DISTANCE, OVERSHOOT_VISIBLE_DISTANCE, overshoot_distance};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy)]
+pub struct EdgeOverscroll {
+    pub edge: Edge,
+    started_at: nori::animation::Instant,
+    distance: f64,
+}
+
+impl EdgeOverscroll {
+    pub fn update(slot: &mut Option<Self>, next: Option<(Edge, f64)>) {
+        *slot = next.map(|(edge, distance)| {
+            if let Some(prev) = *slot
+                && prev.edge == edge
+                && overshoot_distance(prev.distance, prev.started_at.elapsed()) >= distance
+            {
+                prev
+            } else {
+                Self {
+                    edge,
+                    started_at: nori::animation::Instant::now(),
+                    distance,
+                }
+            }
+        });
+    }
+
+    pub fn sample(slot: &mut Option<Self>) -> Option<(Edge, f64)> {
+        let sampled = (*slot).and_then(|o| {
+            let d = overshoot_distance(o.distance, o.started_at.elapsed());
+            (d > OVERSHOOT_VISIBLE_DISTANCE).then_some((o.edge, d))
+        });
+        if sampled.is_none() {
+            *slot = None;
+        }
+        sampled
+    }
+}
+
+/// GTK snapshots each overshoot node in a strip the size of the
+/// unclamped adjustment. Both Adwaita gradients fit inside that strip.
+pub fn draw_overshoot(
+    canvas: &ika::gpu::canvas::Canvas,
+    viewport: Rect,
+    edge: Edge,
+    distance: f64,
+    color: Color,
+) {
+    let distance = distance.min(OVERSHOOT_MAX_DISTANCE).trunc() as f32;
+    if is_empty(viewport) || distance < 1. {
+        return;
+    }
+    let size = viewport.size();
+    let (normal, tangent) = match edge {
+        Edge::Left => (Vec2::X, Vec2::Y),
+        Edge::Right => (-Vec2::X, Vec2::Y),
+        Edge::Top => (Vec2::Y, Vec2::X),
+        Edge::Bottom => (-Vec2::Y, Vec2::X),
+    };
+    let center = viewport.center() - normal * size * 0.5;
+    let depth = distance * 0.5;
+    let radius = tangent * size * 0.5 + normal.abs() * depth;
+    let extent = tangent * size + normal.abs() * depth;
+    let strip = Rect::from_center_size(center + normal * depth * 0.5, extent);
+    canvas.material(
+        ika_rect(strip),
+        ika::draw::Corners::Round(0.),
+        ika::gpu::scene::Material {
+            wgsl: include_str!("overshoot.wgsl"),
+            inputs: [
+                [center.x, center.y, radius.x, radius.y],
+                color.to_array(),
+                [tangent.x, tangent.y, normal.x, normal.y],
+                [0.; 4],
+            ],
+            backdrop: None,
+        },
+    );
+}
 
 #[must_use]
-pub struct ScrollViewEffects(ScrollEffect);
+pub struct ScrollViewEffects {
+    axis: crate::scrollbar::Axis,
+    effect: ScrollEffect,
+    animation: Option<(std::time::Duration, bool)>,
+    speed: f32,
+    exit_elapsed: Option<std::time::Duration>,
+}
 
 impl ScrollViewEffects {
     pub fn new(effect: ScrollEffect) -> Self {
-        Self(effect)
-    }
-}
-
-impl<A, T: Theme> Component<A, T> for ScrollViewEffects {
-    fn draw(self, frame: &mut Frame<'_, A, T>, bounds: Rect) {
-        frame.controls.animating |= self.0.refreshing;
-        let mut painter = IkaEffects {
-            bounds,
-            painter: &frame.painter,
-        };
-        frame.theme.draw_scroll_effect(&mut painter, self.0);
-    }
-}
-
-struct IkaEffects<'a, 'b> {
-    bounds: Rect,
-    painter: &'a TimelinePainter<'b>,
-}
-
-impl ScrollEffectPainter for IkaEffects<'_, '_> {
-    fn edge(&mut self, distance: f32, color: Color) {
-        // The libadwaita overshoot layers use narrow and wide radial gradients.
-        use ika::draw::{self, Corners, FillRule};
-        use ika::gpu::scene::{Brush, Spread};
-        let top = distance > 0.0;
-        let edge = if top {
-            self.bounds.top()
-        } else {
-            self.bounds.bottom()
-        };
-        let center = vec2(self.bounds.center().x, edge);
-        let strength = (distance.abs() / 64.0).clamp(0.0, 1.0);
-        for (fraction, opacity, stop) in [(0.03, 0.12, 0.85), (0.50, 0.05, 0.0)] {
-            let height = self.bounds.height() * fraction;
-            let radius = vec2(self.bounds.width() * 0.5, height);
-            if radius.min_element() <= 0.0 {
-                continue;
-            }
-            let y = if top { edge } else { edge - height };
-            let bounds = Rect::from_xywh(self.bounds.left(), y, self.bounds.width(), height);
-            let [r, g, b, a] = color.alpha_multiply(opacity * strength.sqrt()).to_array();
-            let inverse = Affine2::from_scale(radius.recip()) * Affine2::from_translation(-center);
-            let brush = Brush::radial(
-                vec![[r, g, b, a, stop], [r, g, b, 0.0, 1.0]],
-                inverse,
-                Vec2::ZERO,
-                Spread::Pad,
-            );
-            self.painter.canvas().fill_brush(
-                &draw::box_path(ika_rect(bounds), Corners::Round(0.0)),
-                brush,
-                FillRule::NonZero,
-                None,
-            );
+        Self {
+            axis: crate::scrollbar::Axis::Vertical,
+            effect,
+            animation: None,
+            speed: 0.,
+            exit_elapsed: None,
         }
     }
 
-    fn indicator(&mut self, visual: RefreshIndicator) {
-        let RefreshIndicator {
+    pub(crate) fn edge(axis: crate::scrollbar::Axis, overscroll: f32) -> Self {
+        Self {
+            axis,
+            ..Self::new(ScrollEffect {
+                overscroll,
+                pull_progress: 0.,
+                refreshing: false,
+            })
+        }
+    }
+
+    pub fn refresh(list: &crate::VirtualList, refreshing: bool) -> Self {
+        Self {
+            axis: crate::scrollbar::Axis::Vertical,
+            effect: ScrollEffect {
+                overscroll: list.overscroll(),
+                pull_progress: list.pull_progress(),
+                refreshing: (refreshing || list.is_refresh_dismissing()) && list.offset() <= 1.,
+            },
+            animation: list.refresh_animation(),
+            speed: list.refresh_speed(),
+            exit_elapsed: list.refresh_exit_elapsed(),
+        }
+    }
+}
+
+impl<A: Copy + Eq + std::hash::Hash, T: Theme> Component<A, T> for ScrollViewEffects {
+    fn draw(self, frame: &mut Frame<'_, A, T>, bounds: Rect) {
+        if !frame.is_visible(bounds)
+            || (self.animation.is_some() && self.effect.refreshing && self.effect.overscroll == 0.)
+        {
+            return;
+        }
+        let visual = frame.theme.scroll_visual(self.effect);
+        if let Some((distance, color)) = visual.edge {
+            let edge = match (self.axis, distance > 0.) {
+                (crate::scrollbar::Axis::Horizontal, true) => Edge::Left,
+                (crate::scrollbar::Axis::Horizontal, false) => Edge::Right,
+                (_, true) => Edge::Top,
+                (_, false) => Edge::Bottom,
+            };
+            draw_overshoot(
+                frame.painter.canvas(),
+                bounds,
+                edge,
+                f64::from(distance.abs()),
+                color,
+            );
+        }
+        let Some(RefreshIndicator {
             travel,
             diameter,
             surface,
@@ -80,59 +172,156 @@ impl ScrollEffectPainter for IkaEffects<'_, '_> {
             progress,
             refreshing,
             glyph,
-        } = visual;
-        let center = vec2(
-            self.bounds.center().x,
-            self.bounds.top() + travel - diameter * 0.5,
-        );
-        self.painter
-            .canvas()
-            .circle(center, diameter * 0.5, surface);
+        }) = visual.indicator
+        else {
+            return;
+        };
+        let clipped = frame.painter.with_clip_rect(bounds);
+        let (elapsed, pull_refresh) = self
+            .animation
+            .unwrap_or_else(|| (activity_elapsed(), false));
+        if matches!(glyph, RefreshGlyph::RadialBars) {
+            let center = vec2(bounds.center().x, bounds.top() + travel * 0.5);
+            if pull_refresh || refreshing && self.animation.is_some() {
+                let next = crate::spinner::refresh_wheel(
+                    clipped.canvas(),
+                    center,
+                    diameter,
+                    foreground,
+                    elapsed,
+                    self.speed,
+                    self.exit_elapsed,
+                );
+                if let Some(wait) = next {
+                    frame
+                        .controls
+                        .redraw_at(nori::animation::Instant::now() + wait);
+                } else {
+                    frame.controls.animating = true;
+                }
+            } else {
+                frame.controls.animating |= refreshing;
+                crate::spinner::draw_radial_bars(
+                    clipped.canvas(),
+                    center,
+                    diameter,
+                    foreground,
+                    elapsed,
+                    (!refreshing).then_some((progress, progress >= 1.)),
+                );
+            }
+            return;
+        }
+        frame.controls.animating |= refreshing;
+        let center = vec2(bounds.center().x, bounds.top() + travel - diameter * 0.5);
+        if matches!(glyph, RefreshGlyph::Expressive) {
+            clipped.canvas().circle(center, diameter * 0.5, surface);
+            crate::spinner::draw_expressive(
+                clipped.canvas(),
+                square_at(center, diameter),
+                foreground,
+                progress,
+                refreshing.then_some(elapsed),
+            );
+            return;
+        }
+        // The clip guard restores the transform after the badge, shadow and
+        // spinner have shrunk together around the same stationary center.
+        if refreshing && progress < 1. {
+            if progress <= 0. {
+                return;
+            }
+            clipped
+                .canvas()
+                .transform(Affine2::from_scale_angle_translation(
+                    Vec2::splat(progress),
+                    0.,
+                    center * (1. - progress),
+                ));
+        }
+        if !surface.is_transparent() {
+            let pill = square_at(center, diameter);
+            let corners = ika::draw::Corners::Round(diameter * 0.5);
+            clipped.canvas().offset_shadow(
+                ika_rect(pill),
+                corners,
+                vec2(0., 2.),
+                0.,
+                6.,
+                Color::<f32>::BLACK.alpha_multiply(0.14),
+            );
+            clipped.canvas().circle(center, diameter * 0.5, surface);
+        }
         let size = if surface.is_transparent() {
             diameter
         } else {
             diameter * 0.5
         };
-        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-        let elapsed = START.elapsed();
-        if matches!(glyph, RefreshGlyph::RadialBars) {
-            const BARS: u32 = 8;
-            const BAR_STEP_MS: u128 = 100;
-            let phase = ((elapsed.as_millis() / BAR_STEP_MS) % u128::from(BARS)) as u32;
-            for index in 0..BARS {
-                let angle = std::f32::consts::TAU * index as f32 / BARS as f32;
-                let direction = vec2(angle.sin(), -angle.cos());
-                let opacity = if refreshing {
-                    1.0 - ((phase + BARS - index) % BARS) as f32 / BARS as f32
-                } else {
-                    (progress * BARS as f32 - index as f32).clamp(0.0, 1.0)
-                };
-                self.painter.line_segment(
-                    [
-                        center + direction * (size / 4.0),
-                        center + direction * (size / 2.0),
-                    ],
-                    Stroke::new(size / 10.0, foreground.alpha_multiply(opacity)),
-                );
-            }
+        // Only the glyph transitions. Keep the badge opaque as the arrow
+        // gives way to the same circular spinner used by Adwaita controls.
+        let swipe = frame.theme.scroll_behavior().swipe_refresh;
+        let spin = if !refreshing {
+            0.
+        } else if pull_refresh && let Some(swipe) = swipe {
+            swipe.settle.sample(0., 1., elapsed).0 as f32
+        } else {
+            1.
+        };
+        if spin > 0. {
+            crate::spinner::draw(
+                clipped.canvas(),
+                square_at(center, size),
+                foreground.alpha_multiply(spin),
+                elapsed,
+            );
+        }
+        if spin < 1. {
+            let angle = if swipe.is_some() {
+                (progress - 1.) * std::f32::consts::PI
+            } else {
+                0.
+            };
+            clipped
+                .canvas()
+                .transform(Affine2::from_scale_angle_translation(
+                    Vec2::ONE,
+                    angle,
+                    center,
+                ));
+            icon(
+                &clipped,
+                "view-refresh-symbolic",
+                square_at(Vec2::ZERO, size),
+                foreground.alpha_multiply(1. - spin),
+            );
+        }
+    }
+}
+
+/// libadwaita's top undershoot, painted over the viewport below a pinned header.
+pub struct Undershoot<'a>(pub &'a mut crate::VirtualList);
+impl<A, T: Theme> Component<A, T> for Undershoot<'_> {
+    fn draw(self, frame: &mut Frame<'_, A, T>, bounds: Rect) {
+        if !frame.theme.sheet_style().undershoot {
             return;
         }
-        let glyph = Rect::from_center_size(center, Vec2::splat(size));
-        if refreshing {
-            if let Some(circle) = ika::draw::LoadingCircle::sample(ika_rect(glyph), elapsed) {
-                let [track, sweep] = circle.paths();
-                self.painter.path_stroke(
-                    &track,
-                    Stroke::new(
-                        circle.stroke_width,
-                        foreground.alpha_multiply(ika::draw::LoadingCircle::TRACK_OPACITY),
-                    ),
-                );
-                self.painter
-                    .path_stroke(&sweep, Stroke::new(circle.stroke_width, foreground));
-            }
-        } else {
-            icon(self.painter, "view-refresh-symbolic", glyph, foreground);
+        let opacity = self.0.undershoot(
+            &mut frame.controls.animating,
+            frame.theme.button_appearance().timing,
+        );
+        if opacity <= 0. {
+            return;
         }
+        // libadwaita _drawing.scss: one inset pixel over a four-pixel gradient.
+        let shade = frame.theme.palette().shade.alpha_multiply(0.75 * opacity);
+        frame.painter.linear_gradient(
+            hbar(bounds, bounds.top(), 4.),
+            true,
+            ika::draw::Corners::Round(0.),
+            [(0., shade), (1., shade.with_alpha(0.))],
+        );
+        frame
+            .painter
+            .rect_filled(hbar(bounds, bounds.top(), 1.), 0., shade);
     }
 }

@@ -1,0 +1,84 @@
+# תמונה ווידאו
+
+השתמשו ב-`<Image>` כדי להציג תמונות מפת סיביות, קובצי SVG, [טקסטורות](../graphics/textures.md) פרוצדורליות או [שיידרים דו-ממדיים לפיקסלים](../graphics/shaders.md#2d-pixel-shaders), וב-`<Video>` כדי לשלב קטעי וידאו כשכבות בתוך סצנה. שניהם תומכים בחיתוך פינות מעוגל, במצבי `fit` וב[אפקטי פיקסלים של GPU (`Effect`)](../graphics/materials-and-effects.md#gpu-pixel-effects) לכל שכבה.
+
+```ebi-demo-open
+let flowers = "https://cdn.jsdelivr.net/gh/mdn/shared-assets@bce59dcddb61940e27bb690b1298b1b311a4a7cf/videos/flower.mp4"
+let insect = "https://upload.wikimedia.org/wikipedia/commons/0/04/Bumblebee_on_flowers.webm"
+let speed: Number<0.25, 3, 0.05> = reflect(1, label="Playback speed")
+mut intro = 0.0
+mut split = 0.0
+mut expand = 0.0
+mut outro = 0.0
+
+fn monochrome(amount: Number, red: Number, green: Number, blue: Number): List<Effect> {
+    let luma = [0.2126, 0.7152, 0.0722] * amount
+    let color = 1.0 - amount
+    return amount == 0.0 ? [] : [Effect.channel_mixer(red=[color, 0, 0] + red * luma,
+        green=[0, color, 0] + green * luma, blue=[0, 0, color] + blue * luma)]
+}
+
+let left = <Video src={flowers} width={100% - 52% * split} height={100% - 18% * split}
+    position={[-25% * split, 0%]} radius={18pt * split} opacity={intro * (1.0 - expand)}
+    effects={monochrome(split, 0.98, 0.67, 0.36)} fit="cover" offset={500ms} rate={speed} loop={true}/>
+let right = <Video src={insect} width={48% + 52% * expand} height={82% + 18% * expand}
+    position={[(76% - 51% * split) * (1.0 - expand), 0%]} radius={18pt * (1.0 - expand)} opacity={1.0 - outro}
+    effects={monochrome(1.0 - expand, 0.35, 0.85, 0.98)} fit="cover" rate={speed} loop={true}/>
+
+left
+animate(intro, to=1.0, duration=650ms, ease="smootherstep")
+wait(450ms)
+right
+animate(split, to=1.0, duration=1.2s, ease="spring")
+wait(900ms)
+animate(expand, to=1.0, duration=1.3s, ease="spring")
+wait(700ms)
+animate(outro, to=1.0, duration=650ms, ease="smootherstep")
+wait(300ms)
+```
+
+[קטע פרח מ-MDN](https://github.com/mdn/shared-assets/tree/main/videos) ו[קטע דבורת בומבוס מאת Роман Рябенко, CC0](https://commons.wikimedia.org/wiki/File:Bumblebee_on_flowers.webm).
+
+## תמונה
+
+העבירו אל `src` אובייקט `Texture`, קריאת `ShaderTexture(...)`, נתיב יחסי לקובץ ה-`.ebi` או כתובת HTTPS. הרכיב `<Image>` מקבל את כל [פורמטי מפת הסיביות ש-`Texture` מפענח](../graphics/textures.md#creating-and-loading-textures) וכן קובצי וכתובות SVG.
+
+- הגדירו את `width` או את `height` כדי לשמור על יחס הגובה-רוחב, או הגדירו את שניהם עם `fit="cover"` לחיתוך ממורכז.
+- עיגול פינות (`radius`, `rounded-lg`, `rounded-full`) חותך טקסטורות, תמונות מפת סיביות וקובצי SVG כאחד.
+
+```ebi
+<Image src={texture} width={60%} rounded-lg border-1 border-light4 opacity={0.9}/>
+```
+
+### הנפשת חלק מ-SVG
+
+מקדו מזהה `id` של אלמנט או קבוצת SVG הניתנים לציור (ללא `#`) באמצעות `part="needle"` כדי לרנדר רק תת-עץ זה, ובאמצעות `exclude="needle"` כדי לרנדר את כל השאר. שתי השכבות שומרות על ה-viewBox של ה-SVG, על טרנספורמציות האב, על מסכות ועל חיתוכים, ומסתובבות סביב מרכז מסגרת התמונה (כמו ב[קובץ ה-SVG של החוגה הזה](../../img/ebi-dial.svg)):
+
+```ebi-demo-open
+let dial = "https://raw.githubusercontent.com/soirihiroka/shrimply/main/docs/source/img/ebi-dial.svg"
+let hand = <Image src={dial} part="needle" width={180pt} rotation={-125deg}
+    x_align={Align.Center} y_align={Align.Center}/>
+<Image src={dial} exclude="needle" width={180pt} x_align={Align.Center} y_align={Align.Center}/>
+hand.rotate_to(95deg, duration=1.6s, ease="smootherstep")
+hand.rotate_to(35deg, duration=900ms)
+wait(400ms)
+hand.rotate_to(-125deg, duration=900ms, ease="smootherstep")
+```
+
+כל `<Image>` בוחר לכל היותר `id` ייחודי אחד בעץ הציור הראשי (מזהים בתוך `<defs>` או מזהים חסרים/כפולים נכשלים בשלב ההכנה).
+
+## וידאו
+
+שכבת `<Video>` מתחילה להתנגן כשהיא עולה על ציר הזמן:
+
+- `offset` בוחר את חותמת הזמן ההתחלתית במדיית המקור.
+- `rate` משנה את מהירות הניגון (`1` היא מהירות רגילה, `0.5` היא חצי מהירות).
+- `loop=true` חוזר בלופ ברציפות; כאשר הערך `false`, הפריים האחרון נשמר קפוא.
+- `<Video>` מרנדר פריימים חזותיים בלבד; מקמו את פסקול השמע ברצועת אודיו ב-Shrimply.
+- קטעים מרוחקים בדפדפן דורשים כתובת HTTPS הניתנת לדילוג (seekable) עם CORS מאופשר וחשיפה של `Content-Range`.
+
+```ebi
+<Video src="clips/water.mp4" width={60%} height={50%} fit="cover" rounded-lg
+    effects={[Effect.color_correction(exposure=0.3, saturation=0.8)]}/>
+wait(4s)
+```

@@ -1,6 +1,5 @@
 use hashbrown::HashSet;
 
-use crate::folded_sequence::FoldedDragKind;
 use crate::items::{
     ItemEdge, item_natural_end_edges_at_address, item_natural_resize_candidates_at_address,
     item_natural_snap_targets_for_item,
@@ -41,11 +40,41 @@ impl TLSnappable for TimelineSnappable<'_> {
                 item,
             } => {
                 let (start, end) = item.times();
-                let mut targets = [start, end]
+                let mut targets: Vec<_> = [start, end]
                     .into_iter()
-                    .filter_map(|time| project.sequence_time_to_timeline(&track, time))
-                    .collect::<Vec<_>>();
+                    .filter_map(|t| project.sequence_time_to_timeline(&track, t))
+                    .collect();
                 targets.extend(item_natural_snap_targets_for_item(project, &track, &item));
+                let marker_source = match item {
+                    ItemRef::Video(v) => Some((
+                        v.start,
+                        v.end,
+                        v.time_offset,
+                        v.animation_time_offset,
+                        &v.playback_speed,
+                        &v.markers,
+                    )),
+                    ItemRef::Audio(a) => Some((
+                        a.start,
+                        a.end,
+                        a.time_offset,
+                        Time::ZERO,
+                        &a.playback_speed,
+                        &a.markers,
+                    )),
+                    _ => None,
+                };
+                if let Some((start, end, offset, kf_origin, speed, markers)) = marker_source {
+                    for m in markers {
+                        for at in crate::project::clip_marker_timeline_times(
+                            start, end, offset, kf_origin, speed, m.at,
+                        ) {
+                            if let Some(tl) = project.sequence_time_to_timeline(&track, at) {
+                                targets.push(tl);
+                            }
+                        }
+                    }
+                }
                 targets
             }
         }
@@ -53,21 +82,36 @@ impl TLSnappable for TimelineSnappable<'_> {
 }
 
 pub struct Request<'a> {
-    pub folded_drag: Option<&'a crate::folded_sequence::FoldedDrag>,
     pub dragged_group: Option<&'a crate::items::DraggedGroup>,
     pub resize_drag: Option<&'a crate::items::ResizeDrag>,
-    pub beats: Vec<Time>,
+    pub beats: Option<(
+        &'a crate::audio::beat::BeatMap,
+        u64,
+        crate::TimelineViewState,
+    )>,
     pub playhead: Time,
     pub distance: Option<Time>,
+}
+
+#[derive(Default, Eq, PartialEq)]
+struct DragCacheKey {
+    revision: u64,
+    mode: u8,
+    duplicate: bool,
+    items: Vec<uuid::Uuid>,
 }
 
 #[derive(Default)]
 pub struct Cache {
     revision: Option<u64>,
     source_revision: u64,
-    expanded_paths: Vec<Vec<uuid::Uuid>>,
     ignored: HashSet<uuid::Uuid>,
+    beats_key: Option<(u64, u64, u64)>,
     beats: Vec<Time>,
+    drag_key: Option<DragCacheKey>,
+    cached_offsets: Vec<Time>,
+    cached_candidates: Vec<Time>,
+    last_query: Option<(Option<Time>, Time)>,
 }
 
 pub fn update(
@@ -78,153 +122,189 @@ pub fn update(
     request: Request<'_>,
 ) {
     if request.distance.is_none() {
-        repository.update_query(SnapQuery {
-            candidates: Vec::new(),
-            offsets: Vec::new(),
-            distance: None,
-            dynamic_time: None,
-        });
+        if cache.last_query.take().is_some() {
+            repository.update_query(SnapQuery {
+                candidates: Vec::new(),
+                offsets: Vec::new(),
+                distance: None,
+                dynamic_time: None,
+            });
+        }
         return;
     }
 
-    let mut ignored = HashSet::new();
-    let mut offsets = Vec::new();
-    let mut candidates = Vec::new();
-    if let Some(drag) = request.folded_drag {
-        let origin = match drag.kind {
-            FoldedDragKind::Move | FoldedDragKind::ResizeStart => drag.start,
-            FoldedDragKind::ResizeEnd => drag.end,
-        };
-        for item in &drag.items {
-            ignored.insert(item.key.item_id());
-            let edge = match drag.kind {
-                FoldedDragKind::Move | FoldedDragKind::ResizeStart => item.start,
-                FoldedDragKind::ResizeEnd => item.end,
-            };
-            let offset = edge.signed_sub(origin);
-            offsets.push(offset);
-            if drag.kind == FoldedDragKind::Move {
-                offsets.push(item.end.signed_sub(origin));
-                offsets.extend(
-                    item_natural_end_edges_at_address(project, &item.key)
-                        .into_iter()
-                        .map(|target| target.signed_sub(origin)),
-                );
-            } else {
-                candidates.extend(
-                    item_natural_resize_candidates_at_address(project, &item.key)
-                        .into_iter()
-                        .map(|target| target.signed_sub(offset)),
-                );
-            }
-        }
-    } else if let Some(group) = request.dragged_group {
-        for item in &group.items {
-            let Some(address) = crate::selection_state::item_address(project, item.key) else {
-                continue;
-            };
-            ignored.insert(address.item_id());
-            offsets.extend([
-                item.start.signed_sub(group.grabbed_start),
-                item.end.signed_sub(group.grabbed_start),
-            ]);
-            offsets.extend(
-                item_natural_end_edges_at_address(project, &address)
-                    .into_iter()
-                    .map(|target| target.signed_sub(group.grabbed_start)),
-            );
-        }
-    } else if let Some(drag) = request.resize_drag {
-        let origin = match drag.edge {
-            ItemEdge::Start => drag.start,
-            ItemEdge::End => drag.end,
-        };
-        for item in &drag.items {
-            let Some(address) = crate::selection_state::item_address(project, item.key) else {
-                continue;
-            };
-            ignored.insert(address.item_id());
-            let offset = match drag.edge {
-                ItemEdge::Start => item.start,
-                ItemEdge::End => item.end,
-            }
-            .signed_sub(origin);
-            offsets.push(offset);
-            candidates.extend(
-                item_natural_resize_candidates_at_address(project, &address)
-                    .into_iter()
-                    .map(|target| target.signed_sub(offset)),
-            );
+    let mut drag_changed = false;
+    let has_drag = request.dragged_group.is_some() || request.resize_drag.is_some();
+    if !has_drag {
+        let idle = cache
+            .drag_key
+            .as_ref()
+            .is_some_and(|k| k.revision == revision && k.mode == 0 && k.items.is_empty());
+        if !idle {
+            cache.cached_offsets.clear();
+            cache.cached_offsets.push(Time::ZERO);
+            cache.cached_candidates.clear();
+            cache.drag_key = Some(DragCacheKey {
+                revision,
+                mode: 0,
+                duplicate: false,
+                items: Vec::new(),
+            });
+            drag_changed = true;
         }
     } else {
-        offsets.push(Time::ZERO);
+        let root_items = |items: &[crate::items::DraggedGroupItem]| -> Vec<_> {
+            items
+                .iter()
+                .filter_map(|i| {
+                    Some((
+                        crate::selection_state::item_address(project, i.key)?,
+                        i.start,
+                        i.end,
+                    ))
+                })
+                .collect()
+        };
+        let duplicate = request.dragged_group.is_some_and(|g| g.duplicate);
+        let (mode, origin, is_move, is_end, items): (u8, Time, bool, bool, Vec<_>) =
+            if let Some(group) = request.dragged_group {
+                (
+                    4,
+                    group.grabbed_start,
+                    true,
+                    false,
+                    root_items(&group.items),
+                )
+            } else {
+                let drag = request.resize_drag.expect("checked has_drag");
+                let is_end = drag.edge == ItemEdge::End;
+                let origin = if is_end { drag.end } else { drag.start };
+                (
+                    if is_end { 6 } else { 5 },
+                    origin,
+                    false,
+                    is_end,
+                    root_items(&drag.items),
+                )
+            };
+        let mut ids: Vec<_> = items.iter().map(|(a, _, _)| a.item_id()).collect();
+        ids.sort_unstable();
+        let drag_key = DragCacheKey {
+            revision,
+            mode,
+            duplicate,
+            items: ids,
+        };
+        if cache.drag_key.as_ref() != Some(&drag_key) {
+            cache.cached_offsets.clear();
+            cache.cached_candidates.clear();
+            for (address, start, end) in &items {
+                let offset = if is_end { *end } else { *start }.signed_sub(origin);
+                cache.cached_offsets.push(offset);
+                if is_move {
+                    cache.cached_offsets.push(end.signed_sub(origin));
+                    cache.cached_offsets.extend(
+                        item_natural_end_edges_at_address(project, address)
+                            .into_iter()
+                            .map(|t| t.signed_sub(origin)),
+                    );
+                } else {
+                    cache.cached_candidates.extend(
+                        item_natural_resize_candidates_at_address(project, address)
+                            .into_iter()
+                            .map(|t| t.signed_sub(offset)),
+                    );
+                }
+            }
+            cache.drag_key = Some(drag_key);
+            drag_changed = true;
+        }
     }
 
+    let beats_changed = {
+        let next_key = request
+            .beats
+            .map(|(_, beats_rev, view)| (revision, beats_rev, view.seconds_per_pixel.to_bits()));
+        if cache.beats_key != next_key {
+            cache.beats_key = next_key;
+            let next = match request.beats {
+                Some((beats, _, view)) => crate::beat_grid::snap_targets(project, beats, view),
+                None => Vec::new(),
+            };
+            let diff = cache.beats != next;
+            cache.beats = next;
+            diff
+        } else {
+            false
+        }
+    };
+
+    let ignored_items: &[uuid::Uuid] = match &cache.drag_key {
+        Some(key) if !key.duplicate => &key.items,
+        _ => &[],
+    };
+    let ignored_changed = ignored_items.len() != cache.ignored.len()
+        || ignored_items.iter().any(|id| !cache.ignored.contains(id));
+
     let source_revision = shrimply_project_document::source_events::revision();
+    let mut rebuilt = false;
     if cache.revision != Some(revision)
         || cache.source_revision != source_revision
-        || cache.expanded_paths != project.expanded_sequence_paths
-        || cache.ignored != ignored
-        || cache.beats != request.beats
+        || ignored_changed
+        || beats_changed
     {
+        rebuilt = true;
         cache.revision = Some(revision);
         cache.source_revision = source_revision;
-        cache
-            .expanded_paths
-            .clone_from(&project.expanded_sequence_paths);
-        cache.ignored = ignored;
-        cache.beats = request.beats;
+        cache.ignored.clear();
+        cache.ignored.extend(ignored_items.iter().copied());
         let mut snappables = vec![TimelineSnappable::Globals {
             duration: project.duration(),
             beats: cache.beats.clone(),
         }];
         let mut nearest_sources = Vec::<Box<dyn Fn(Time) -> Option<Time>>>::new();
-        for row in crate::items::track_rows(project) {
-            let track = row.address;
-            if let Some(items) = project.track(&track) {
-                for item in items.items() {
-                    if !cache.ignored.contains(&item.id()) {
-                        if let ItemRef::Video(video) = &item
-                            && let Some(events) = shrimply_project_document::source_events::for_item(
-                                video,
-                                project.canvas_size,
+        for (track, items) in crate::rows::root_tracks(project) {
+            for item in items.items() {
+                if cache.ignored.contains(&item.id()) {
+                    continue;
+                }
+                if let ItemRef::Video(video) = &item
+                    && let Some(events) = shrimply_project_document::source_events::for_item(
+                        video,
+                        project.canvas_size,
+                    )
+                    && let (Some(origin), Some(one)) = (
+                        project.sequence_time_to_timeline(&track, Time::ZERO),
+                        project.sequence_time_to_timeline(&track, Time::from_seconds(1)),
+                    )
+                {
+                    let scale = one.signed_sub(origin).seconds;
+                    if scale != panko_core::Fraction::from(0) {
+                        let timing = crate::project::GeneratedEventTiming::from(*video);
+                        nearest_sources.push(Box::new(move |at| {
+                            let local = Time {
+                                seconds: (at.seconds - origin.seconds) / scale,
+                            };
+                            crate::project::generated_event_neighbors(
+                                &timing,
+                                &events.index,
+                                events.duration,
+                                local,
                             )
-                        {
-                            let timing = crate::project::GeneratedEventTiming::from(*video);
-                            // Sequence placement is affine; retain only the exact transform, not the project.
-                            if let (Some(origin), Some(one)) = (
-                                project.sequence_time_to_timeline(&track, Time::ZERO),
-                                project.sequence_time_to_timeline(&track, Time::from_seconds(1)),
-                            ) {
-                                let scale = one.signed_sub(origin).seconds;
-                                if scale != panko_core::Fraction::from(0) {
-                                    nearest_sources.push(Box::new(move |at| {
-                                        let local = Time {
-                                            seconds: (at.seconds - origin.seconds) / scale,
-                                        };
-                                        crate::project::generated_event_neighbors(
-                                            timing,
-                                            &events.index,
-                                            events.duration,
-                                            local,
-                                        )
-                                        .into_iter()
-                                        .flatten()
-                                        .map(|time| Time {
-                                            seconds: origin.seconds + time.seconds * scale,
-                                        })
-                                        .min_by_key(|target| (at.abs_diff(*target), *target))
-                                    }));
-                                }
-                            }
-                        }
-                        snappables.push(TimelineSnappable::Item {
-                            project,
-                            track: track.clone(),
-                            item,
-                        });
+                            .into_iter()
+                            .flatten()
+                            .map(|time| Time {
+                                seconds: origin.seconds + time.seconds * scale,
+                            })
+                            .min_by_key(|target| (at.abs_diff(*target), *target))
+                        }));
                     }
                 }
+                snappables.push(TimelineSnappable::Item {
+                    project,
+                    track: track.clone(),
+                    item,
+                });
             }
         }
         *repository = SnapRepo::new(SnapSources {
@@ -236,10 +316,15 @@ pub fn update(
         });
         repository.set_nearest_sources(nearest_sources);
     }
-    repository.update_query(SnapQuery {
-        candidates,
-        offsets,
-        distance: request.distance,
-        dynamic_time: Some(request.playhead),
-    });
+
+    let query_key = (request.distance, request.playhead);
+    if drag_changed || rebuilt || cache.last_query != Some(query_key) {
+        cache.last_query = Some(query_key);
+        repository.update_query(SnapQuery {
+            candidates: cache.cached_candidates.clone(),
+            offsets: cache.cached_offsets.clone(),
+            distance: request.distance,
+            dynamic_time: Some(request.playhead),
+        });
+    }
 }

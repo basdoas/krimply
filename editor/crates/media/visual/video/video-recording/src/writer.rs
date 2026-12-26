@@ -1,26 +1,28 @@
-use crate::{FinishedVideoRecording, remove_incomplete_recording};
-use ffmpeg::{format::Pixel, software::scaling};
+use crate::{
+    FinishedVideoRecording, elapsed_time,
+    live_preview::{BYTES_PER_PIXEL, copy_rows_into_plane, frame_layout},
+    new_recording_path, positive_fps_parts, remove_incomplete_recording,
+    scaler::{FrameScaler, configure_video_encoder, dictionary, drain_packets, ensure_frame},
+};
+use ffmpeg::format::Pixel;
 use ffmpeg_next as ffmpeg;
 use panko_core::{Fraction, Time};
-
 use std::{fs, path::PathBuf, time::Instant};
-use uuid::Uuid;
 
-const DEFAULT_FPS_NUMERATOR: u64 = 30;
-const DEFAULT_FPS_DENOMINATOR: u64 = 1;
-pub(super) const BYTES_PER_PIXEL: usize = 4;
-const NVENC_CONSTANT_QP: &str = "20";
-const NVENC_B_FRAMES: usize = 0;
 const NVENC_KEYFRAME_INTERVAL_SECONDS: u32 = 1;
 const NVENC_ALPHA_BITRATE_RATIO: i64 = 3;
-
-fn recording_paths(extension: &str) -> Result<(PathBuf, PathBuf), String> {
-    let directory = shrimply_path_core::recording_directory()?;
-    let name = Uuid::new_v4().to_string();
-    let final_path = directory.join(format!("{name}.{extension}"));
-    let temporary_path = directory.join(format!("{name}.{extension}.part"));
-    Ok((final_path, temporary_path))
-}
+const NVENC_OPTIONS: &[(&str, &str)] = &[
+    ("preset", "p3"),
+    ("tune", "ll"),
+    ("profile", "main"),
+    ("rc", "constqp"),
+    ("qp", "20"),
+    ("bf", "0"),
+    ("spatial-aq", "1"),
+    ("temporal-aq", "0"),
+    ("zerolatency", "1"),
+    ("delay", "0"),
+];
 
 fn open_hevc_encoder(
     [width, height]: [u32; 2],
@@ -29,24 +31,14 @@ fn open_hevc_encoder(
 ) -> Result<ffmpeg::codec::encoder::video::Encoder, ffmpeg::Error> {
     let codec =
         ffmpeg::codec::encoder::find_by_name("hevc_nvenc").ok_or(ffmpeg::Error::EncoderNotFound)?;
-    let mut encoder = ffmpeg::codec::Context::new_with_codec(codec)
-        .encoder()
-        .video()?;
-    encoder.set_width(width);
-    encoder.set_height(height);
-    encoder.set_format(pixel);
+    let gop = ((u128::from(NVENC_KEYFRAME_INTERVAL_SECONDS) * frame_rate.0 as u128)
+        / frame_rate.1 as u128)
+        .max(1)
+        .min(u128::from(u32::MAX)) as u32;
+    let mut encoder = configure_video_encoder(codec, (width, height), pixel, frame_rate, gop)?;
     // Match libswscale's default RGB/gray to limited-range YUV conversion at every resolution.
     encoder.set_colorspace(ffmpeg::color::Space::SMPTE170M);
     encoder.set_color_range(ffmpeg::color::Range::MPEG);
-    encoder.set_time_base(frame_rate.invert());
-    encoder.set_frame_rate(Some(frame_rate));
-    encoder.set_max_b_frames(NVENC_B_FRAMES);
-    encoder.set_gop(
-        ((u128::from(NVENC_KEYFRAME_INTERVAL_SECONDS) * frame_rate.0 as u128)
-            / frame_rate.1 as u128)
-            .max(1)
-            .min(u128::from(u32::MAX)) as u32,
-    );
     unsafe {
         let context = encoder.as_mut_ptr();
         (*context).flags |= ffmpeg::sys::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
@@ -63,39 +55,7 @@ fn open_hevc_encoder(
             }
         }
     }
-    let mut options = ffmpeg::Dictionary::new();
-    options.set("preset", "p3");
-    options.set("tune", "ll");
-    options.set("profile", "main");
-    options.set("rc", "constqp");
-    options.set("qp", NVENC_CONSTANT_QP);
-    options.set("bf", &NVENC_B_FRAMES.to_string());
-    options.set("spatial-aq", "1");
-    options.set("temporal-aq", "0");
-    options.set("zerolatency", "1");
-    options.set("delay", "0");
-    encoder.open_as_with(codec, options)
-}
-
-pub(super) fn valid_fps(fps: Fraction) -> Fraction {
-    if panko_core::fraction_numerator(fps) > 0 && panko_core::fraction_denominator(fps) > 0 {
-        fps
-    } else {
-        Fraction::new_raw(DEFAULT_FPS_NUMERATOR, DEFAULT_FPS_DENOMINATOR)
-    }
-}
-
-fn fps_parts_i32(fps: Fraction) -> Result<(i32, i32), String> {
-    let numerator = panko_core::fraction_numerator(fps);
-    let denominator = panko_core::fraction_denominator(fps);
-    if numerator <= 0
-        || denominator <= 0
-        || numerator > i64::from(i32::MAX)
-        || denominator > i64::from(i32::MAX)
-    {
-        return Err("Recording frame rate is outside FFmpeg's supported range".to_string());
-    }
-    Ok((numerator as i32, denominator as i32))
+    encoder.open_as_with(codec, dictionary(NVENC_OPTIONS.iter().copied()))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -107,21 +67,10 @@ pub(super) struct CaptureFormat {
     pub alpha: Option<bool>,
 }
 
-impl CaptureFormat {
-    pub fn frame_layout(self, stride: i32, len: usize) -> Option<(usize, usize)> {
-        let stride = stride.unsigned_abs() as usize;
-        let row_bytes = self.width as usize * BYTES_PER_PIXEL;
-        let required = stride
-            .saturating_mul(self.height.saturating_sub(1) as usize)
-            .saturating_add(row_bytes);
-        (stride >= row_bytes && len >= required).then_some((stride, row_bytes))
-    }
-}
-
 struct Track {
     encoder: ffmpeg::codec::encoder::video::Encoder,
     index: usize,
-    scaler: scaling::Context,
+    scaler: FrameScaler,
     input: ffmpeg::frame::Video,
     frame: ffmpeg::frame::Video,
 }
@@ -148,39 +97,19 @@ impl Track {
             }
         }
         if let Some(title) = title {
-            let mut metadata = ffmpeg::Dictionary::new();
-            metadata.set("title", title);
-            stream.set_metadata(metadata);
+            stream.set_metadata(dictionary([("title", title)]));
         }
-        let (scaler, source) = Self::scaler(input, pixel, size)?;
+        let mut source = ffmpeg::frame::Video::new(input.pixel, input.width, input.height);
+        if input.pixel == Pixel::GRAY8 && input.alpha != Some(true) {
+            source.data_mut(0).fill(u8::MAX);
+        }
         Ok(Self {
             index: stream.index(),
             encoder,
-            scaler,
+            scaler: FrameScaler::new(c"bilinear")?,
             input: source,
             frame: ffmpeg::frame::Video::new(pixel, size[0], size[1]),
         })
-    }
-
-    fn scaler(
-        input: CaptureFormat,
-        pixel: Pixel,
-        [w, h]: [u32; 2],
-    ) -> Result<(scaling::Context, ffmpeg::frame::Video), String> {
-        let scaler = scaling::Context::get(
-            input.pixel,
-            input.width,
-            input.height,
-            pixel,
-            w,
-            h,
-            scaling::Flags::BILINEAR,
-        )
-        .map_err(|e| e.to_string())?;
-        Ok((
-            scaler,
-            ffmpeg::frame::Video::new(input.pixel, input.width, input.height),
-        ))
     }
 
     fn submit(
@@ -201,39 +130,38 @@ impl Track {
             .stream(self.index)
             .ok_or("Missing screen recording stream")?
             .time_base();
-        loop {
-            let mut packet = ffmpeg::Packet::empty();
-            match self.encoder.receive_packet(&mut packet) {
-                Ok(()) => {
-                    packet.set_stream(self.index);
-                    packet.rescale_ts(self.encoder.time_base(), time_base);
-                    packet
-                        .write_interleaved(output)
-                        .map_err(|error| error.to_string())?;
-                }
-                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
-                    return Ok(());
-                }
-                Err(ffmpeg::Error::Eof) => return Ok(()),
-                Err(error) => return Err(error.to_string()),
-            }
-        }
+        let encoder_tb = self.encoder.time_base();
+        let index = self.index;
+        drain_packets(&mut self.encoder, |packet| {
+            packet.set_stream(index);
+            packet.rescale_ts(encoder_tb, time_base);
+            packet.write_interleaved(output).map_err(|e| e.to_string())
+        })
     }
 }
 
 pub(super) struct VideoWriter {
-    output: ffmpeg::format::context::Output,
+    output: Option<ffmpeg::format::context::Output>,
     color: Track,
     alpha: Option<Track>,
     input: CaptureFormat,
-    pub width: u32,
-    pub height: u32,
+    width: u32,
+    height: u32,
     fps: Fraction,
     first_timestamp: Option<(i64, u64)>,
     started: Option<Instant>,
     last_pts: Option<i64>,
     final_path: PathBuf,
-    temporary_path: PathBuf,
+    temporary_path: Option<PathBuf>,
+}
+
+impl Drop for VideoWriter {
+    fn drop(&mut self) {
+        self.output.take();
+        if let Some(path) = self.temporary_path.take() {
+            remove_incomplete_recording(&path);
+        }
+    }
 }
 
 impl VideoWriter {
@@ -242,14 +170,17 @@ impl VideoWriter {
         fps: Fraction,
         bytes: &[u8],
         stride: i32,
-    ) -> Result<(Self, PathBuf), String> {
+    ) -> Result<Self, String> {
         let size = [input.width & !1, input.height & !1];
         if size.contains(&0) {
             return Err("Screen capture frame is too small".into());
         }
-        let fps = valid_fps(fps);
-        let (num, den) = fps_parts_i32(fps)?;
-        let rate = ffmpeg::Rational(num, den);
+        let (num, den) = positive_fps_parts(fps);
+        let fps = panko_core::fraction_new(num, den);
+        let rate = match (i32::try_from(num), i32::try_from(den)) {
+            (Ok(n), Ok(d)) => ffmpeg::Rational(n, d),
+            _ => return Err("Recording frame rate is outside FFmpeg's supported range".into()),
+        };
         let open = |pixel| open_hevc_encoder(size, rate, pixel);
         let encoder_error = |error| format!("Could not open hevc_nvenc: {error}");
         let (encoder, separate_alpha) = if input.alpha.is_some() {
@@ -274,8 +205,9 @@ impl VideoWriter {
         } else {
             "mp4"
         };
-        let (final_path, temporary_path) = recording_paths(container)?;
-        let result = (|| {
+        let final_path = new_recording_path(container)?;
+        let temporary_path = final_path.with_extension(format!("{container}.part"));
+        let built = (|| {
             let mut output =
                 ffmpeg::format::output_as(&temporary_path, container).map_err(|e| e.to_string())?;
             let color = Track::new(&mut output, input, encoder, separate_alpha.then_some("RGB"))?;
@@ -293,45 +225,61 @@ impl VideoWriter {
                 })
                 .transpose()?;
             output.write_header().map_err(|e| e.to_string())?;
-            let mut writer = Self {
-                output,
-                color,
-                alpha,
-                input,
-                width: size[0],
-                height: size[1],
-                fps,
-                first_timestamp: None,
-                started: None,
-                last_pts: None,
-                final_path,
-                temporary_path: temporary_path.clone(),
-            };
-            writer.write_frame(bytes, stride, None)?;
-            Ok(writer)
+            Ok::<_, String>((output, color, alpha))
         })();
-        if result.is_err() {
-            remove_incomplete_recording(&temporary_path);
-        }
-        result.map(|writer| (writer, temporary_path))
+        let (output, color, alpha) = match built {
+            Ok(parts) => parts,
+            Err(error) => {
+                remove_incomplete_recording(&temporary_path);
+                return Err(error);
+            }
+        };
+        let mut writer = Self {
+            output: Some(output),
+            color,
+            alpha,
+            input,
+            width: size[0],
+            height: size[1],
+            fps,
+            first_timestamp: None,
+            started: None,
+            last_pts: None,
+            final_path,
+            temporary_path: Some(temporary_path),
+        };
+        writer.write_frame(bytes, stride, None)?;
+        Ok(writer)
     }
 
-    pub fn configure_input(&mut self, input: CaptureFormat) -> Result<(), String> {
-        if self.input == input {
-            return Ok(());
+    fn tracks_mut(
+        &mut self,
+        mut work: impl FnMut(&mut Track, &mut ffmpeg::format::context::Output) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let output = self.output.as_mut().expect("writer output");
+        for track in std::iter::once(&mut self.color).chain(self.alpha.iter_mut()) {
+            work(track, output)?;
         }
-        let size = [self.width, self.height];
-        (self.color.scaler, self.color.input) =
-            Track::scaler(input, self.color.frame.format(), size)?;
+        Ok(())
+    }
+
+    pub fn configure_input(&mut self, input: CaptureFormat) {
+        if self.input == input {
+            return;
+        }
+        ensure_frame(
+            &mut self.color.input,
+            input.pixel,
+            input.width,
+            input.height,
+        );
         if let Some(track) = &mut self.alpha {
-            let input = CaptureFormat {
-                pixel: Pixel::GRAY8,
-                ..input
-            };
-            (track.scaler, track.input) = Track::scaler(input, track.frame.format(), size)?;
+            ensure_frame(&mut track.input, Pixel::GRAY8, input.width, input.height);
+            if input.alpha != Some(true) {
+                track.input.data_mut(0).fill(u8::MAX);
+            }
         }
         self.input = input;
-        Ok(())
     }
 
     pub fn write_frame(
@@ -340,21 +288,16 @@ impl VideoWriter {
         stride: i32,
         timestamp: Option<i64>,
     ) -> Result<(), String> {
-        let bottom_up = stride < 0;
-        let (stride, row_bytes) = self
-            .input
-            .frame_layout(stride, bytes.len())
+        let layout = frame_layout(self.input.width, self.input.height, stride, bytes.len())
             .ok_or("Screen capture returned an incomplete frame")?;
-        let width = self.input.width as usize;
-        let height = self.input.height as usize;
-        let wall_time = self.started.get_or_insert_with(Instant::now).elapsed();
-        let elapsed_ns = u64::try_from(wall_time.as_nanos()).unwrap_or(u64::MAX);
+        let wall_ns =
+            elapsed_time(*self.started.get_or_insert_with(Instant::now)).as_nonnegative_nanos();
         let elapsed = match timestamp {
             Some(timestamp) => {
-                let (first, offset) = *self.first_timestamp.get_or_insert((timestamp, elapsed_ns));
+                let (first, offset) = *self.first_timestamp.get_or_insert((timestamp, wall_ns));
                 offset.saturating_add(timestamp.saturating_sub(first).max(0) as u64)
             }
-            None => elapsed_ns,
+            None => wall_ns,
         };
         let pts = panko_core::frame_index(Time::from_nanos(elapsed), self.fps)
             .ok_or("Invalid recording frame rate")?;
@@ -362,37 +305,26 @@ impl VideoWriter {
             return Ok(());
         }
         let color_stride = self.color.input.stride(0);
-        let color = self.color.input.data_mut(0);
-        let mut alpha = self.alpha.as_mut().map(|track| {
-            let stride = track.input.stride(0);
-            (stride, track.input.data_mut(0))
-        });
-        for row in 0..height {
-            let start = (if bottom_up { height - row - 1 } else { row }) * stride;
-            let src = &bytes[start..start + row_bytes];
-            color[row * color_stride..row * color_stride + row_bytes].copy_from_slice(src);
-            if let Some((stride, plane)) = &mut alpha {
-                let offset = row * *stride;
-                let dst = &mut plane[offset..offset + width];
-                if self.input.alpha == Some(true) {
-                    for (alpha, pixel) in dst
-                        .iter_mut()
-                        .zip(src.as_chunks::<BYTES_PER_PIXEL>().0.iter())
-                    {
-                        *alpha = pixel[3];
-                    }
-                } else {
-                    dst.fill(u8::MAX);
+        copy_rows_into_plane(layout, bytes, self.color.input.data_mut(0), color_stride);
+        if self.input.alpha == Some(true)
+            && let Some(track) = &mut self.alpha
+        {
+            let alpha_stride = track.input.stride(0);
+            for (dst, src) in track
+                .input
+                .data_mut(0)
+                .chunks_mut(alpha_stride)
+                .zip(layout.rows(bytes))
+            {
+                for (alpha, pixel) in dst.iter_mut().zip(src.as_chunks::<BYTES_PER_PIXEL>().0) {
+                    *alpha = pixel[3];
                 }
             }
         }
-        for track in std::iter::once(&mut self.color).chain(self.alpha.iter_mut()) {
-            track
-                .scaler
-                .run(&track.input, &mut track.frame)
-                .map_err(|e| e.to_string())?;
-            track.submit(pts, &mut self.output)?;
-        }
+        self.tracks_mut(|track, output| {
+            track.scaler.run(&track.input, &mut track.frame)?;
+            track.submit(pts, output)
+        })?;
         self.last_pts = Some(pts);
         Ok(())
     }
@@ -403,37 +335,31 @@ impl VideoWriter {
             .ok_or("Screen recording captured no video frames")?;
         // A damage-driven capture can stop producing frames while the screen is static.
         // Both timelines start at the first delivered sample.
-        let elapsed = self
-            .started
-            .expect("encoded frame has a start time")
-            .elapsed();
-        let end = panko_core::frame_index(
-            Time::from_nanos(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)),
-            self.fps,
-        )
-        .ok_or("Invalid recording frame rate")?
-        .max(last);
-        for track in std::iter::once(&mut self.color).chain(self.alpha.iter_mut()) {
+        let elapsed = elapsed_time(self.started.expect("encoded frame has a start time"));
+        let end = panko_core::frame_index(elapsed, self.fps)
+            .ok_or("Invalid recording frame rate")?
+            .max(last);
+        self.tracks_mut(|track, output| {
             if end > last {
-                track.submit(end, &mut self.output)?;
+                track.submit(end, output)?;
             }
             track.encoder.send_eof().map_err(|e| e.to_string())?;
-            track.drain(&mut self.output)?;
-        }
-        self.output.write_trailer().map_err(|e| e.to_string())?;
-        drop(self.output);
-        fs::rename(&self.temporary_path, &self.final_path).map_err(|e| e.to_string())?;
-        let duration = Time::from_fraction(
-            end.saturating_add(1)
-                .saturating_mul(panko_core::fraction_denominator(self.fps)),
-            panko_core::fraction_numerator(self.fps),
-        );
+            track.drain(output)
+        })?;
+        let mut output = self.output.take().expect("writer output");
+        output.write_trailer().map_err(|e| e.to_string())?;
+        drop(output);
+        let temp = self.temporary_path.as_ref().expect("temporary path");
+        fs::rename(temp, &self.final_path).map_err(|e| e.to_string())?;
+        self.temporary_path = None;
+        let (num, den) = positive_fps_parts(self.fps);
+        let duration = Time::from_fraction(end.saturating_add(1).saturating_mul(den), num);
         Ok(FinishedVideoRecording::new(
-            self.final_path,
+            std::mem::take(&mut self.final_path),
             duration,
             self.width,
             self.height,
-            self.alpha.map(|track| track.index as u32),
+            self.alpha.as_ref().map(|track| track.index as u32),
         ))
     }
 }

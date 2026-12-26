@@ -1,7 +1,6 @@
-use shrimply_project_document::project::{AlphaMaskShape, VisualAlphaMask};
-use shrimply_project_evaluation::{
-    TransformExpressionCache, VisualEvaluation, resolve_scalar, resolve_vec2,
-};
+use crate::vector_modifiers::Eval;
+use shrimply_project_document::project::{AlphaMaskShape, CanvasSize, VideoItem, VisualAlphaMask};
+use shrimply_project_evaluation::{TransformExpressionCache, VisualEvaluation};
 use shrimply_render_core::ShapeAlphaMaskKind;
 
 #[derive(Clone)]
@@ -23,29 +22,15 @@ pub struct Branch {
 
 /// The alpha plane selects another stream of the same source, with identical
 /// trim/speed timing. It is sampled in source coordinates before item modifiers.
-pub fn video_source(
-    item: &shrimply_project_document::project::VideoItem,
-    stream: u32,
-    canvas: shrimply_project_document::project::CanvasSize,
-) -> (
-    shrimply_project_document::project::VideoItem,
-    shrimply_project_document::project::CanvasSize,
-) {
+pub fn video_source(item: &VideoItem, stream: u32, canvas: CanvasSize) -> (VideoItem, CanvasSize) {
     let mut source = item.clone();
     source.track_id = stream;
     source.alpha_mask_video = None;
     source.stabilize_video = false;
-    let size = shrimply_project_document::project::CanvasSize {
-        width: if source.source_width > 0 {
-            source.source_width
-        } else {
-            canvas.width.max(1)
-        },
-        height: if source.source_height > 0 {
-            source.source_height
-        } else {
-            canvas.height.max(1)
-        },
+    let dim = |src: u32, fallback: u32| if src > 0 { src } else { fallback.max(1) };
+    let size = CanvasSize {
+        width: dim(source.source_width, canvas.width),
+        height: dim(source.source_height, canvas.height),
     };
     (source, size)
 }
@@ -73,23 +58,70 @@ pub fn resolve(
     evaluation: &VisualEvaluation,
     expressions: &mut TransformExpressionCache,
 ) -> ResolvedShapeAlphaMask {
-    let size = resolve_vec2(&mask.size, evaluation, expressions).max(panko::Vec2::ZERO);
+    let mut e = Eval::new(evaluation, expressions);
+    let size = e.resolve(&mask.size).max(panko::Vec2::ZERO);
     ResolvedShapeAlphaMask {
-        center: resolve_vec2(&mask.center, evaluation, expressions),
+        center: e.resolve(&mask.center),
         size,
-        rotation_degrees: resolve_scalar(&mask.rotation_degrees, evaluation, expressions),
-        feather: resolve_scalar(&mask.feather, evaluation, expressions).clamp(0.0, 1.0),
-        rounding: resolve_scalar(&mask.rounding, evaluation, expressions).clamp(0.0, 1.0),
+        rotation_degrees: e.resolve(&mask.rotation_degrees),
+        feather: e.s01(&mask.feather),
+        rounding: e.s01(&mask.rounding),
         shape: match mask.shape {
-            AlphaMaskShape::Rectangle => shrimply_render_core::ShapeAlphaMaskKind::Rectangle,
-            AlphaMaskShape::Ellipse => shrimply_render_core::ShapeAlphaMaskKind::Ellipse,
-            AlphaMaskShape::Polygon => shrimply_render_core::ShapeAlphaMaskKind::Polygon,
+            AlphaMaskShape::Rectangle => ShapeAlphaMaskKind::Rectangle,
+            AlphaMaskShape::Ellipse => ShapeAlphaMaskKind::Ellipse,
+            AlphaMaskShape::Polygon => ShapeAlphaMaskKind::Polygon,
         },
         vertices: if mask.shape == AlphaMaskShape::Polygon {
-            mask.vertices.iter().map(|point| *point * size).collect()
+            mask.vertices.iter().map(|&point| point * size).collect()
         } else {
             Vec::new()
         },
         invert: mask.invert,
+    }
+}
+
+impl ResolvedShapeAlphaMask {
+    pub fn filter(
+        &self,
+        size: [u32; 2],
+        state: shrimply_render_core::effects::SpatialState,
+        device: panko::Affine2,
+        has_base: bool,
+    ) -> Result<shrimply_render_core::webgpu::compute::Filter, String> {
+        let inverse = branch(state.transform, 1., 1.)?.canvas_to_local
+            * crate::raster_modifiers::affine_matrix(device.inverse());
+        let mut words = Vec::new();
+        words.extend(self.center.to_array().map(f32::to_bits));
+        words.extend(self.size.to_array().map(f32::to_bits));
+        words.push(size[0]);
+        words.extend(inverse.to_cols_array().map(f32::to_bits));
+        words.extend(
+            [
+                state.parameters.source_width as f32,
+                state.parameters.source_height as f32,
+                self.rotation_degrees,
+                self.feather,
+                self.rounding,
+            ]
+            .map(f32::to_bits),
+        );
+        words.extend([
+            self.vertices.len() as u32,
+            self.shape as u32,
+            u32::from(self.invert),
+            u32::from(has_base),
+        ]);
+        let vertices = self
+            .vertices
+            .iter()
+            .flat_map(|v| v.to_array())
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        Ok(shrimply_render_core::filters::matte(
+            "shape_alpha_mask",
+            size,
+            &words,
+            vertices,
+        ))
     }
 }

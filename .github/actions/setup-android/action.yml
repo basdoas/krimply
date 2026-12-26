@@ -23,28 +23,23 @@ runs:
     - name: Install native build tools
       shell: bash
       run: |
+        sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
         sudo apt-get update
         sudo apt-get install --yes --no-install-recommends \
           autoconf automake build-essential clang cmake curl gettext \
-          libclang-dev libglib2.0-dev-bin libtool nasm ninja-build patch pkg-config ripgrep spirv-tools zip
+          libclang-dev libtool nasm ninja-build patch pkg-config ripgrep spirv-tools zip
 
     - name: Cache uv distributions
       uses: ./.github/actions/release-cache
       with:
         scope: android-uv
         paths: .ci/uv-cache
-        key: 0.12.12-meson-1.11.2
+        key: 0.12.12
 
     - uses: astral-sh/setup-uv@v7
       with:
         version: 0.12.12
         enable-cache: false
-
-    - name: Install Meson
-      shell: bash
-      run: |
-        uv tool install meson==1.11.2
-        echo "$(uv tool dir --bin)" >> "${GITHUB_PATH}"
 
     - name: Install Rust and Android SDK components
       shell: bash
@@ -68,13 +63,13 @@ runs:
         paths: |
           caches/modules-2
           wrapper
-        key: android-gradle-v1-${{ runner.os }}-${{ hashFiles('android/**/*.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+        key: android-gradle-v1-${{ runner.os }}-${{ hashFiles('packaging/android/**/*.kts', 'packaging/android/gradle/libs.versions.toml', 'packaging/android/gradle/wrapper/gradle-wrapper.properties') }}
         restore-prefix: '*'
 
-    - name: Read the pinned FFmpeg commit
+    - name: Read pinned media library commits
       id: ffmpeg
       shell: bash
-      run: echo "revision=$(git rev-parse :external/ffmpeg)" >> "${GITHUB_OUTPUT}"
+      run: echo "revision=$(git ls-files -s external/{ffmpeg,vorbis,opus,libvpx,x264,x265} | git hash-object --stdin)" >> "${GITHUB_OUTPUT}"
 
     - name: Restore Android native dependencies
       id: android-native-cache
@@ -85,8 +80,8 @@ runs:
         paths: |
           target/android-native/arm64-v8a/release/install
           target/android-native/arm64-v8a/release/*.sha256
-        key: android-native-v1-${{ runner.os }}-arm64-v8a-release-${{ env.ANDROID_NDK_VERSION }}-${{ steps.ffmpeg.outputs.revision }}-${{ hashFiles('Cargo.lock', 'Makefile', 'packaging/android-*.py', 'packaging/native_sources.py', 'packaging/*.patch') }}
-        restore-prefix: android-native-v1-${{ runner.os }}-arm64-v8a-release-${{ env.ANDROID_NDK_VERSION }}-
+        key: android-native-v4-${{ runner.os }}-arm64-v8a-release-${{ env.ANDROID_NDK_VERSION }}-${{ steps.ffmpeg.outputs.revision }}-${{ hashFiles('Cargo.lock', 'Makefile', 'rust-toolchain.toml', 'packaging/android-*.py', 'packaging/native_sources.py', 'packaging/*.patch', 'vendor/ogg/**') }}
+        restore-prefix: android-native-v4-${{ runner.os }}-arm64-v8a-release-${{ env.ANDROID_NDK_VERSION }}-
 
     - name: Build Android native dependencies
       shell: bash

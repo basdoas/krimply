@@ -1,16 +1,26 @@
 //! Ebi text recipes, budgets, caret mapping, and immutable shape caching.
 
-use super::{Font, Fraction, ShapedText, bounds};
-use ebi_core::{Element, Geometry, math::to_f64, text::Recipe};
+use super::{Font, FontEpoch, Fraction, ShapedText, bounds};
+use ebi_core::{Element, Geometry, cache::SharedCache, math::to_f64, text::Recipe};
 use ika_fonts::portable::{self, LayoutOptions, first_baseline, outlines};
 use parley::{FontStyle, FontWeight, Layout, StyleProperty, style::OverflowWrap};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-pub(super) use portable::epoch;
-pub use portable::family_available;
+pub use portable::{family_available, validate};
+
+pub fn system_font_epoch() -> Option<FontEpoch> {
+    Some(portable::epoch())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn register_application_font(path: impl AsRef<std::path::Path>) -> Result<(), String> {
+    register_font_faces(&[Arc::new(
+        std::fs::read(path).map_err(|error| error.to_string())?,
+    )])
+}
 
 pub fn register_font_faces(faces: &[Arc<Vec<u8>>]) -> Result<(), String> {
-    portable::register_font_faces(faces, crate::Limits::default().max_bytes)
+    portable::register_font_faces(faces, crate::Limits::DEFAULT.max_bytes)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -82,15 +92,25 @@ fn require_web_fallback(font: &Font, error: String) -> String {
     error
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum FontKey {
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+pub(crate) enum FontKey {
+    // Cached entries retain the asset, preventing address reuse under a hit.
     Asset(usize),
-    Family(Arc<[String]>, ika_fonts::FontEpoch),
+    Family(Arc<[String]>),
+}
+impl FontKey {
+    pub(crate) fn of(font: &Font) -> Self {
+        match font {
+            Font::Asset(bytes) => Self::Asset(Arc::as_ptr(bytes) as usize),
+            Font::Family(names) => Self::Family(names.clone()),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ShapeKey {
     font: FontKey,
+    epoch: Option<FontEpoch>,
     text: String,
     size: Fraction,
     weight: Fraction,
@@ -98,7 +118,18 @@ struct ShapeKey {
     recipe: Option<Recipe>,
 }
 
-type Shapes = ebi_core::cache::Cache<ShapeKey, (Font, Arc<ShapedText>)>;
+fn shape_outlines(
+    font: &Font,
+    layout: &Layout<()>,
+    max_bytes: usize,
+) -> Result<Arc<ShapedText>, String> {
+    let shape = outlines(layout, max_bytes);
+    #[cfg(target_arch = "wasm32")]
+    let shape = shape.map_err(|error| require_web_fallback(font, error));
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = font;
+    shape
+}
 
 pub(super) fn shape(
     font: &Font,
@@ -108,44 +139,55 @@ pub(super) fn shape(
     italic: bool,
     recipe: Option<Recipe>,
 ) -> Result<Arc<ShapedText>, String> {
-    static CACHE: OnceLock<Mutex<Shapes>> = OnceLock::new();
-    let max_bytes = crate::Limits::default().max_bytes;
+    static CACHE: SharedCache<ShapeKey, (Font, Arc<ShapedText>, f32)> =
+        SharedCache::new(crate::Limits::DEFAULT.max_bytes, 2048);
+    let max_bytes = crate::Limits::DEFAULT.max_bytes;
     if text.len() > max_bytes {
         return Err("text exceeds its source byte budget".into());
     }
-    let cache =
-        CACHE.get_or_init(|| Mutex::new(ebi_core::cache::Cache::new(64 * 1024 * 1024, 2048)));
-    let key = ShapeKey {
-        font: match font {
-            Font::Asset(bytes) => FontKey::Asset(Arc::as_ptr(bytes) as usize),
-            Font::Family(names) => FontKey::Family(names.clone(), epoch()),
-        },
-        text: text.to_owned(),
-        size,
-        weight,
-        italic,
-        recipe,
-    };
-    if let Some(entry) = cache.lock().expect("font shape cache poisoned").get(&key) {
-        return Ok(entry.1.clone());
-    }
-    let layout = paragraph_layout(font, text, size, weight, italic, recipe, &mut [])?;
-    let shape = outlines(&layout, max_bytes);
-    #[cfg(target_arch = "wasm32")]
-    let shape = shape.map_err(|error| require_web_fallback(font, error));
-    let shape = shape?;
-    let retained = text.len()
-        + std::mem::size_of_val(shape.outline.as_slice())
-        + match font {
-            Font::Asset(bytes) => bytes.len(),
-            Font::Family(names) => names.iter().map(String::len).sum(),
+    let recipe = recipe.map(|mut r| {
+        if !r.white_space.wraps() {
+            r.width = None;
+        }
+        r
+    });
+    let font_key = FontKey::of(font);
+    let epoch = matches!(font, Font::Family(_)).then(portable::epoch);
+    let lookup_or_shape =
+        |target_recipe: Option<Recipe>| -> Result<Arc<(Font, Arc<ShapedText>, f32)>, String> {
+            let key = ShapeKey {
+                font: font_key.clone(),
+                epoch,
+                text: text.to_owned(),
+                size,
+                weight,
+                italic,
+                recipe: target_recipe,
+            };
+            CACHE.get_or_try_insert_with(key, || {
+                let layout =
+                    paragraph_layout(font, text, size, weight, italic, target_recipe, &mut [])?;
+                let full_width = layout.full_width();
+                let shape = shape_outlines(font, &layout, max_bytes)?;
+                let retained = text.len()
+                    + std::mem::size_of_val(shape.outline.as_slice())
+                    + match font {
+                        Font::Asset(bytes) => bytes.len(),
+                        Font::Family(names) => names.iter().map(String::len).sum(),
+                    };
+                Ok((Arc::new((font.clone(), shape, full_width)), retained))
+            })
         };
-    let mut cache = cache.lock().expect("font shape cache poisoned");
-    if let Some(entry) = cache.get(&key) {
-        return Ok(entry.1.clone());
+    if let Some(r) = recipe
+        && let Some(max_w) = r.width
+    {
+        let max_w_f32 = to_f64(max_w)? as f32;
+        let unconstrained = lookup_or_shape(Some(Recipe { width: None, ..r }))?;
+        if unconstrained.2 + 1e-3 <= max_w_f32 {
+            return Ok(unconstrained.1.clone());
+        }
     }
-    cache.insert(key, Arc::new((font.clone(), shape.clone())), retained);
-    Ok(shape)
+    lookup_or_shape(recipe).map(|entry| entry.1.clone())
 }
 
 fn paragraph_layout(
@@ -266,7 +308,8 @@ pub(crate) fn caret_element(
     offset: usize,
     row: Option<(f64, f64, f64)>,
 ) -> Result<Element, String> {
-    use ebi_core::{Geometry, Number, Unit, math, text::CursorShape};
+    use crate::code::view::{box_element, length, length_f64};
+    use ebi_core::{math, text::CursorShape};
     use parley::{Affinity, Cursor};
     let caret = Cursor::from_byte_index(layout, offset, Affinity::Downstream);
     let bounds = caret.geometry(layout, 0.);
@@ -296,25 +339,14 @@ pub(crate) fn caret_element(
         }
         CursorShape::Block => bounds.x0,
     };
-    let mut element = crate::code::view::element(
+    Ok(box_element(
         format!("{id}/@cursor/{index}"),
-        Arc::new(Geometry::Box {
-            children: Default::default(),
-            radius: cursor.radius.into(),
-        }),
         [left + x, top],
+        [length(width), length_f64(height.max(1.))?],
         cursor.color.clone(),
-        1.into(),
-    );
-    element.layout.width = Some(Number {
-        value: width,
-        unit: Unit::Length,
-    });
-    element.layout.height = Some(Number {
-        value: math::from_f64(height.max(1.))?,
-        unit: Unit::Length,
-    });
-    Ok(element)
+        cursor.radius.into(),
+        Default::default(),
+    ))
 }
 
 pub(super) fn resolve_pending(element: &mut Element) -> Result<(), String> {
@@ -417,7 +449,7 @@ pub(crate) fn resolve_text(element: &mut Element) -> Result<f64, String> {
             })
             .collect::<Result<_, _>>()?;
         (
-            outlines(&layout, crate::Limits::default().max_bytes)?,
+            shape_outlines(font, &layout, crate::Limits::DEFAULT.max_bytes)?,
             cursors,
         )
     };
@@ -433,29 +465,21 @@ fn normalized_text(
     source: &Arc<str>,
     mode: ebi_core::text::WhiteSpace,
 ) -> Result<Arc<str>, String> {
-    use ebi_core::{cache::Cache, text};
-    type Normalized = Cache<(usize, text::WhiteSpace), (Arc<str>, Arc<str>)>;
-    static CACHE: OnceLock<Mutex<Normalized>> = OnceLock::new();
-    let max_bytes = crate::Limits::default().max_bytes;
-    let cache = CACHE.get_or_init(|| Mutex::new(Cache::new(max_bytes, 256)));
+    use ebi_core::text;
+    static CACHE: SharedCache<(usize, text::WhiteSpace), (Arc<str>, Arc<str>)> =
+        SharedCache::new(crate::Limits::DEFAULT.max_bytes, 256);
+    let max_bytes = crate::Limits::DEFAULT.max_bytes;
     let key = (Arc::as_ptr(source) as *const () as usize, mode);
-    if let Some(entry) = cache
-        .lock()
-        .expect("text normalization cache poisoned")
-        .get(&key)
-    {
-        return Ok(entry.1.clone());
-    }
-    let normalized: Arc<str> = text::normalize_plain(source, mode).into();
-    let bytes = std::mem::size_of_val(&key) + source.len() + normalized.len();
-    if bytes > max_bytes {
-        return Err("normalized text exceeds its retained byte budget".into());
-    }
-    cache
-        .lock()
-        .expect("text normalization cache poisoned")
-        .insert(key, Arc::new((source.clone(), normalized.clone())), bytes);
-    Ok(normalized)
+    CACHE
+        .get_or_try_insert_with(key, || {
+            let normalized: Arc<str> = text::normalize_plain(source, mode).into();
+            let bytes = std::mem::size_of_val(&key) + source.len() + normalized.len();
+            if bytes > max_bytes {
+                return Err("normalized text exceeds its retained byte budget".into());
+            }
+            Ok((Arc::new((source.clone(), normalized)), bytes))
+        })
+        .map(|entry| entry.1.clone())
 }
 
 #[cfg(all(test, feature = "native-text"))]

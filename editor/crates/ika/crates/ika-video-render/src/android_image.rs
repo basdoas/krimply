@@ -1,638 +1,606 @@
-//! Android supplies the acquired image and native allocation. Sampling,
-//! dispatch, synchronization and downstream effects use the shared GPU renderer.
-use super::{Buffer, DispatchBindings, Renderer, Submission, device::Device};
+//! Bridge Android MediaCodec AHardwareBuffer surfaces directly into wgpu
+//! textures sampled by Slang-compiled WGSL compute kernels:
+//! - Direct `wgpu::TextureFormat::NV12` (`video_nv12_texture_to_rgba`) when
+//!   Vulkan maps the buffer to `VK_FORMAT_G8_B8R8_2PLANE_420_UNORM`.
+//! - Patched `wgpu` external YCbCr path (`video_external_rgba`) backed by
+//!   `VkSamplerYcbcrConversion` + `VkExternalFormatANDROID` + immutable
+//!   combined image sampler when the driver uses an opaque external format
+//!   (Qualcomm Adreno, ARM Mali, PowerVR).
+use crate::{
+    Buffer, Renderer, Submission, SubmissionState,
+    device::{Device, checked_rgba_bytes},
+    renderer::{BindingKind, KERNELS, KernelEntry, video_surface::Nv12TextureInput},
+    vk_external,
+};
 use ash::vk;
-use ndk::hardware_buffer::HardwareBuffer;
-use shrimply_gpu_vulkan::{SyncFd, SyncSemaphore};
-use shrimply_visual_frame::{VideoFrame, android::AndroidFramePool};
-use std::{cell::Cell, os::fd::OwnedFd, rc::Rc, sync::Arc};
+use ffmpeg_next::{color, frame::Video as FfmpegVideo};
+use ika_compositing::wgpu_util;
+use ndk::{
+    hardware_buffer::{HardwareBuffer, HardwareBufferDesc, HardwareBufferUsage},
+    hardware_buffer_format::HardwareBufferFormat,
+};
+use shrimply_visual_frame::{VideoFrame, android::AndroidFramePool, math::video_color};
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroU64,
+    sync::{Arc, OnceLock},
+};
+use wgpu::hal::api::Vulkan;
 
-pub fn decoder_backend(
-    maximum_images: u32,
-) -> Result<shrimply_video_decoder::DecoderBackend, String> {
+const MAX_CACHED_IMAGES: usize = 16;
+const MAX_CACHED_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct AhbProperties {
+    allocation_size: u64,
+    memory_type_bits: u32,
+    format: vk::Format,
+    external_format: u64,
+    format_features: vk::FormatFeatureFlags,
+    components: vk::ComponentMapping,
+    suggested_ycbcr_model: vk::SamplerYcbcrModelConversion,
+    suggested_ycbcr_range: vk::SamplerYcbcrRange,
+    suggested_x_chroma_offset: vk::ChromaLocation,
+    suggested_y_chroma_offset: vk::ChromaLocation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ExternalConversionKey {
+    external_format: u64,
+    model: i32,
+    range: i32,
+    x_offset: i32,
+    y_offset: i32,
+    components: [i32; 4],
+    sample_filter: i32,
+    chroma_filter: i32,
+}
+
+fn with_vk<T>(
+    device: &Device,
+    f: impl FnOnce(&wgpu::hal::vulkan::Device) -> Result<T, String>,
+) -> Result<T, String> {
+    let hal = unsafe { device.device.as_hal::<Vulkan>() }
+        .ok_or_else(|| "Renderer is not using Vulkan".to_string())?;
+    f(&hal)
+}
+
+fn hardware_buffer_properties(
+    device: &Device,
+    buffer: &HardwareBuffer,
+) -> Result<AhbProperties, String> {
+    with_vk(device, |hal| {
+        let ext = ash::android::external_memory_android_hardware_buffer::Device::new(
+            hal.shared_instance().raw_instance(),
+            hal.raw_device(),
+        );
+        let mut format = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
+        let mut props =
+            vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut format);
+        unsafe { ext.get_android_hardware_buffer_properties(buffer.as_ptr().cast(), &mut props) }
+            .map_err(|e| format!("Query Android hardware buffer properties: {e:?}"))?;
+        Ok(AhbProperties {
+            allocation_size: props.allocation_size,
+            memory_type_bits: props.memory_type_bits,
+            format: format.format,
+            external_format: format.external_format,
+            format_features: format.format_features,
+            components: format.sampler_ycbcr_conversion_components,
+            suggested_ycbcr_model: format.suggested_ycbcr_model,
+            suggested_ycbcr_range: format.suggested_ycbcr_range,
+            suggested_x_chroma_offset: format.suggested_x_chroma_offset,
+            suggested_y_chroma_offset: format.suggested_y_chroma_offset,
+        })
+    })
+}
+
+fn supports_ycbcr_conversion(device: &Device) -> bool {
+    with_vk(device, |hal| Ok(hal.supports_sampler_ycbcr_conversion())).unwrap_or(false)
+}
+
+fn supports_android_hardware_surface(device: &Device) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let has_ahb = with_vk(device, |hal| {
+            Ok(hal
+                .enabled_device_extensions()
+                .contains(&ash::android::external_memory_android_hardware_buffer::NAME))
+        })
+        .unwrap_or(false);
+        if !has_ahb {
+            tracing::info!(
+                "Vulkan device lacks VK_ANDROID_external_memory_android_hardware_buffer; \
+                 using MediaCodec NV12 with wgpu texture upload"
+            );
+            return false;
+        }
+        if supports_ycbcr_conversion(device) {
+            tracing::info!(
+                "Android wgpu Vulkan YCbCr external-format bridge enabled for MediaCodec surfaces"
+            );
+            return true;
+        }
+        if !device
+            .device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
+        {
+            tracing::info!(
+                "Vulkan device lacks YCbCr conversion and TEXTURE_FORMAT_NV12; \
+                 using MediaCodec NV12 with wgpu texture upload"
+            );
+            return false;
+        }
+        let Ok(probe) = HardwareBuffer::allocate(HardwareBufferDesc {
+            width: 64,
+            height: 64,
+            layers: 1,
+            format: HardwareBufferFormat::Y8Cb8Cr8_420,
+            usage: HardwareBufferUsage::GPU_SAMPLED_IMAGE,
+            stride: 0,
+        }) else {
+            return false;
+        };
+        match hardware_buffer_properties(device, &probe) {
+            Ok(props) if props.format == vk::Format::G8_B8R8_2PLANE_420_UNORM => {
+                tracing::info!(
+                    "Android AHardwareBuffer YUV420 maps directly to wgpu TextureFormat::NV12"
+                );
+                true
+            }
+            Ok(props) => {
+                tracing::info!(
+                    vk_format = ?props.format,
+                    external_format = props.external_format,
+                    "Android AHardwareBuffer uses opaque external format without YCbCr conversion; \
+                     using MediaCodec NV12 with wgpu texture upload"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Probe AHardwareBuffer properties failed");
+                false
+            }
+        }
+    })
+}
+
+/// Build an Android MediaCodec surface-backed decoder backend when wgpu's
+/// Vulkan backend can sample HardwareBuffer surfaces directly.
+pub fn decoder_backend(maximum_images: u32) -> Result<ika_video::DecoderBackend, String> {
     let device = Device::get()?;
-    Ok(shrimply_video_decoder::DecoderBackend::Android(Arc::new(
+    if !supports_android_hardware_surface(&device) {
+        return Ok(ika_video::DecoderBackend::Automatic);
+    }
+    let private_format = supports_ycbcr_conversion(&device);
+    Ok(ika_video::DecoderBackend::Android(Arc::new(
         move |parameters| {
             let native = unsafe { &*parameters.as_ptr() };
             let width = u32::try_from(native.width).map_err(|_| "Invalid decoder width")?;
             let height = u32::try_from(native.height).map_err(|_| "Invalid decoder height")?;
             let device = device.clone();
-            AndroidFramePool::new(width, height, maximum_images, move |buffer| {
-                device
-                    .hardware_buffer_properties(buffer)
-                    .map(|properties| properties.allocation_size)
-            })
+            AndroidFramePool::new(
+                width,
+                height,
+                maximum_images,
+                private_format,
+                move |buffer| {
+                    hardware_buffer_properties(&device, buffer).map(|props| props.allocation_size)
+                },
+            )
         },
     )))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct SamplerKey {
-    format: vk::Format,
-    external: u64,
-    model: vk::SamplerYcbcrModelConversion,
-    range: vk::SamplerYcbcrRange,
-    components: [vk::ComponentSwizzle; 4],
-    chroma: [vk::ChromaLocation; 2],
-    converted: bool,
-}
-
-pub(super) struct Sampler {
-    device: Arc<Device>,
-    conversion: vk::SamplerYcbcrConversion,
-    sampler: vk::Sampler,
-    layout: vk::DescriptorSetLayout,
-    pipeline_layout: vk::PipelineLayout,
-    descriptors_per_image: Cell<u32>,
-}
-
-impl Sampler {
-    fn new(device: Arc<Device>, key: SamplerKey) -> Result<Self, String> {
-        let mut result = Self {
-            device,
-            conversion: vk::SamplerYcbcrConversion::null(),
-            sampler: vk::Sampler::null(),
-            layout: vk::DescriptorSetLayout::null(),
-            pipeline_layout: vk::PipelineLayout::null(),
-            descriptors_per_image: Cell::new(1),
-        };
-        let raw = &result.device.raw;
-        if key.converted {
-            let mut external = vk::ExternalFormatANDROID::default().external_format(key.external);
-            let mut info = vk::SamplerYcbcrConversionCreateInfo::default()
-                .format(key.format)
-                .ycbcr_model(key.model)
-                .ycbcr_range(key.range)
-                .components(vk::ComponentMapping {
-                    r: key.components[0],
-                    g: key.components[1],
-                    b: key.components[2],
-                    a: key.components[3],
-                })
-                .x_chroma_offset(key.chroma[0])
-                .y_chroma_offset(key.chroma[1])
-                .chroma_filter(vk::Filter::NEAREST);
-            if key.format == vk::Format::UNDEFINED {
-                info = info.push_next(&mut external);
+fn select_ycbcr_model(
+    frame: &FfmpegVideo,
+    props: &AhbProperties,
+) -> vk::SamplerYcbcrModelConversion {
+    if props.suggested_ycbcr_model == vk::SamplerYcbcrModelConversion::RGB_IDENTITY {
+        return vk::SamplerYcbcrModelConversion::RGB_IDENTITY;
+    }
+    match frame.color_space() {
+        color::Space::BT709 => vk::SamplerYcbcrModelConversion::YCBCR_709,
+        color::Space::BT470BG | color::Space::SMPTE170M => {
+            vk::SamplerYcbcrModelConversion::YCBCR_601
+        }
+        color::Space::BT2020NCL | color::Space::BT2020CL => {
+            vk::SamplerYcbcrModelConversion::YCBCR_2020
+        }
+        _ => match props.suggested_ycbcr_model {
+            vk::SamplerYcbcrModelConversion::YCBCR_601
+            | vk::SamplerYcbcrModelConversion::YCBCR_709
+            | vk::SamplerYcbcrModelConversion::YCBCR_2020 => props.suggested_ycbcr_model,
+            _ if frame.width() >= 1280 || frame.height() >= 720 => {
+                vk::SamplerYcbcrModelConversion::YCBCR_709
             }
-            result.conversion = unsafe { raw.create_sampler_ycbcr_conversion(&info, None) }
-                .map_err(|error| format!("Create hardware color conversion: {error:?}"))?;
-        }
-        let mut conversion =
-            vk::SamplerYcbcrConversionInfo::default().conversion(result.conversion);
-        let mut info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::NEAREST)
-            .min_filter(vk::Filter::NEAREST)
-            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
-        if key.converted {
-            info = info.push_next(&mut conversion);
-        }
-        result.sampler = unsafe { raw.create_sampler(&info, None) }
-            .map_err(|error| format!("Create hardware image sampler: {error:?}"))?;
-        let samplers = [result.sampler];
-        let bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .immutable_samplers(&samplers)];
-        result.layout = unsafe {
-            raw.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )
-        }
-        .map_err(|error| format!("Create hardware sampler layout: {error:?}"))?;
-        let layouts = [result.layout];
-        let push = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .size(super::PUSH_CONSTANT_BYTES)];
-        result.pipeline_layout = unsafe {
-            raw.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&layouts)
-                    .push_constant_ranges(&push),
-                None,
-            )
-        }
-        .map_err(|error| format!("Create hardware image pipeline layout: {error:?}"))?;
-        Ok(result)
+            _ => vk::SamplerYcbcrModelConversion::YCBCR_601,
+        },
     }
 }
 
-impl Drop for Sampler {
-    fn drop(&mut self) {
-        unsafe {
-            self.device
-                .raw
-                .destroy_pipeline_layout(self.pipeline_layout, None);
-            self.device
-                .raw
-                .destroy_descriptor_set_layout(self.layout, None);
-            self.device.raw.destroy_sampler(self.sampler, None);
-            self.device
-                .raw
-                .destroy_sampler_ycbcr_conversion(self.conversion, None);
-        }
+fn select_ycbcr_range(frame: &FfmpegVideo, props: &AhbProperties) -> vk::SamplerYcbcrRange {
+    match frame.color_range() {
+        color::Range::JPEG => vk::SamplerYcbcrRange::ITU_FULL,
+        color::Range::MPEG => vk::SamplerYcbcrRange::ITU_NARROW,
+        _ => props.suggested_ycbcr_range,
     }
 }
 
-pub(super) struct ImportedImage {
-    // The lease returns the AImage only after Submission has waited for GPU readers.
-    _allocation: Rc<HardwareImage>,
-    _source: Option<Arc<dyn std::any::Any + Send + Sync>>,
+fn external_conversion_key(
+    frame: &FfmpegVideo,
+    props: &AhbProperties,
+) -> (
+    ExternalConversionKey,
+    vk::SamplerYcbcrModelConversion,
+    vk::SamplerYcbcrRange,
+    vk::Filter,
+    vk::Filter,
+) {
+    let model = select_ycbcr_model(frame, props);
+    let range = select_ycbcr_range(frame, props);
+    let chroma_filter = if props
+        .format_features
+        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER)
+    {
+        vk::Filter::LINEAR
+    } else {
+        vk::Filter::NEAREST
+    };
+    let sample_filter = if !props.format_features.contains(
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER,
+    ) {
+        // VUID-VkSamplerCreateInfo-minFilter-01645: without separate reconstruction
+        // filter support, minFilter and magFilter must equal chromaFilter.
+        chroma_filter
+    } else if props
+        .format_features
+        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+    {
+        vk::Filter::LINEAR
+    } else {
+        vk::Filter::NEAREST
+    };
+    let key = ExternalConversionKey {
+        external_format: props.external_format,
+        model: model.as_raw(),
+        range: range.as_raw(),
+        x_offset: props.suggested_x_chroma_offset.as_raw(),
+        y_offset: props.suggested_y_chroma_offset.as_raw(),
+        components: [
+            props.components.r.as_raw(),
+            props.components.g.as_raw(),
+            props.components.b.as_raw(),
+            props.components.a.as_raw(),
+        ],
+        sample_filter: sample_filter.as_raw(),
+        chroma_filter: chroma_filter.as_raw(),
+    };
+    (key, model, range, sample_filter, chroma_filter)
 }
 
-pub(super) struct HardwareImage {
-    device: Arc<Device>,
+fn allocate_and_bind_ahb_memory(
+    hal: &wgpu::hal::vulkan::Device,
     image: vk::Image,
-    memory: vk::DeviceMemory,
-    view: vk::ImageView,
-    descriptors: vk::DescriptorPool,
-    sampler: Rc<Sampler>,
-    set: vk::DescriptorSet,
-    bytes: u64,
-    transfer_dst: bool,
-    // Imported VkDeviceMemory retains the native AHardwareBuffer allocation;
-    // only each submission's source lease keeps an ImageReader slot acquired.
+    buffer: &HardwareBuffer,
+    properties: &AhbProperties,
+) -> Result<vk::DeviceMemory, String> {
+    let instance = hal.shared_instance().raw_instance();
+    let physical = hal.raw_physical_device();
+    let raw = hal.raw_device();
+    let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
+    let memory_type = (0..mem_props.memory_type_count)
+        .find(|&i| properties.memory_type_bits & (1 << i) != 0)
+        .ok_or_else(|| "Decoder image has no compatible Vulkan memory type".to_string())?;
+    let mut hardware =
+        vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(buffer.as_ptr().cast());
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let alloc = vk::MemoryAllocateInfo::default()
+        .allocation_size(properties.allocation_size)
+        .memory_type_index(memory_type)
+        .push_next(&mut hardware)
+        .push_next(&mut dedicated);
+    let memory = unsafe { raw.allocate_memory(&alloc, None) }
+        .map_err(|e| format!("Bind Android HardwareBuffer memory: {e:?}"))?;
+    if let Err(e) = unsafe { raw.bind_image_memory(image, memory, 0) } {
+        unsafe { raw.free_memory(memory, None) };
+        return Err(format!("Bind Android HardwareBuffer image memory: {e:?}"));
+    }
+    Ok(memory)
 }
 
-impl Drop for HardwareImage {
-    fn drop(&mut self) {
-        // Submission waits before dropping its retained images. Its release
-        // barrier has already returned ownership to the foreign producer.
-        unsafe {
-            self.device
-                .raw
-                .destroy_descriptor_pool(self.descriptors, None);
-            self.device.raw.destroy_image_view(self.view, None);
-            self.device.raw.destroy_image(self.image, None);
-            self.device.raw.free_memory(self.memory, None);
-        }
-    }
-}
-
-const UNSAMPLEABLE_IMAGE: &str = "Android hardware buffer cannot be sampled on this GPU";
-
-enum ReleaseTo<'a> {
-    WebGpu {
-        semaphore: &'a SyncSemaphore,
-        premultiplied: bool,
-    },
-    Egl(&'a SyncSemaphore),
-}
-
-impl Renderer {
-    pub fn import_rgba_hardware(
-        &mut self,
-        buffer: &HardwareBuffer,
-        ready: SyncFd,
-        premultiplied: bool,
-    ) -> Result<(Buffer, SyncFd, Submission), String> {
-        self.retire_native_transfers()?;
-        let done = unsafe { SyncSemaphore::new(&self.device.instance, &self.device.raw, true) }?;
-        let description = buffer.describe();
-        let size = (description.width, description.height);
-        let (output, mut submission) = self
-            .import_hardware_image(
-                buffer,
-                size,
-                [0, 0, size.0 as i32, size.1 as i32],
-                || Ok(ready.0),
-                // The imported Vulkan allocation retains the buffer; no ImageReader slot is involved.
-                None,
-                Some(ReleaseTo::WebGpu {
-                    semaphore: &done,
-                    premultiplied,
-                }),
-            )?
-            .ok_or(UNSAMPLEABLE_IMAGE)?;
-        let fence = done.export()?;
-        submission._native_semaphores.push(done);
-        Ok((output, fence, submission))
-    }
-
-    pub fn copy_video_to_hardware(
-        &mut self,
-        source: &Arc<VideoFrame>,
-        target: &HardwareBuffer,
-        ready: Option<SyncFd>,
-    ) -> Result<SyncFd, String> {
-        let (buffer, import) = self.import_video(source)?;
-        self.native_transfers.push_back(import);
-        self.copy_buffer_to_hardware(&buffer, target, ready)
-    }
-
-    /// Copy a composited RGBA8 buffer into an AHardwareBuffer and release it to
-    /// `QUEUE_FAMILY_EXTERNAL` in `SHADER_READ_ONLY_OPTIMAL` for WGPU sampling.
-    pub fn copy_buffer_to_hardware(
-        &mut self,
-        source: &Buffer,
-        target: &HardwareBuffer,
-        ready: Option<SyncFd>,
-    ) -> Result<SyncFd, String> {
-        self.retire_native_transfers()?;
-        let description = target.describe();
-        let (width, height) = (description.width, description.height);
-        if (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|count| count.checked_mul(size_of::<u32>()))
-            != Some(source.len())
-        {
-            return Err("Android hardware buffer dimensions do not match RGBA buffer".into());
-        }
-        let imported = self.hardware_image(target)?.ok_or(UNSAMPLEABLE_IMAGE)?;
-        if !imported.transfer_dst {
-            return Err("Android hardware buffer does not support TRANSFER_DST on this GPU".into());
-        }
-        let written = unsafe { SyncSemaphore::new(&self.device.instance, &self.device.raw, true) }?;
-        let reused = ready.is_some();
-        let read = unsafe {
-            SyncSemaphore::from_fd(
-                &self.device.instance,
-                &self.device.raw,
-                ready.and_then(|ready| ready.0),
-            )
-        }?;
-        let command = self.command()?;
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .level_count(1)
-            .layer_count(1);
-        let prepare = vk::ImageMemoryBarrier::default()
-            .image(imported.image)
-            .subresource_range(range)
-            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-        let prepare = if reused {
-            prepare
-                .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-                .dst_queue_family_index(self.device.family)
+fn encode_queue_ownership_barrier(
+    device: &Device,
+    image: vk::Image,
+    acquire: bool,
+) -> Result<wgpu::CommandBuffer, String> {
+    vk_external::encode_external_barriers(
+        device,
+        &[image],
+        acquire,
+        vk::ImageLayout::UNDEFINED,
+        if acquire {
+            "Ika Android AHB acquire"
         } else {
-            prepare
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            "Ika Android AHB release"
+        },
+    )
+}
+
+struct ExternalPipeline {
+    pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    conversion: vk::SamplerYcbcrConversion,
+    kernel: &'static KernelEntry,
+    source_binding: u32,
+    sampler_binding: u32,
+    output_binding: u32,
+}
+
+impl ExternalPipeline {
+    fn new(
+        device: &Device,
+        props: &AhbProperties,
+        model: vk::SamplerYcbcrModelConversion,
+        range: vk::SamplerYcbcrRange,
+        sample_filter: vk::Filter,
+        chroma_filter: vk::Filter,
+    ) -> Result<Self, String> {
+        let kernel = KERNELS
+            .iter()
+            .find(|k| k.name == "video_external_rgba")
+            .ok_or("Missing Slang compute kernel video_external_rgba")?;
+
+        let filter_mode = if sample_filter == vk::Filter::LINEAR {
+            wgpu::FilterMode::Linear
+        } else {
+            wgpu::FilterMode::Nearest
         };
-        let release = [vk::ImageMemoryBarrier::default()
-            .image(imported.image)
-            .subresource_range(range)
-            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .src_queue_family_index(self.device.family)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
-        unsafe {
-            let gpu = &self.device.raw;
-            gpu.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(
-                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-                    )
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
-                &[],
-                &[prepare],
-            );
-            gpu.cmd_copy_buffer_to_image(
-                command,
-                source.raw(),
-                imported.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[vk::BufferImageCopy::default()
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .layer_count(1),
-                    )
-                    .image_extent(vk::Extent3D {
-                        width,
-                        height,
-                        depth: 1,
-                    })],
-            );
-            gpu.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &release,
-            );
-        }
-        let wait = read.as_ref().map(|semaphore| (semaphore.raw(), 0));
-        let mut submission = self.submit_with_semaphores(
-            command,
-            vec![source.clone()],
-            wait.as_slice(),
-            &[(written.raw(), 0)],
-        )?;
-        submission._native_images.push(ImportedImage {
-            _allocation: imported,
-            _source: None,
-        });
-        let ready = written.export();
-        submission._native_semaphores.push(written);
-        submission._native_semaphores.extend(read);
-        self.native_transfers.push_back(submission);
-        ready
-    }
-
-    pub(super) fn import_video(
-        &mut self,
-        source: &Arc<VideoFrame>,
-    ) -> Result<(Buffer, Submission), String> {
-        let native = source
-            .android()
-            .ok_or("Video frame is not an acquired Android hardware image")?;
-        let buffer = native.buffer();
-        let size = (source.native().width(), source.native().height());
-        let crop = native.crop_rect()?;
-        if let Some(imported) = self.import_hardware_image(
-            buffer,
-            size,
-            crop,
-            || native.ready_fence(),
-            Some(source.clone()),
-            None,
-        )? {
-            return Ok(imported);
-        }
-
-        if self.android_egl.is_none() {
-            let description = buffer.describe();
-            tracing::info!(format = ?description.format, "Use EGL to sample a MediaCodec hardware format not supported by Vulkan");
-            self.android_egl = Some(super::android_egl::Converter::new()?);
-        }
-        let done = unsafe { SyncSemaphore::new(&self.device.instance, &self.device.raw, true) }?;
-        let (slot, rgba, ready) = self.android_egl.as_mut().expect("EGL converter").convert(
-            buffer,
-            size,
-            crop,
-            native.ready_fence()?,
-        )?;
-        let imported = self
-            .import_hardware_image(
-                &rgba,
-                size,
-                [0, 0, size.0 as i32, size.1 as i32],
-                || Ok(Some(ready)),
-                Some(source.clone()),
-                Some(ReleaseTo::Egl(&done)),
-            )
-            .and_then(|image| image.ok_or_else(|| UNSAMPLEABLE_IMAGE.into()));
-        let (output, mut submission) = match imported {
-            Ok(result) => result,
-            Err(error) => {
-                // Vulkan never took ownership, so keep the source until EGL finishes.
-                self.android_egl.as_ref().expect("EGL converter").finish();
-                return Err(format!("Import EGL conversion output into Vulkan: {error}"));
+        let sampler_desc = wgpu::SamplerDescriptor {
+            label: Some("Ika Android AHB YCbCr sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: filter_mode,
+            min_filter: filter_mode,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        };
+        let (hal_sampler, conversion) = with_vk(device, |hal| {
+            let s = unsafe {
+                hal.create_external_ycbcr_sampler(
+                    props.external_format,
+                    model,
+                    range,
+                    props.components,
+                    props.suggested_x_chroma_offset,
+                    props.suggested_y_chroma_offset,
+                    sample_filter,
+                    chroma_filter,
+                )
             }
+            .map_err(|e| format!("Create wgpu external YCbCr sampler: {e:?}"))?;
+            let conversion = s
+                .ycbcr_conversion()
+                .ok_or("External YCbCr sampler missing conversion handle")?;
+            Ok((s, conversion))
+        })?;
+        let sampler = unsafe {
+            device
+                .device
+                .create_sampler_from_hal::<Vulkan>(hal_sampler, &sampler_desc)
         };
-        let returned = done.export()?;
-        submission._native_semaphores.push(done);
-        self.android_egl
-            .as_mut()
-            .expect("EGL converter")
-            .returned(slot, returned.0);
-        shrimply_profiling::increment("Video decode / EGL GPU format conversions");
-        Ok((output, submission))
-    }
 
-    pub fn import_android_image(
-        &mut self,
-        native: &Arc<shrimply_visual_frame::android::AndroidImage>,
-        size: (u32, u32),
-    ) -> Result<(Buffer, Submission), String> {
-        let buffer = native.buffer();
-        let crop = native.crop_rect().unwrap_or_else(|_| {
-            let description = buffer.describe();
-            [0, 0, description.width as i32, description.height as i32]
-        });
-        self.import_hardware_image(
-            buffer,
-            size,
-            crop,
-            || native.ready_fence(),
-            Some(native.clone()),
-            None,
-        )?
-        .ok_or_else(|| UNSAMPLEABLE_IMAGE.into())
-    }
-
-    fn import_hardware_image(
-        &mut self,
-        buffer: &HardwareBuffer,
-        size: (u32, u32),
-        crop: [i32; 4],
-        ready: impl FnOnce() -> Result<Option<OwnedFd>, String>,
-        source: Option<Arc<dyn std::any::Any + Send + Sync>>,
-        release_to: Option<ReleaseTo<'_>>,
-    ) -> Result<Option<(Buffer, Submission)>, String> {
-        let Some(imported) = self.hardware_image(buffer)? else {
-            return Ok(None);
-        };
-        let description = buffer.describe();
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .level_count(1)
-            .layer_count(1);
-        let (producer, producer_layout) = if matches!(release_to, Some(ReleaseTo::WebGpu { .. })) {
-            (
-                vk::QUEUE_FAMILY_EXTERNAL,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            )
-        } else {
-            (vk::QUEUE_FAMILY_FOREIGN_EXT, vk::ImageLayout::GENERAL)
-        };
-        let acquire = [vk::ImageMemoryBarrier::default()
-            .image(imported.image)
-            .subresource_range(range)
-            .old_layout(producer_layout)
-            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .src_queue_family_index(producer)
-            .dst_queue_family_index(self.device.family)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ)];
-        let release = [vk::ImageMemoryBarrier::default()
-            .image(imported.image)
-            .subresource_range(range)
-            .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .new_layout(producer_layout)
-            .src_queue_family_index(self.device.family)
-            .dst_queue_family_index(producer)
-            .src_access_mask(vk::AccessFlags::SHADER_READ)];
-        if crop[0] < 0
-            || crop[1] < 0
-            || crop[2] <= crop[0]
-            || crop[3] <= crop[1]
-            || crop[2] as u32 > description.width
-            || crop[3] as u32 > description.height
-        {
-            return Err("Hardware image crop lies outside its hardware buffer".into());
-        }
-        let length = (size.0 as usize)
-            .checked_mul(size.1 as usize)
-            .and_then(|count| count.checked_mul(4))
-            .ok_or("Hardware image size overflow")?;
-        let output = self.allocate(length)?;
-        let crop = [
-            crop[0] as f32,
-            crop[1] as f32,
-            (crop[2] - crop[0]) as f32,
-            (crop[3] - crop[1]) as f32,
-        ];
-        let dimensions = [description.width as f32, description.height as f32];
-        let premultiplied = matches!(
-            release_to,
-            Some(ReleaseTo::WebGpu {
-                premultiplied: true,
-                ..
-            })
-        );
-        let mut arguments = self.arguments("sample_image_to_rgba")?;
-        arguments
-            .set("output", &output.address().to_ne_bytes())?
-            .set("width", &size.0.to_ne_bytes())?
-            .set("height", &size.1.to_ne_bytes())?
-            .set("crop", &crop.map(f32::to_ne_bytes).concat())?
-            .set("source_size", &dimensions.map(f32::to_ne_bytes).concat())?
-            .set("premultiplied", &u32::from(premultiplied).to_ne_bytes())?;
-        let ready =
-            unsafe { SyncSemaphore::from_fd(&self.device.instance, &self.device.raw, ready()?) }?;
-        let wait = ready.as_ref().map(|semaphore| (semaphore.raw(), 0));
-        let signal = release_to.map(|release| match release {
-            ReleaseTo::WebGpu { semaphore, .. } | ReleaseTo::Egl(semaphore) => (semaphore.raw(), 0),
-        });
-        let mut submission = unsafe {
-            self.dispatch_bound(
-                arguments,
-                vec![output.clone()],
-                [size.0 as usize, size.1 as usize, 1],
-                DispatchBindings {
-                    layout: imported.sampler.pipeline_layout,
-                    sets: &[imported.set],
-                    acquire: &acquire,
-                    release: &release,
-                    waits: wait.as_slice(),
-                    signals: signal.as_slice(),
+        let mut entries = Vec::with_capacity(kernel.bindings.len() + 1);
+        let mut source_binding = None;
+        let mut sampler_binding = None;
+        let mut output_binding = None;
+        if let Some(u_binding) = kernel.uniform_binding {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: u_binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(kernel.uniform_size as u64),
                 },
-            )
-        }?;
-        submission._native_images.push(ImportedImage {
-            _allocation: imported,
-            _source: source,
-        });
-        submission._native_semaphores.extend(ready);
-        Ok(Some((output, submission)))
-    }
+                count: None,
+            });
+        }
+        let filterable = sample_filter == vk::Filter::LINEAR;
+        for spec in kernel.bindings {
+            let ty = match spec.kind {
+                BindingKind::Texture2d => {
+                    if spec.name == "source" {
+                        source_binding = Some(spec.binding);
+                    }
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    }
+                }
+                BindingKind::Sampler => {
+                    if spec.name == "source_sampler" {
+                        sampler_binding = Some(spec.binding);
+                    }
+                    wgpu::BindingType::Sampler(if filterable {
+                        wgpu::SamplerBindingType::Filtering
+                    } else {
+                        wgpu::SamplerBindingType::NonFiltering
+                    })
+                }
+                BindingKind::StorageBuffer { read_only } => {
+                    if spec.name == "output" {
+                        output_binding = Some(spec.binding);
+                    }
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "Unsupported binding kind {:?} in video_external_rgba",
+                        spec.kind
+                    ));
+                }
+            };
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: spec.binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty,
+                count: None,
+            });
+        }
+        entries.sort_by_key(|e| e.binding);
+        let source_binding = source_binding.ok_or("Missing source binding")?;
+        let sampler_binding = sampler_binding.ok_or("Missing source_sampler binding")?;
+        let output_binding = output_binding.ok_or("Missing output binding")?;
 
-    fn hardware_image(
-        &mut self,
-        buffer: &HardwareBuffer,
-    ) -> Result<Option<Rc<HardwareImage>>, String> {
-        let id = buffer
-            .id()
-            .map_err(|error| format!("Identify decoder allocation: {error}"))?;
-        if let Some(index) = self.native_images.iter().position(|(key, _)| *key == id) {
-            let entry = self
-                .native_images
-                .remove(index)
-                .expect("cached hardware allocation");
-            let image = entry.1.clone();
-            self.native_images.push_back(entry);
-            shrimply_profiling::increment("Vulkan rendering / Hardware allocations reused");
-            return Ok(Some(image));
-        }
-        let _measurement =
-            shrimply_profiling::measure("Vulkan rendering / Import hardware allocation");
-        let description = buffer.describe();
-        let properties = self.device.hardware_buffer_properties(buffer)?;
-        let format = properties.format;
-        if !format
-            .format_features
-            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
-        {
-            return Ok(None);
-        }
-        let converted = format.format == vk::Format::UNDEFINED
-            || format.format_features.intersects(
-                vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES
-                    | vk::FormatFeatureFlags::COSITED_CHROMA_SAMPLES,
-            );
-        if format.format == vk::Format::UNDEFINED && format.external_format == 0 {
-            return Ok(None);
-        }
-        let components = format.sampler_ycbcr_conversion_components;
-        let key = SamplerKey {
-            format: format.format,
-            external: if format.format == vk::Format::UNDEFINED {
-                format.external_format
-            } else {
-                0
-            },
-            model: format.suggested_ycbcr_model,
-            range: format.suggested_ycbcr_range,
-            components: [components.r, components.g, components.b, components.a],
-            chroma: [
-                format.suggested_x_chroma_offset,
-                format.suggested_y_chroma_offset,
-            ],
-            converted,
+        let bgl_desc = wgpu::BindGroupLayoutDescriptor {
+            label: Some("Ika Android AHB YCbCr BGL"),
+            entries: &entries,
         };
-        if !self.native_samplers.contains_key(&key) {
-            self.native_samplers
-                .insert(key, Rc::new(Sampler::new(self.device.clone(), key)?));
-        }
-        let sampler = self
-            .native_samplers
-            .get(&key)
-            .expect("initialized hardware sampler")
-            .clone();
-        let transfer_dst = key.format == vk::Format::R8G8B8A8_UNORM
-            && format
-                .format_features
-                .contains(vk::FormatFeatureFlags::TRANSFER_DST);
-        let mut imported = HardwareImage {
-            device: self.device.clone(),
-            image: vk::Image::null(),
-            memory: vk::DeviceMemory::null(),
-            view: vk::ImageView::null(),
-            descriptors: vk::DescriptorPool::null(),
+        let hal_bgl = with_vk(device, |hal| {
+            let hal_sampler_ref = unsafe { sampler.as_hal::<Vulkan>() }
+                .ok_or("External YCbCr sampler is not backed by Vulkan")?;
+            let hal_desc = wgpu::hal::BindGroupLayoutDescriptor {
+                label: bgl_desc.label,
+                flags: wgpu::hal::BindGroupLayoutFlags::empty(),
+                entries: &entries,
+            };
+            unsafe {
+                hal.create_bind_group_layout_with_immutable_samplers(
+                    &hal_desc,
+                    &[(source_binding, sampler_binding, hal_sampler_ref)],
+                )
+            }
+            .map_err(|e| format!("Create wgpu immutable YCbCr bind group layout: {e:?}"))
+        })?;
+        let bind_group_layout = unsafe {
+            device
+                .device
+                .create_bind_group_layout_from_hal::<Vulkan>(hal_bgl, &bgl_desc)
+        };
+
+        let pipeline_layout =
+            device
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Ika Android AHB YCbCr PL"),
+                    bind_group_layouts: &[Some(&bind_group_layout)],
+                    immediate_size: 0,
+                });
+        let module = wgpu_util::wgsl_module(&device.device, kernel.name, kernel.wgsl);
+        let pipeline = device
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("Ika Android AHB YCbCr pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(kernel.name),
+                compilation_options: Default::default(),
+                cache: wgpu_util::pipeline_cache(&device.device).as_ref(),
+            });
+
+        Ok(Self {
+            pipeline,
+            bind_group_layout,
             sampler,
-            set: vk::DescriptorSet::null(),
-            bytes: properties.allocation_size,
-            transfer_dst,
-        };
-        let raw = &self.device.raw;
-        let mut external = vk::ExternalMemoryImageCreateInfo::default()
+            conversion,
+            kernel,
+            source_binding,
+            sampler_binding,
+            output_binding,
+        })
+    }
+}
+
+// Field drop order is significant: `view` and `_texture` drop before `_pipeline`
+// (which owns `VkSamplerYcbcrConversion`).
+struct ImportedExternalTexture {
+    view: wgpu::TextureView,
+    _texture: wgpu::Texture,
+    _pipeline: Arc<ExternalPipeline>,
+    raw_image: vk::Image,
+    size: [u32; 2],
+    bytes: u64,
+}
+
+struct ImportedNv12Texture {
+    y_view: wgpu::TextureView,
+    uv_view: wgpu::TextureView,
+    _texture: wgpu::Texture,
+    raw_image: vk::Image,
+    size: [u32; 2],
+    bytes: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Importer {
+    nv12_images: VecDeque<(u64, Arc<ImportedNv12Texture>)>,
+    external_images: VecDeque<((u64, ExternalConversionKey), Arc<ImportedExternalTexture>)>,
+    pipelines: HashMap<ExternalConversionKey, Arc<ExternalPipeline>>,
+}
+
+fn lru_get<K: Eq, V>(cache: &mut VecDeque<(K, Arc<V>)>, key: &K) -> Option<Arc<V>> {
+    let index = cache.iter().position(|(cached, _)| cached == key)?;
+    let entry = cache.remove(index).expect("cached Android texture");
+    let value = entry.1.clone();
+    cache.push_back(entry);
+    shrimply_profiling::increment("Vulkan rendering / Hardware allocations reused");
+    Some(value)
+}
+
+fn lru_insert<K, V>(
+    cache: &mut VecDeque<(K, Arc<V>)>,
+    key: K,
+    value: Arc<V>,
+    incoming_bytes: u64,
+    bytes: impl Fn(&V) -> u64,
+) {
+    let mut retained: u64 = cache.iter().map(|(_, v)| bytes(v)).sum();
+    while !cache.is_empty()
+        && (cache.len() >= MAX_CACHED_IMAGES
+            || retained.saturating_add(incoming_bytes) > MAX_CACHED_BYTES)
+    {
+        retained -= bytes(&cache.pop_front().expect("cached image").1);
+    }
+    if incoming_bytes <= MAX_CACHED_BYTES {
+        cache.push_back((key, value));
+    }
+}
+
+fn import_ahb_texture(
+    device: &Arc<Device>,
+    buffer: &HardwareBuffer,
+    properties: &AhbProperties,
+    label: &str,
+    wgpu_format: wgpu::TextureFormat,
+    vk_format: vk::Format,
+    vk_flags: vk::ImageCreateFlags,
+    external_ycbcr: Option<(u64, vk::SamplerYcbcrConversion)>,
+) -> Result<(vk::Image, wgpu::Texture, [u32; 2]), String> {
+    let _measurement = shrimply_profiling::measure("Vulkan rendering / Import hardware allocation");
+    let description = buffer.describe();
+    let extent = wgpu::Extent3d {
+        width: description.width,
+        height: description.height,
+        depth_or_array_layers: 1,
+    };
+    let (raw_image, texture) = with_vk(device, |hal| {
+        let raw = hal.raw_device();
+        let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
-        let mut external_format =
-            vk::ExternalFormatANDROID::default().external_format(key.external);
-        let mut usage = vk::ImageUsageFlags::SAMPLED;
-        if transfer_dst {
-            usage |= vk::ImageUsageFlags::TRANSFER_DST;
-        }
-        if key.format != vk::Format::UNDEFINED
-            && description
-                .usage
-                .contains(ndk::hardware_buffer::HardwareBufferUsage::GPU_COLOR_OUTPUT)
-            && format
-                .format_features
-                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
-        {
-            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-        }
-        let mut info = vk::ImageCreateInfo::default()
+        let mut ext_fmt = external_ycbcr
+            .map(|(fmt, _)| vk::ExternalFormatANDROID::default().external_format(fmt));
+        let mut img_info = vk::ImageCreateInfo::default()
+            .flags(vk_flags)
             .image_type(vk::ImageType::TYPE_2D)
-            .format(key.format)
+            .format(vk_format)
             .extent(vk::Extent3D {
                 width: description.width,
                 height: description.height,
@@ -642,129 +610,337 @@ impl Renderer {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
+            .usage(vk::ImageUsageFlags::SAMPLED)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .push_next(&mut external);
-        if key.format == vk::Format::UNDEFINED {
-            info = info.push_next(&mut external_format);
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_mem);
+        if let Some(ref mut ext_fmt) = ext_fmt {
+            img_info = img_info.push_next(ext_fmt);
         }
-        imported.image = unsafe { raw.create_image(&info, None) }
-            .map_err(|error| format!("Import decoder image: {error:?}"))?;
-        let memory_type = (0..self.device.memory.memory_type_count)
-            .filter(|index| properties.memory_type_bits & (1 << index) != 0)
-            .max_by_key(|index| {
-                self.device.memory.memory_types[*index as usize]
-                    .property_flags
-                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
-            .ok_or("Decoder image has no compatible Vulkan memory type")?;
-        let mut hardware =
-            vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(buffer.as_ptr().cast());
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(imported.image);
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(properties.allocation_size)
-            .memory_type_index(memory_type)
-            .push_next(&mut hardware)
-            .push_next(&mut dedicated);
-        imported.memory = unsafe { raw.allocate_memory(&info, None) }
-            .map_err(|error| format!("Bind decoder hardware allocation: {error:?}"))?;
-        unsafe { raw.bind_image_memory(imported.image, imported.memory, 0) }
-            .map_err(|error| format!("Bind decoder image memory: {error:?}"))?;
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .level_count(1)
-            .layer_count(1);
-        let mut conversion =
-            vk::SamplerYcbcrConversionInfo::default().conversion(imported.sampler.conversion);
-        let mut info = vk::ImageViewCreateInfo::default()
-            .image(imported.image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(key.format)
-            .subresource_range(range);
-        if key.converted {
-            info = info.push_next(&mut conversion);
-        }
-        imported.view = unsafe { raw.create_image_view(&info, None) }
-            .map_err(|error| format!("Create decoder image view: {error:?}"))?;
-        // Opaque YCbCr formats can consume several sampler descriptors. Vulkan
-        // 1.2 reports an undersized pool through OUT_OF_POOL_MEMORY; grow only
-        // until this layout fits, then retain that size for subsequent images.
-        let limit = self.device.limits.max_per_stage_descriptor_samplers;
-        let mut count = imported.sampler.descriptors_per_image.get();
-        let layouts = [imported.sampler.layout];
-        let sets = loop {
-            let sizes = [vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(count)];
-            let pool = unsafe {
-                raw.create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(1)
-                        .pool_sizes(&sizes),
-                    None,
-                )
-            }
-            .map_err(|error| format!("Allocate decoder image descriptors: {error:?}"))?;
-            let result = unsafe {
-                raw.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(pool)
-                        .set_layouts(&layouts),
-                )
-            };
-            match result {
-                Ok(sets) => {
-                    imported.descriptors = pool;
-                    imported.sampler.descriptors_per_image.set(count);
-                    break sets;
-                }
-                Err(error) => {
-                    unsafe {
-                        raw.destroy_descriptor_pool(pool, None);
-                    }
-                    if error == vk::Result::ERROR_OUT_OF_POOL_MEMORY && count < limit {
-                        count = count.saturating_mul(2).min(limit);
-                    } else {
-                        return Err(format!("Bind decoder image descriptor: {error:?}"));
-                    }
-                }
+        let image = unsafe { raw.create_image(&img_info, None) }
+            .map_err(|e| format!("Import {label} image: {e:?}"))?;
+        let memory = match allocate_and_bind_ahb_memory(hal, image, buffer, properties) {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { raw.destroy_image(image, None) };
+                return Err(e);
             }
         };
-        imported.set = sets[0];
-        let images = [vk::DescriptorImageInfo::default()
-            .image_view(imported.view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        unsafe {
-            raw.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(sets[0])
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&images)],
-                &[],
-            )
+        let texture = vk_external::wrap_external_texture(
+            device,
+            hal,
+            image,
+            memory,
+            vk_external::ExternalTextureDesc {
+                extent,
+                format: wgpu_format,
+                label,
+                ycbcr_conversion: external_ycbcr.map(|(_, conversion)| conversion),
+            },
+        );
+        Ok((image, texture))
+    })?;
+    shrimply_profiling::increment("Vulkan rendering / Hardware allocations imported");
+    Ok((raw_image, texture, [description.width, description.height]))
+}
+
+impl Importer {
+    pub(crate) fn clear(&mut self) {
+        self.nv12_images.clear();
+        self.external_images.clear();
+        self.pipelines.clear();
+    }
+
+    fn import_nv12(
+        &mut self,
+        device: &Arc<Device>,
+        buffer: &HardwareBuffer,
+        id: u64,
+        properties: &AhbProperties,
+    ) -> Result<Arc<ImportedNv12Texture>, String> {
+        if let Some(imported) = lru_get(&mut self.nv12_images, &id) {
+            return Ok(imported);
+        }
+        let (raw_image, texture, size) = import_ahb_texture(
+            device,
+            buffer,
+            properties,
+            "Ika Android AHB NV12",
+            wgpu::TextureFormat::NV12,
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
+            None,
+        )?;
+        let y_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("Ika Android NV12 Y"),
+            format: Some(wgpu::TextureFormat::R8Unorm),
+            aspect: wgpu::TextureAspect::Plane0,
+            ..Default::default()
+        });
+        let uv_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("Ika Android NV12 UV"),
+            format: Some(wgpu::TextureFormat::Rg8Unorm),
+            aspect: wgpu::TextureAspect::Plane1,
+            ..Default::default()
+        });
+        let imported = Arc::new(ImportedNv12Texture {
+            y_view,
+            uv_view,
+            _texture: texture,
+            raw_image,
+            size,
+            bytes: properties.allocation_size,
+        });
+        lru_insert(
+            &mut self.nv12_images,
+            id,
+            imported.clone(),
+            imported.bytes,
+            |i| i.bytes,
+        );
+        Ok(imported)
+    }
+
+    fn import_external(
+        &mut self,
+        device: &Arc<Device>,
+        buffer: &HardwareBuffer,
+        frame: &FfmpegVideo,
+        id: u64,
+        properties: &AhbProperties,
+    ) -> Result<(Arc<ExternalPipeline>, Arc<ImportedExternalTexture>), String> {
+        let (conv_key, model, range, sample_filter, chroma_filter) =
+            external_conversion_key(frame, properties);
+        let pipeline = if let Some(existing) = self.pipelines.get(&conv_key) {
+            existing.clone()
+        } else {
+            let created = Arc::new(ExternalPipeline::new(
+                device,
+                properties,
+                model,
+                range,
+                sample_filter,
+                chroma_filter,
+            )?);
+            self.pipelines.insert(conv_key, created.clone());
+            created
         };
-        shrimply_profiling::increment("Vulkan rendering / Hardware allocations imported");
-        let imported = Rc::new(imported);
-        let mut retained = self
-            .native_images
-            .iter()
-            .map(|(_, image)| image.bytes)
-            .sum::<u64>();
-        while !self.native_images.is_empty()
-            && (self.native_images.len() >= super::MAX_CACHED_BUFFERS
-                || retained.saturating_add(imported.bytes) > super::MAX_CACHED_BUFFER_BYTES as u64)
+
+        let cache_key = (id, conv_key);
+        if let Some(imported) = lru_get(&mut self.external_images, &cache_key) {
+            return Ok((pipeline, imported));
+        }
+        let (raw_image, texture, size) = import_ahb_texture(
+            device,
+            buffer,
+            properties,
+            "Ika Android AHB YCbCr",
+            wgpu::TextureFormat::Rgba8Unorm,
+            vk::Format::UNDEFINED,
+            vk::ImageCreateFlags::empty(),
+            Some((properties.external_format, pipeline.conversion)),
+        )?;
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("Ika Android AHB YCbCr view"),
+            ..Default::default()
+        });
+        let imported = Arc::new(ImportedExternalTexture {
+            view,
+            _texture: texture,
+            _pipeline: pipeline.clone(),
+            raw_image,
+            size,
+            bytes: properties.allocation_size,
+        });
+        lru_insert(
+            &mut self.external_images,
+            cache_key,
+            imported.clone(),
+            imported.bytes,
+            |i| i.bytes,
+        );
+        Ok((pipeline, imported))
+    }
+}
+
+fn validate_crop(
+    crop: [i32; 4],
+    width: u32,
+    height: u32,
+    buffer_size: [u32; 2],
+) -> Result<[u32; 2], String> {
+    if crop[0] >= 0
+        && crop[1] >= 0
+        && crop[2] > crop[0]
+        && crop[3] > crop[1]
+        && (crop[2] as u32) <= buffer_size[0]
+        && (crop[3] as u32) <= buffer_size[1]
+        && (crop[0] as u32)
+            .checked_add(width)
+            .is_some_and(|end| end <= buffer_size[0])
+        && (crop[1] as u32)
+            .checked_add(height)
+            .is_some_and(|end| end <= buffer_size[1])
+    {
+        Ok([crop[0] as u32, crop[1] as u32])
+    } else {
+        Err("Hardware image crop lies outside its hardware buffer".into())
+    }
+}
+
+impl Renderer {
+    fn submit_android_import<K: Send + Sync + 'static>(
+        &mut self,
+        device: &Device,
+        raw_image: vk::Image,
+        label: &str,
+        keepalive: K,
+        encode: impl FnOnce(&mut Self, &mut wgpu::CommandEncoder) -> Result<Buffer, String>,
+    ) -> Result<(Buffer, Submission), String> {
+        let _ = self.flush_frame_encoder();
+        let acquire = encode_queue_ownership_barrier(device, raw_image, true)?;
+        let mut compute = self
+            .device
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        let output = encode(self, &mut compute)?;
+        let release = encode_queue_ownership_barrier(device, raw_image, false)?;
+        let state = SubmissionState::pending();
+        state.attach_submit(
+            &self.device,
+            [acquire, compute.finish(), release],
+            (output.clone(), keepalive),
+        );
+        self.reset_uniform_cursor();
+        Ok((output, Submission::from_state(self.device.clone(), state)))
+    }
+
+    pub(crate) fn import_android_video(
+        &mut self,
+        source: &Arc<VideoFrame>,
+    ) -> Result<(Buffer, Submission), String> {
+        let native = source
+            .android()
+            .ok_or("Video frame is not an acquired Android hardware image")?;
+        native.wait_ready()?;
+        let frame = source.native();
+        let width = frame.width();
+        let height = frame.height();
+        let crop = native
+            .crop_rect()
+            .unwrap_or([0, 0, width as i32, height as i32]);
+        let buffer = native.buffer();
+        let id = buffer
+            .id()
+            .map_err(|e| format!("Identify decoder allocation: {e}"))?;
+        let device = self.device.clone();
+        let properties = hardware_buffer_properties(&device, buffer)?;
+
+        if properties.format == vk::Format::G8_B8R8_2PLANE_420_UNORM
+            && device
+                .device
+                .features()
+                .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
         {
-            retained -= self
-                .native_images
-                .pop_front()
-                .expect("nonempty hardware cache")
-                .1
-                .bytes;
+            let color = video_color(frame)?;
+            let imported = self
+                .android_images
+                .import_nv12(&device, buffer, id, &properties)?;
+            let crop_origin = validate_crop(crop, width, height, imported.size)?;
+            let result = self.submit_android_import(
+                &device,
+                imported.raw_image,
+                "Ika Android AHB NV12 -> RGBA",
+                (source.clone(), imported.clone()),
+                |renderer, compute| {
+                    renderer.encode_nv12_texture_to_rgba(
+                        compute,
+                        Nv12TextureInput {
+                            y_view: &imported.y_view,
+                            uv_view: &imported.uv_view,
+                            uv_size: [imported.size[0].div_ceil(2), imported.size[1].div_ceil(2)],
+                            crop_origin,
+                            width,
+                            height,
+                            color,
+                            p010: false,
+                        },
+                    )
+                },
+            )?;
+            shrimply_profiling::increment("Video transfer / Android HardwareBuffer to wgpu NV12");
+            return Ok(result);
         }
-        if imported.bytes <= super::MAX_CACHED_BUFFER_BYTES as u64 {
-            self.native_images.push_back((id, imported.clone()));
+
+        if properties.format != vk::Format::UNDEFINED
+            || properties.external_format == 0
+            || !supports_ycbcr_conversion(&device)
+        {
+            return Err(format!(
+                "Unsupported Android hardware buffer format {:?} (external {:#x})",
+                properties.format, properties.external_format
+            ));
         }
-        Ok(Some(imported))
+
+        let (pipeline, imported) =
+            self.android_images
+                .import_external(&device, buffer, frame, id, &properties)?;
+        let crop_origin = validate_crop(crop, width, height, imported.size)?;
+        let mut args = self.arguments("video_external_rgba")?;
+        args.set_val("crop_origin", crop_origin)?
+            .set_val(
+                "buffer_size",
+                [imported.size[0] as f32, imported.size[1] as f32],
+            )?
+            .set_val("width", width)?
+            .set_val("height", height)?;
+        let result = self.submit_android_import(
+            &device,
+            imported.raw_image,
+            "Ika Android AHB YCbCr -> RGBA",
+            (source.clone(), imported.clone()),
+            |renderer, compute| {
+                let output =
+                    renderer.allocate(checked_rgba_bytes(width, height, "Video frame")?)?;
+                let (uniform_buf, _, uniform_offset) = renderer.upload_uniform(&args.uniform_bytes);
+                let mut bg_entries = Vec::with_capacity(4);
+                if let Some(u_binding) = pipeline.kernel.uniform_binding {
+                    bg_entries.push(wgpu_util::bg_entry(
+                        u_binding,
+                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &uniform_buf,
+                            offset: uniform_offset,
+                            size: NonZeroU64::new(pipeline.kernel.uniform_size as u64),
+                        }),
+                    ));
+                }
+                bg_entries.push(wgpu_util::bg_tex(pipeline.source_binding, &imported.view));
+                bg_entries.push(wgpu_util::bg_sampler(
+                    pipeline.sampler_binding,
+                    &pipeline.sampler,
+                ));
+                bg_entries.push(wgpu_util::bg_buf(pipeline.output_binding, output.raw()));
+                let bind_group = wgpu_util::bind_group(
+                    &renderer.device.device,
+                    "Ika Android AHB YCbCr BG",
+                    &pipeline.bind_group_layout,
+                    &bg_entries,
+                );
+                let mut pass = compute.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Ika Android AHB YCbCr -> RGBA"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(
+                    width.div_ceil(pipeline.kernel.workgroup[0]),
+                    height.div_ceil(pipeline.kernel.workgroup[1]),
+                    1,
+                );
+                Ok(output)
+            },
+        )?;
+        shrimply_profiling::increment("Video transfer / Android HardwareBuffer YCbCr to wgpu");
+        Ok(result)
     }
 }

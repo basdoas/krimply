@@ -1,5 +1,13 @@
-use super::*;
 use std::path::PathBuf;
+
+use super::item_address::{SequenceTrack, TimelineItem, TimelineTrack};
+use super::*;
+
+#[derive(Clone, Debug)]
+pub enum BinItem {
+    Sequence(Uuid),
+    File(Box<str>),
+}
 
 /// Parsed foreign timeline, before frame-grid validation and media conversion.
 pub struct InterchangeDocument {
@@ -12,12 +20,12 @@ pub enum ProjectValidationOutcome {
     FrameGridRepair(Project),
 }
 
-pub fn from_json_value(value: serde_json::Value) -> Result<Project, String> {
-    match from_json_value_with_frame_grid_repair(value)? {
-        ProjectValidationOutcome::Valid(project) => Ok(project),
-        ProjectValidationOutcome::FrameGridRepair(_) => {
-            Err("imported project is not aligned to the project frame grid".to_string())
+impl ProjectValidationOutcome {
+    fn map_project(mut self, prepare: impl FnOnce(&mut Project)) -> Self {
+        match &mut self {
+            Self::Valid(project) | Self::FrameGridRepair(project) => prepare(project),
         }
+        self
     }
 }
 
@@ -28,7 +36,10 @@ pub fn from_json_value_with_frame_grid_repair(
         .map_err(|error| format!("could not decode imported project: {error}"))?;
     let outcome = validate_with_frame_grid_repair(project.upgrade_recorded_controls())
         .map_err(|error| format!("could not validate imported project: {error}"))?;
-    Ok(prepare_imported_outcome(outcome))
+    Ok(outcome.map_project(|project| {
+        project.ensure_ids();
+        project.normalize_media_relative_transforms();
+    }))
 }
 
 pub(super) fn validate_with_frame_grid_repair(
@@ -46,49 +57,115 @@ pub(super) fn validate_with_frame_grid_repair(
     Ok(ProjectValidationOutcome::FrameGridRepair(repaired))
 }
 
-#[cfg(feature = "editor")]
+#[cfg(all(feature = "editor", not(target_arch = "wasm32")))]
 pub(super) fn prepare_validation_outcome(
     outcome: ProjectValidationOutcome,
     directory: &Path,
 ) -> ProjectValidationOutcome {
-    match outcome {
-        ProjectValidationOutcome::Valid(mut project) => {
-            prepare_loaded_project(&mut project, directory);
-            ProjectValidationOutcome::Valid(project)
-        }
-        ProjectValidationOutcome::FrameGridRepair(mut project) => {
-            prepare_loaded_project(&mut project, directory);
-            ProjectValidationOutcome::FrameGridRepair(project)
-        }
+    outcome.map_project(|project| project.prepare_local(directory))
+}
+
+#[cfg(all(feature = "editor", not(target_arch = "wasm32")))]
+impl Project {
+    pub fn prepare_local(&mut self, directory: &Path) {
+        self.migrate_gaussian_items();
+        self.resolve_media_paths(directory);
+        self.ensure_ids();
+        self.normalize_media_relative_transforms();
     }
 }
 
-#[cfg(feature = "editor")]
-fn prepare_loaded_project(project: &mut Project, directory: &Path) {
-    project.migrate_gaussian_items();
-    project.resolve_media_paths(directory);
-    project.ensure_ids();
-    project.normalize_media_relative_transforms();
+fn repair_tracks_frame_grid<'a, T: TimelineTrack + 'a>(
+    tracks: impl Iterator<Item = &'a mut T>,
+    fps: Fraction,
+    frame_step: Time,
+) -> bool {
+    let mut changed = false;
+    for track in tracks {
+        let mut previous_end = None;
+        for item in track.items_mut() {
+            let (start, end) = item.times_mut();
+            changed |= repair_frame_aligned_times(start, end, &mut previous_end, fps, frame_step);
+        }
+    }
+    changed
 }
 
-fn prepare_imported_outcome(outcome: ProjectValidationOutcome) -> ProjectValidationOutcome {
-    let prepare = |project: &mut Project| {
-        project.ensure_ids();
-        project.normalize_media_relative_transforms();
-    };
-    match outcome {
-        ProjectValidationOutcome::Valid(mut project) => {
-            prepare(&mut project);
-            ProjectValidationOutcome::Valid(project)
+fn validate_tracks_frame_alignment<'a, T: TimelineTrack + 'a>(
+    tracks: impl Iterator<Item = &'a T>,
+    frame_step: Time,
+) -> Result<(), String> {
+    for (track_index, track) in tracks.enumerate() {
+        for (item_index, item) in track.items().iter().enumerate() {
+            let (start, end) = (item.start(), item.end());
+            if start != start.snapped(frame_step) || end != end.snapped(frame_step) {
+                return Err(format!(
+                    "{} track {}, item {} is not aligned to the project frame grid",
+                    T::KIND_NAME,
+                    track_index + 1,
+                    item_index + 1,
+                ));
+            }
         }
-        ProjectValidationOutcome::FrameGridRepair(mut project) => {
-            prepare(&mut project);
-            ProjectValidationOutcome::FrameGridRepair(project)
-        }
+    }
+    Ok(())
+}
+
+fn ensure_track_ids<'a, T: TimelineTrack + 'a>(
+    tracks: impl Iterator<Item = &'a mut T>,
+    seen: &mut HashSet<Uuid>,
+) {
+    for track in tracks {
+        ensure_unique_id(track.id_mut(), seen);
+    }
+}
+
+fn ensure_item_ids<'a, T: TimelineTrack + 'a>(
+    tracks: impl Iterator<Item = &'a mut T>,
+    seen: &mut HashSet<Uuid>,
+    mut extra: impl FnMut(&mut T::Item),
+) {
+    for item in tracks.flat_map(TimelineTrack::items_mut) {
+        ensure_unique_id(item.id_mut(), seen);
+        extra(item);
     }
 }
 
 impl Project {
+    fn all_tracks<'a, T: SequenceTrack + 'a>(&'a self) -> impl Iterator<Item = &'a T> {
+        T::root_tracks(self).iter().chain(
+            self.folded_sequences
+                .iter()
+                .chain(self.sequence_view.iter().map(|v| &v.main))
+                .flat_map(T::folded_tracks),
+        )
+    }
+
+    fn all_tracks_mut<'a, T: SequenceTrack + 'a>(&'a mut self) -> impl Iterator<Item = &'a mut T> {
+        let (root, folded, main) = T::split_tracks_mut(self);
+        root.iter_mut()
+            .chain(folded.iter_mut().chain(main).flat_map(T::folded_tracks_mut))
+    }
+
+    fn all_comment_tracks(&self) -> impl Iterator<Item = &CommentTrack> {
+        self.comment_tracks.iter().chain(
+            self.folded_sequences
+                .iter()
+                .chain(self.sequence_view.iter().map(|v| &v.main))
+                .flat_map(|s| &s.comment_tracks),
+        )
+    }
+
+    fn all_comment_tracks_mut(&mut self) -> impl Iterator<Item = &mut CommentTrack> {
+        let main = self.sequence_view.as_mut().map(|v| &mut v.main);
+        self.comment_tracks.iter_mut().chain(
+            self.folded_sequences
+                .iter_mut()
+                .chain(main)
+                .flat_map(|s| &mut s.comment_tracks),
+        )
+    }
+
     #[cfg(feature = "editor")]
     pub fn rename(&mut self, name: &str) -> Result<(), String> {
         let name = name.trim();
@@ -121,118 +198,51 @@ impl Project {
     }
 
     pub fn repair_frame_grid(&mut self) -> bool {
-        let frame_step = self.frame_step();
-        let mut changed = false;
-        for track in &mut self.comment_tracks {
-            let mut previous_end = None;
-            for item in &mut track.items {
-                changed |= repair_frame_aligned_times(
-                    &mut item.start,
-                    &mut item.end,
-                    &mut previous_end,
-                    self.fps,
-                    frame_step,
-                );
-            }
-        }
-        for track in &mut self.caption_tracks {
-            let mut previous_end = None;
-            for item in &mut track.items {
-                changed |= repair_frame_aligned_times(
-                    &mut item.start,
-                    &mut item.end,
-                    &mut previous_end,
-                    self.fps,
-                    frame_step,
-                );
-            }
-        }
-        for track in self.video_tracks.iter_mut().chain(
-            self.folded_sequences
-                .iter_mut()
-                .flat_map(|sequence| &mut sequence.video_tracks),
-        ) {
-            let mut previous_end = None;
-            for item in &mut track.items {
-                changed |= repair_frame_aligned_times(
-                    &mut item.start,
-                    &mut item.end,
-                    &mut previous_end,
-                    self.fps,
-                    frame_step,
-                );
-            }
-        }
-        for track in self.audio_tracks.iter_mut().chain(
-            self.folded_sequences
-                .iter_mut()
-                .flat_map(|sequence| &mut sequence.audio_tracks),
-        ) {
-            let mut previous_end = None;
-            for item in &mut track.items {
-                changed |= repair_frame_aligned_times(
-                    &mut item.start,
-                    &mut item.end,
-                    &mut previous_end,
-                    self.fps,
-                    frame_step,
-                );
-            }
-        }
-        changed
+        let (fps, step) = (self.fps, self.frame_step());
+        repair_tracks_frame_grid(self.all_comment_tracks_mut(), fps, step)
+            | repair_tracks_frame_grid(self.caption_tracks.iter_mut(), fps, step)
+            | repair_tracks_frame_grid(self.all_tracks_mut::<VisualTrack>(), fps, step)
+            | repair_tracks_frame_grid(self.all_tracks_mut::<AudioTrack>(), fps, step)
     }
 
     pub fn has_timeline_items(&self) -> bool {
-        self.caption_tracks
-            .iter()
-            .any(|track| !track.items.is_empty())
+        self.caption_tracks.iter().any(|t| !t.items.is_empty())
             || self
-                .video_tracks
-                .iter()
-                .any(|track| !track.items.is_empty())
-            || self
-                .audio_tracks
-                .iter()
-                .any(|track| !track.items.is_empty())
-            || self.folded_sequences.iter().any(|sequence| {
-                sequence
-                    .video_tracks
-                    .iter()
-                    .any(|track| !track.items.is_empty())
-                    || sequence
-                        .audio_tracks
-                        .iter()
-                        .any(|track| !track.items.is_empty())
-            })
+                .all_tracks::<VisualTrack>()
+                .any(|t| !t.items.is_empty())
+            || self.all_tracks::<AudioTrack>().any(|t| !t.items.is_empty())
     }
 
     pub fn normalize_clip_transitions(&mut self) {
-        for track in &mut self.video_tracks {
-            normalize_visual_clip_transitions(&mut track.items);
-        }
-        for track in &mut self.audio_tracks {
-            normalize_audio_clip_transitions(&mut track.items);
-        }
-        for sequence in &mut self.folded_sequences {
-            for track in &mut sequence.video_tracks {
-                normalize_visual_clip_transitions(&mut track.items);
+        self.all_tracks_mut::<VisualTrack>()
+            .for_each(normalize_clip_transitions);
+        self.all_tracks_mut::<AudioTrack>()
+            .for_each(normalize_clip_transitions);
+    }
+
+    // A sequence edit changes the available source, never an instance's trim.
+    pub(super) fn update_sequence_duration(&mut self, id: Uuid, duration: Time) {
+        fn update<T: SequenceTrack>(project: &mut Project, id: Uuid, duration: Time) {
+            let uses =
+                |item: &T::Item| T::sequence_reference(item).is_some_and(|r| r.sequence_id == id);
+            for track in project.all_tracks_mut::<T>() {
+                if track.items().iter().any(uses) {
+                    for item in track.items_mut().iter_mut().filter(|i| uses(i)) {
+                        *T::source_duration_mut(item) = duration;
+                    }
+                }
             }
-            for track in &mut sequence.audio_tracks {
-                normalize_audio_clip_transitions(&mut track.items);
-            }
         }
+        update::<VisualTrack>(self, id, duration);
+        update::<AudioTrack>(self, id, duration);
     }
 
     pub fn folded_sequence(&self, id: Uuid) -> Option<&FoldedSequence> {
-        self.folded_sequences
-            .iter()
-            .find(|sequence| sequence.id == id)
+        self.folded_sequences.iter().find(|s| s.id == id)
     }
 
     pub fn folded_sequence_mut(&mut self, id: Uuid) -> Option<&mut FoldedSequence> {
-        self.folded_sequences
-            .iter_mut()
-            .find(|sequence| sequence.id == id)
+        self.folded_sequences.iter_mut().find(|s| s.id == id)
     }
 
     pub(super) fn can_insert_sequence_reference(
@@ -257,44 +267,121 @@ impl Project {
             };
             pending.extend(
                 sequence_references(&sequence.video_tracks, &sequence.audio_tracks)
-                    .map(|reference| reference.sequence_id),
+                    .map(|r| r.sequence_id),
             );
         }
         true
     }
 
-    pub fn prune_folded_sequences(&mut self) {
-        let mut pending =
-            sequence_reference_items(&self.video_tracks, &self.audio_tracks).collect::<Vec<_>>();
-        let mut reachable_sequences = HashSet::new();
-        let mut reachable_items = HashSet::new();
-        while let Some((item_id, reference)) = pending.pop() {
-            reachable_items.insert(item_id);
-            if !reachable_sequences.insert(reference.sequence_id) {
-                continue;
+    /// Prepare a single undoable edit. Only the project manifest and clips
+    /// change. A file's backing on disk is never removed.
+    pub fn without_bin_item(&self, item: &BinItem) -> Result<(Self, usize), String> {
+        let mut edited = self.main_snapshot();
+        let mut removed = HashSet::new();
+        match item {
+            BinItem::Sequence(id) => {
+                let index = edited
+                    .folded_sequences
+                    .iter()
+                    .position(|s| s.id == *id)
+                    .ok_or("Sequence no longer exists")?;
+                edited.folded_sequences.remove(index);
+                removed.extend(edited.video_items().filter_map(|clip| {
+                    VisualTrack::sequence_reference(clip)
+                        .filter(|r| r.sequence_id == *id)
+                        .map(|_| clip.id)
+                }));
+                removed.extend(edited.audio_items().filter_map(|clip| {
+                    AudioTrack::sequence_reference(clip)
+                        .filter(|r| r.sequence_id == *id)
+                        .map(|_| clip.id)
+                }));
             }
-            if let Some(sequence) = self.folded_sequence(reference.sequence_id) {
-                pending.extend(sequence_reference_items(
+            BinItem::File(path) => {
+                let path = path.as_ref();
+                edited.index_assets()?;
+                if let Some(text) = edited.text_files.get(path) {
+                    let digest = text_digest(text);
+                    edited.text_files.remove(path, &digest)?;
+                } else {
+                    let id = edited.asset_id(path);
+                    std::sync::Arc::make_mut(&mut edited.asset_files)
+                        .remove(path)
+                        .ok_or("Media file no longer exists")?;
+                    std::sync::Arc::make_mut(&mut edited.asset_origins).remove(path);
+                    std::sync::Arc::make_mut(&mut edited.asset_ids).remove(path);
+                    std::sync::Arc::make_mut(&mut edited.asset_originals).remove(path);
+                    edited.asset_import_sources.remove(&id);
+                    edited.asset_source_revision = edited.asset_source_revision.wrapping_add(1);
+                }
+                for clip in edited.video_items() {
+                    let mut used = clip.project_text_path() == Some(path);
+                    clip.visit_assets(&mut |asset| used |= asset.project_path() == Some(path));
+                    if used {
+                        removed.insert(clip.id);
+                    }
+                }
+                for clip in edited.audio_items() {
+                    let mut used = false;
+                    clip.visit_assets(&mut |asset| used |= asset.project_path() == Some(path));
+                    if used {
+                        removed.insert(clip.id);
+                    }
+                }
+            }
+        }
+        fn remove_clips<T: TimelineTrack>(track: &mut T, removed: &HashSet<Uuid>) {
+            if track.items().iter().any(|i| removed.contains(&i.id())) {
+                track.items_mut().retain(|i| !removed.contains(&i.id()));
+            }
+        }
+        let durations: Vec<_> = edited
+            .folded_sequences
+            .iter()
+            .map(FoldedSequence::duration)
+            .collect();
+        for track in edited.all_tracks_mut::<VisualTrack>() {
+            remove_clips(track, &removed);
+        }
+        for track in edited.all_tracks_mut::<AudioTrack>() {
+            remove_clips(track, &removed);
+        }
+        for (index, previous) in durations.into_iter().enumerate() {
+            let sequence = &edited.folded_sequences[index];
+            let duration = sequence.duration();
+            if previous != duration {
+                edited.update_sequence_duration(sequence.id, duration);
+            }
+        }
+        edited.copy_view_state_from(self);
+        Ok((edited, removed.len()))
+    }
+
+    pub fn prune_folded_sequences(&mut self) {
+        let mut pending: Vec<_> =
+            sequence_references(&self.video_tracks, &self.audio_tracks).collect();
+        let mut reachable = HashSet::new();
+        while let Some(reference) = pending.pop() {
+            if reachable.insert(reference.sequence_id)
+                && let Some(sequence) = self.folded_sequence(reference.sequence_id)
+            {
+                pending.extend(sequence_references(
                     &sequence.video_tracks,
                     &sequence.audio_tracks,
                 ));
             }
         }
-        self.folded_sequences
-            .retain(|sequence| reachable_sequences.contains(&sequence.id));
-        self.expanded_sequence_paths.retain(|path| {
-            !path.is_empty() && path.iter().all(|item| reachable_items.contains(item))
-        });
+        self.folded_sequences.retain(|s| reachable.contains(&s.id));
     }
 
-    #[cfg(feature = "editor")]
+    #[cfg(all(feature = "editor", not(target_arch = "wasm32")))]
     fn migrate_gaussian_items(&mut self) {
         for item in self.video_items_mut() {
             let ply = item
                 .file
                 .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("ply"));
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ply"));
             if !ply || !matches!(item.content, VideoItemContent::Obj(_)) {
                 continue;
             }
@@ -306,23 +393,7 @@ impl Project {
                     model: scene.model,
                     camera: shrimply_3dgs_core::Camera3d {
                         source: scene.camera.source,
-                        projection: match scene.camera.projection {
-                            shrimply_scene_3d::CameraProjection::Perspective => {
-                                shrimply_3dgs_core::CameraProjection::Perspective
-                            }
-                            shrimply_scene_3d::CameraProjection::Orthographic => {
-                                shrimply_3dgs_core::CameraProjection::Orthographic
-                            }
-                            shrimply_scene_3d::CameraProjection::Equirectangular => {
-                                shrimply_3dgs_core::CameraProjection::Equirectangular
-                            }
-                            shrimply_scene_3d::CameraProjection::Cylindrical => {
-                                shrimply_3dgs_core::CameraProjection::Cylindrical
-                            }
-                            shrimply_scene_3d::CameraProjection::Fisheye => {
-                                shrimply_3dgs_core::CameraProjection::Fisheye
-                            }
-                        },
+                        projection: scene.camera.projection,
                         position: scene.camera.position,
                         rotation_degrees: scene.camera.rotation_degrees,
                         vertical_fov_degrees: scene.camera.vertical_fov_degrees,
@@ -336,8 +407,38 @@ impl Project {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.sequence_view.is_some() {
+            if !self.caption_tracks.is_empty() {
+                return Err("Caption tracks belong to the main sequence".into());
+            }
+            return self.main_snapshot().validate();
+        }
         self.validate_without_frame_alignment()?;
         validate_project_frame_alignment(self)
+    }
+
+    pub fn validate_shared(&self) -> Result<(), String> {
+        for clip in self.video_items() {
+            match &clip.content {
+                VideoItemContent::Ebi(_) if clip.project_text_path().is_none() => {
+                    return Err(format!(
+                        "Shared source projects require project-owned Ebi files. Import {} into the project",
+                        clip.file.path().display()
+                    ));
+                }
+                VideoItemContent::Browser { .. } | VideoItemContent::WebAnimation(_) => {
+                    return Err("Export web clips to video before sharing the project".into());
+                }
+                VideoItemContent::Manim(_) | VideoItemContent::Blender(_) => {
+                    return Err(format!(
+                        "Shared source projects require a media export before importing {}",
+                        clip.file.path().display()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn validate_without_frame_alignment(&self) -> Result<(), String> {
@@ -349,93 +450,26 @@ impl Project {
         }
         self.validate_text_files()?;
         self.validate_asset_files()?;
-        for (track_index, track) in self.video_tracks.iter().enumerate() {
-            for (item_index, item) in track.items.iter().enumerate() {
-                item.modifier_output_kind().map_err(|error| {
-                    format!(
-                        "invalid modifier chain at visual track {}, item {}: {error}",
-                        track_index + 1,
-                        item_index + 1,
-                    )
-                })?;
-                validate_visual_alpha_masks(item).map_err(|error| {
-                    format!(
-                        "invalid alpha mask at visual track {}, item {}: {error}",
-                        track_index + 1,
-                        item_index + 1,
-                    )
-                })?;
-                validate_visual_transitions(item).map_err(|error| {
-                    format!(
-                        "invalid transition at visual track {}, item {}: {error}",
-                        track_index + 1,
-                        item_index + 1,
-                    )
-                })?;
-                paint::validate_item(item).map_err(|error| {
-                    format!(
-                        "invalid paint at visual track {}, item {}: {error}",
-                        track_index + 1,
-                        item_index + 1,
-                    )
-                })?;
-            }
+        validate_video_tracks(&self.video_tracks, None)?;
+        validate_audio_tracks(&self.audio_tracks, false)?;
+        for (i, track) in self.comment_tracks.iter().enumerate() {
+            validate_track_times("comment", i, &track.items)?;
         }
-        for (track_index, track) in self.audio_tracks.iter().enumerate() {
-            for (item_index, item) in track.items.iter().enumerate() {
-                validate_transition_durations(
-                    item.end.saturating_sub(item.start),
-                    item.transitions.intro.as_ref().map(|value| value.duration),
-                    item.transitions.outro.as_ref().map(|value| value.duration),
-                )
-                .map_err(|error| {
-                    format!(
-                        "invalid transition at audio track {}, item {}: {error}",
-                        track_index + 1,
-                        item_index + 1,
-                    )
-                })?;
-            }
-        }
-        for (track_index, track) in self.comment_tracks.iter().enumerate() {
-            validate_track_times(
-                "comment",
-                track_index,
-                track.items.iter().map(|item| (item.start, item.end)),
-            )?;
-        }
-        for (track_index, track) in self.caption_tracks.iter().enumerate() {
-            validate_track_times(
-                "caption",
-                track_index,
-                track.items.iter().map(|item| (item.start, item.end)),
-            )?;
-        }
-        for (track_index, track) in self.video_tracks.iter().enumerate() {
-            validate_track_times(
-                "visual",
-                track_index,
-                track.items.iter().map(|item| (item.start, item.end)),
-            )?;
-            validate_visual_clip_transitions(track_index, &track.items)?;
-        }
-        for (track_index, track) in self.audio_tracks.iter().enumerate() {
-            validate_track_times(
-                "audio",
-                track_index,
-                track.items.iter().map(|item| (item.start, item.end)),
-            )?;
-            validate_audio_clip_transitions(track_index, &track.items)?;
+        for (i, track) in self.caption_tracks.iter().enumerate() {
+            validate_track_times("caption", i, &track.items)?;
         }
         let mut sequence_ids = HashSet::new();
         for sequence in &self.folded_sequences {
             if !sequence_ids.insert(sequence.id) {
                 return Err(format!("duplicate folded sequence id {}", sequence.id));
             }
-            validate_folded_sequence(sequence)?;
+            for (i, track) in sequence.comment_tracks.iter().enumerate() {
+                validate_track_times("comment", i, &track.items)?;
+            }
+            validate_video_tracks(&sequence.video_tracks, Some(sequence.id))?;
+            validate_audio_tracks(&sequence.audio_tracks, true)?;
         }
-        validate_sequence_references(self)?;
-        Ok(())
+        validate_sequence_references(self)
     }
 
     pub fn resolve_media_paths(&mut self, directory: &Path) {
@@ -446,13 +480,12 @@ impl Project {
         });
     }
 
-    #[cfg(feature = "editor")]
+    #[cfg(all(feature = "editor", not(target_arch = "wasm32")))]
     pub(super) fn make_asset_paths_portable(&mut self, directory: &Path) {
         self.visit_assets_mut(|asset| {
-            if asset.path().is_relative() || asset.as_os_str().is_empty() {
-                return;
-            }
-            if let Ok(relative) = asset.path().strip_prefix(directory)
+            if !asset.path().is_relative()
+                && !asset.as_os_str().is_empty()
+                && let Ok(relative) = asset.path().strip_prefix(directory)
                 && !relative.as_os_str().is_empty()
             {
                 *asset = Asset::new(relative);
@@ -462,65 +495,49 @@ impl Project {
 
     pub fn ensure_ids(&mut self) {
         let mut seen_track_ids = HashSet::new();
-        for track in &mut self.comment_tracks {
-            ensure_unique_id(&mut track.id, &mut seen_track_ids);
-        }
-        for track in &mut self.caption_tracks {
-            ensure_unique_id(&mut track.id, &mut seen_track_ids);
-        }
-        for track in &mut self.video_tracks {
-            ensure_unique_id(&mut track.id, &mut seen_track_ids);
-        }
-        for track in &mut self.audio_tracks {
-            ensure_unique_id(&mut track.id, &mut seen_track_ids);
-        }
-        for sequence in &mut self.folded_sequences {
-            for track in &mut sequence.video_tracks {
-                ensure_unique_id(&mut track.id, &mut seen_track_ids);
-            }
-            for track in &mut sequence.audio_tracks {
-                ensure_unique_id(&mut track.id, &mut seen_track_ids);
-            }
-        }
+        ensure_track_ids(self.all_comment_tracks_mut(), &mut seen_track_ids);
+        ensure_track_ids(self.caption_tracks.iter_mut(), &mut seen_track_ids);
+        ensure_track_ids(self.all_tracks_mut::<VisualTrack>(), &mut seen_track_ids);
+        ensure_track_ids(self.all_tracks_mut::<AudioTrack>(), &mut seen_track_ids);
 
         let mut seen_item_ids = HashSet::new();
         let mut seen_inspectable_ids = HashSet::new();
-        for track in &mut self.comment_tracks {
-            for item in &mut track.items {
-                ensure_unique_id(&mut item.id, &mut seen_item_ids);
-            }
-        }
-        for track in &mut self.caption_tracks {
-            for item in &mut track.items {
-                ensure_unique_id(&mut item.id, &mut seen_item_ids);
-            }
-        }
-        for item in self.video_items_mut() {
-            ensure_unique_id(&mut item.id, &mut seen_item_ids);
-            ensure_video_property_ids(item, &mut seen_inspectable_ids);
-        }
-        for track in self.audio_tracks.iter_mut().chain(
-            self.folded_sequences
-                .iter_mut()
-                .flat_map(|sequence| &mut sequence.audio_tracks),
-        ) {
-            for item in &mut track.items {
-                ensure_unique_id(&mut item.id, &mut seen_item_ids);
-                ensure_audio_property_ids(item, &mut seen_inspectable_ids);
-            }
-        }
+        ensure_item_ids(self.all_comment_tracks_mut(), &mut seen_item_ids, |_| {});
+        ensure_item_ids(self.caption_tracks.iter_mut(), &mut seen_item_ids, |_| {});
+        ensure_item_ids(
+            self.all_tracks_mut::<VisualTrack>(),
+            &mut seen_item_ids,
+            |item| {
+                item.ensure_ids(&mut seen_inspectable_ids);
+                for marker in &mut item.markers {
+                    ensure_unique_id(&mut marker.id, &mut seen_inspectable_ids);
+                }
+            },
+        );
+        ensure_item_ids(
+            self.all_tracks_mut::<AudioTrack>(),
+            &mut seen_item_ids,
+            |item| {
+                item.ensure_ids(&mut seen_inspectable_ids);
+                for marker in &mut item.markers {
+                    ensure_unique_id(&mut marker.id, &mut seen_inspectable_ids);
+                }
+            },
+        );
     }
 
     pub fn regenerate_video_property_ids(item: &mut VideoItem) {
-        let mut seen = HashSet::new();
-        ensure_video_property_ids(&mut item.clone(), &mut seen);
-        ensure_video_property_ids(item, &mut seen);
+        regenerate_property_ids(item);
+        for marker in &mut item.markers {
+            marker.id = Uuid::new_v4();
+        }
     }
 
     pub fn regenerate_audio_property_ids(item: &mut AudioItem) {
-        let mut seen = HashSet::new();
-        ensure_audio_property_ids(&mut item.clone(), &mut seen);
-        ensure_audio_property_ids(item, &mut seen);
+        regenerate_property_ids(item);
+        for marker in &mut item.markers {
+            marker.id = Uuid::new_v4();
+        }
     }
 
     pub fn normalize_media_relative_transforms(&mut self) {
@@ -528,10 +545,7 @@ impl Project {
             self.canvas_size.width.max(1) as f32,
             self.canvas_size.height.max(1) as f32,
         );
-        for item in self.video_items_mut() {
-            if !item.is_media() {
-                continue;
-            }
+        for item in self.video_items_mut().filter(|item| item.is_media()) {
             let Some(media) = video_item_media_size(item, canvas) else {
                 continue;
             };
@@ -540,83 +554,46 @@ impl Project {
                 item.source_width = size.x;
                 item.source_height = size.y;
             }
-
-            if let Some(mode) = media_transform_normalization(&item.transform, canvas, media) {
-                normalize_transform_to_media(&mut item.transform, mode, canvas, media);
-            }
-            if let Some(transform) = &mut item.default_transform
-                && let Some(mode) = media_transform_normalization(transform, canvas, media)
+            for transform in std::iter::once(&mut item.transform).chain(&mut item.default_transform)
             {
-                normalize_transform_to_media(transform, mode, canvas, media);
+                if let Some(mode) = media_transform_normalization(transform, canvas, media) {
+                    normalize_transform_to_media(transform, mode, canvas, media);
+                }
             }
         }
     }
 
     pub fn duration(&self) -> Time {
-        self.video_tracks
-            .iter()
-            .flat_map(|track| track.items.iter().map(|item| item.end))
-            .chain(
-                self.audio_tracks
-                    .iter()
-                    .flat_map(|track| track.items.iter().map(|item| item.end)),
-            )
-            .chain(
-                self.caption_tracks
-                    .iter()
-                    .flat_map(|track| track.items.iter().map(|item| item.end)),
-            )
-            .max()
-            .unwrap_or(Time::ZERO)
-    }
-
-    pub fn first_video_item(&self) -> Option<&VideoItem> {
-        self.video_tracks
-            .iter()
-            .find_map(|track| track.items.iter().find(|item| item.is_media()))
+        [
+            max_track_end(&self.video_tracks),
+            max_track_end(&self.audio_tracks),
+            max_track_end(&self.caption_tracks),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(Time::ZERO)
     }
 
     pub fn video_items(&self) -> impl Iterator<Item = &VideoItem> {
-        self.video_tracks
-            .iter()
-            .chain(
-                self.folded_sequences
-                    .iter()
-                    .flat_map(|sequence| &sequence.video_tracks),
-            )
+        self.all_tracks::<VisualTrack>()
             .flat_map(|track| &track.items)
     }
 
     pub fn video_items_mut(&mut self) -> impl Iterator<Item = &mut VideoItem> {
-        self.video_tracks
-            .iter_mut()
-            .chain(
-                self.folded_sequences
-                    .iter_mut()
-                    .flat_map(|sequence| &mut sequence.video_tracks),
-            )
+        self.all_tracks_mut::<VisualTrack>()
             .flat_map(|track| &mut track.items)
     }
 
     pub fn audio_items(&self) -> impl Iterator<Item = &AudioItem> {
-        self.audio_tracks
-            .iter()
-            .chain(
-                self.folded_sequences
-                    .iter()
-                    .flat_map(|sequence| &sequence.audio_tracks),
-            )
-            .flat_map(|track| &track.items)
+        self.all_audio_tracks().flat_map(|track| &track.items)
+    }
+
+    pub fn all_audio_tracks(&self) -> impl Iterator<Item = &AudioTrack> {
+        self.all_tracks::<AudioTrack>()
     }
 
     pub fn audio_items_mut(&mut self) -> impl Iterator<Item = &mut AudioItem> {
-        self.audio_tracks
-            .iter_mut()
-            .chain(
-                self.folded_sequences
-                    .iter_mut()
-                    .flat_map(|sequence| &mut sequence.audio_tracks),
-            )
+        self.all_tracks_mut::<AudioTrack>()
             .flat_map(|track| &mut track.items)
     }
 
@@ -625,30 +602,15 @@ impl Project {
     }
 
     pub fn video_item_by_id_mut(&mut self, id: Uuid) -> Option<&mut VideoItem> {
-        self.video_items_mut().find(|item| item.id == id)
+        self.find_video_item_mut(|item| item.id == id)
     }
 
-    pub fn first_audio_item(&self) -> Option<&AudioItem> {
-        self.audio_tracks.iter().find_map(|track| {
-            track.items.iter().find(|item| {
-                matches!(
-                    &item.source,
-                    AudioSource::Media | AudioSource::Tts(_) | AudioSource::Live(_)
-                ) && !item.file.as_os_str().is_empty()
-            })
-        })
-    }
-
-    pub fn source_file(&self) -> Option<&Path> {
-        self.first_video_item()
-            .map(|item| item.file.path())
-            .or_else(|| self.first_audio_item().map(|item| item.file.path()))
-    }
-
-    pub fn source_asset(&self) -> Option<&Asset> {
-        self.first_video_item()
-            .map(|item| &item.file)
-            .or_else(|| self.first_audio_item().map(|item| &item.file))
+    pub(super) fn find_video_item_mut(
+        &mut self,
+        matches: impl Fn(&VideoItem) -> bool,
+    ) -> Option<&mut VideoItem> {
+        self.all_tracks_mut::<VisualTrack>()
+            .find_map(|track| track.find_item_mut(&matches))
     }
 
     pub fn executable_sources(&self) -> Vec<PathBuf> {
@@ -671,7 +633,7 @@ impl Project {
             .chain(
                 self.timeline_assets()
                     .into_iter()
-                    .filter(|asset| asset.project_path().is_none()),
+                    .filter(|a| a.project_path().is_none()),
             )
             .collect()
     }
@@ -687,12 +649,12 @@ impl Project {
     }
 
     pub(super) fn inherit_asset_readers(&mut self, source: &Project) {
-        let readers = source
+        let readers: std::collections::HashMap<_, _> = source
             .assets()
             .into_iter()
             .filter(|asset| asset.has_bound_reader())
             .map(|asset| (asset.path().to_path_buf(), asset))
-            .collect::<std::collections::HashMap<_, _>>();
+            .collect();
         self.visit_assets_mut(|asset| {
             if let Some(source) = readers.get(asset.path()) {
                 *asset = (*source).clone();
@@ -709,7 +671,8 @@ impl Project {
 
     pub fn uses_video_asset(&self, path: &Path) -> bool {
         let mut used = false;
-        self.visit_video_assets(|asset| used |= asset.path() == path);
+        self.video_items()
+            .for_each(|item| item.visit_assets(&mut |a| used |= a.path() == path));
         used || self
             .video_items()
             .any(|clip| clip.project_text_path().is_some())
@@ -718,79 +681,14 @@ impl Project {
 
     pub fn uses_audio_asset(&self, path: &Path) -> bool {
         let mut used = false;
-        self.visit_audio_assets(|asset| used |= asset.path() == path);
+        self.audio_items()
+            .for_each(|item| item.visit_assets(&mut |a| used |= a.path() == path));
         used
     }
 
     fn visit_assets<'a>(&'a self, mut visit: impl FnMut(&'a Asset)) {
-        self.visit_video_assets(&mut visit);
-        self.visit_audio_assets(visit);
-    }
-
-    fn visit_video_assets<'a>(&'a self, mut visit: impl FnMut(&'a Asset)) {
-        for item in self.video_items() {
-            if item.uses_file_asset() {
-                visit(&item.file);
-            }
-            if let Some(settings) = &item.video_generation {
-                for value in settings.inputs.values() {
-                    if let shrimply_video_generation::VideoGenerationValue::Media { items } = value
-                    {
-                        for media in items {
-                            visit(&media.value);
-                        }
-                    }
-                }
-            }
-            if let VideoItemContent::Paint(paint) = &item.content {
-                for texture in paint
-                    .palette
-                    .iter()
-                    .filter_map(|entry| entry.texture.as_ref())
-                {
-                    visit(&texture.image_path);
-                }
-            }
-            if let VideoItemContent::Obj(scene) = &item.content
-                && let Some(environment) = &scene.environment.file
-            {
-                visit(environment);
-            }
-            for modifier in &item.modifiers {
-                let ModifierEffect::Scene3d(effect) = &modifier.effect else {
-                    continue;
-                };
-                let shrimply_visual_modifiers::scene_3d::Scene3dModifierEffect::Object(object) =
-                    &**effect
-                else {
-                    continue;
-                };
-                if let Some(file) = &object.file {
-                    visit(file);
-                }
-            }
-        }
-    }
-
-    fn visit_audio_assets<'a>(&'a self, mut visit: impl FnMut(&'a Asset)) {
-        for track in self.audio_tracks.iter().chain(
-            self.folded_sequences
-                .iter()
-                .flat_map(|sequence| &sequence.audio_tracks),
-        ) {
-            for item in &track.items {
-                if item.uses_file_asset() {
-                    visit(&item.file);
-                }
-                if let AudioSource::Tts(settings) = &item.source {
-                    for value in settings.inputs.values() {
-                        if let shrimply_tts::TtsValue::Audio { value } = value {
-                            visit(value);
-                        }
-                    }
-                }
-            }
-        }
+        self.video_items().for_each(|i| i.visit_assets(&mut visit));
+        self.audio_items().for_each(|i| i.visit_assets(&mut visit));
     }
 
     pub fn visit_assets_mut(&mut self, mut visit: impl FnMut(&mut Asset)) {
@@ -815,14 +713,8 @@ impl Project {
         for item in self.video_items_mut() {
             item.visit_assets_mut(&mut visit);
         }
-        for track in self.audio_tracks.iter_mut().chain(
-            self.folded_sequences
-                .iter_mut()
-                .flat_map(|sequence| &mut sequence.audio_tracks),
-        ) {
-            for item in &mut track.items {
-                item.visit_assets_mut(&mut visit);
-            }
+        for item in self.audio_items_mut() {
+            item.visit_assets_mut(&mut visit);
         }
     }
 
@@ -838,190 +730,307 @@ pub(super) fn replace_preserving_readers<T: serde::de::DeserializeOwned>(
     current: &mut T,
     value: serde_json::Value,
     visit: impl Fn(&mut T, &mut dyn FnMut(&mut Asset)),
-) -> serde_json::Result<()> {
+) -> serde_json::Result<T> {
     let mut replacement = serde_json::from_value(value)?;
     let mut readers = std::collections::HashMap::new();
+    let asset_key = |asset: &Asset| {
+        asset
+            .project_path()
+            .map_or_else(|| asset.path().to_owned(), PathBuf::from)
+    };
     visit(current, &mut |asset| {
         if asset.has_bound_reader() || asset.project_path().is_some() {
-            let key = asset
-                .project_path()
-                .map_or_else(|| asset.path().to_owned(), PathBuf::from);
-            readers.insert(key, asset.clone());
+            readers.insert(asset_key(asset), asset.clone());
         }
     });
     if !readers.is_empty() {
         visit(&mut replacement, &mut |asset| {
-            let key = asset
-                .project_path()
-                .map_or_else(|| asset.path().to_owned(), PathBuf::from);
-            if let Some(bound) = readers.get(&key) {
+            if let Some(bound) = readers.get(&asset_key(asset)) {
                 *asset = bound.clone();
             }
         });
     }
-    *current = replacement;
-    Ok(())
+    Ok(std::mem::replace(current, replacement))
 }
 
-impl VideoItem {
-    pub(super) fn visit_assets_mut(&mut self, visit: &mut dyn FnMut(&mut Asset)) {
-        if self.uses_file_asset() {
-            visit(&mut self.file);
-        }
-        if let Some(settings) = &mut self.video_generation {
-            for value in settings.inputs.values_mut() {
+macro_rules! visit_generation_assets {
+    ($settings:expr, $visit:expr, $values:ident $(, $m:ident)?) => {
+        if let Some(settings) = &$($m)? $settings {
+            for value in settings.inputs.$values() {
                 if let shrimply_video_generation::VideoGenerationValue::Media { items } = value {
                     for media in items {
-                        visit(&mut media.value);
+                        ($visit)(&$($m)? media.value);
                     }
                 }
             }
         }
-        if let VideoItemContent::Paint(paint) = &mut self.content {
-            for texture in paint
-                .palette
-                .iter_mut()
-                .filter_map(|entry| entry.texture.as_mut())
-            {
-                visit(&mut texture.image_path);
+    };
+}
+
+macro_rules! visit_video_assets_body {
+    ($self:expr, $visit:expr, $values:ident, $iter:ident, $as_ref:ident $(, $m:ident)?) => {
+        if $self.uses_file_asset() {
+            ($visit)(&$($m)? $self.file);
+        }
+        visit_generation_assets!($self.video_generation, $visit, $values $(, $m)?);
+        if let VideoItemContent::Paint(paint) = &$($m)? $self.content {
+            for texture in paint.palette.$iter().filter_map(|e| e.texture.$as_ref()) {
+                ($visit)(&$($m)? texture.image_path);
             }
         }
-        if let VideoItemContent::Obj(scene) = &mut self.content
-            && let Some(environment) = &mut scene.environment.file
+        if let VideoItemContent::Obj(scene) = &$($m)? $self.content
+            && let Some(environment) = &$($m)? scene.environment.file
         {
-            visit(environment);
+            ($visit)(environment);
         }
-        for modifier in &mut self.modifiers {
-            let ModifierEffect::Scene3d(effect) = &mut modifier.effect else {
-                continue;
-            };
-            let shrimply_visual_modifiers::scene_3d::Scene3dModifierEffect::Object(object) =
-                &mut **effect
-            else {
-                continue;
-            };
-            if let Some(file) = &mut object.file {
-                visit(file);
+        for modifier in &$($m)? $self.modifiers {
+            if let ModifierEffect::Scene3d(effect) = &$($m)? modifier.effect
+                && let shrimply_visual_modifiers::scene_3d::Scene3dModifierEffect::Object(object) =
+                    &$($m)? **effect
+                && let Some(file) = &$($m)? object.file
+            {
+                ($visit)(file);
             }
         }
+    };
+}
+
+macro_rules! visit_audio_assets_body {
+    ($self:expr, $visit:expr, $values:ident $(, $m:ident)?) => {
+        if $self.uses_file_asset() {
+            ($visit)(&$($m)? $self.file);
+        }
+        visit_generation_assets!($self.audio_generation, $visit, $values $(, $m)?);
+        if let AudioSource::Tts(settings) = &$($m)? $self.source {
+            for value in settings.inputs.$values() {
+                if let shrimply_tts::TtsValue::Audio { value } = value {
+                    ($visit)(value);
+                }
+            }
+        }
+    };
+}
+
+impl VideoItem {
+    fn visit_assets<'a>(&'a self, visit: &mut impl FnMut(&'a Asset)) {
+        visit_video_assets_body!(self, visit, values, iter, as_ref);
+    }
+
+    pub(super) fn visit_assets_mut(&mut self, visit: &mut dyn FnMut(&mut Asset)) {
+        visit_video_assets_body!(self, visit, values_mut, iter_mut, as_mut, mut);
     }
 }
 
 impl AudioItem {
-    pub(super) fn visit_assets_mut(&mut self, visit: &mut dyn FnMut(&mut Asset)) {
-        if self.uses_file_asset() {
-            visit(&mut self.file);
-        }
-        if let AudioSource::Tts(settings) = &mut self.source {
-            for value in settings.inputs.values_mut() {
-                if let shrimply_tts::TtsValue::Audio { value } = value {
-                    visit(value);
-                }
-            }
-        }
+    fn visit_assets<'a>(&'a self, visit: &mut impl FnMut(&'a Asset)) {
+        visit_audio_assets_body!(self, visit, values);
     }
+
+    pub(super) fn visit_assets_mut(&mut self, visit: &mut dyn FnMut(&mut Asset)) {
+        visit_audio_assets_body!(self, visit, values_mut, mut);
+    }
+}
+
+fn validate_sequence_tracks<T: SequenceTrack>(
+    tracks: &[T],
+    time_label: &str,
+    mut validate_item: impl FnMut(usize, usize, &T::Item) -> Result<(), String>,
+    validate_transition: impl Fn(&T::Item) -> Result<(), String>,
+) -> Result<(), String> {
+    for (track_index, track) in tracks.iter().enumerate() {
+        for (item_index, item) in track.items().iter().enumerate() {
+            validate_item(track_index, item_index, item)?;
+        }
+        validate_track_times(time_label, track_index, track.items())?;
+        validate_clip_transitions::<T>(track_index, track.items(), &validate_transition)?;
+    }
+    Ok(())
+}
+
+fn validate_video_tracks(tracks: &[VisualTrack], folded: Option<Uuid>) -> Result<(), String> {
+    validate_sequence_tracks(
+        tracks,
+        if folded.is_some() {
+            "folded visual"
+        } else {
+            "visual"
+        },
+        |track_index, item_index, item| {
+            item.modifier_output_kind().map_err(|error| match folded {
+                Some(seq_id) => format!(
+                    "invalid modifier chain in folded sequence {seq_id} visual track {}, item {}: {error}",
+                    track_index + 1, item_index + 1,
+                ),
+                None => format!(
+                    "invalid modifier chain at visual track {}, item {}: {error}",
+                    track_index + 1, item_index + 1,
+                ),
+            })?;
+            let wrap = |what: &str, error: String| match folded {
+                Some(_) => error,
+                None => format!(
+                    "invalid {what} at visual track {}, item {}: {error}",
+                    track_index + 1,
+                    item_index + 1,
+                ),
+            };
+            validate_visual_alpha_masks(item).map_err(|e| wrap("alpha mask", e))?;
+            validate_visual_transitions(item).map_err(|e| wrap("transition", e))?;
+            paint::validate_item(item).map_err(|e| wrap("paint", e))
+        },
+        |item| {
+            validate_visual_clip_transition_config(
+                item.transitions
+                    .to_next
+                    .as_ref()
+                    .expect("validated transition"),
+            )
+        },
+    )
+}
+
+fn validate_audio_tracks(tracks: &[AudioTrack], folded: bool) -> Result<(), String> {
+    validate_sequence_tracks(
+        tracks,
+        if folded { "folded audio" } else { "audio" },
+        |track_index, item_index, item| {
+            validate_transition_durations(
+                item.end.saturating_sub(item.start),
+                item.transitions.intro.as_ref().map(|v| v.duration),
+                item.transitions.outro.as_ref().map(|v| v.duration),
+            )
+            .map_err(|error| {
+                if folded {
+                    error
+                } else {
+                    format!(
+                        "invalid transition at audio track {}, item {}: {error}",
+                        track_index + 1,
+                        item_index + 1
+                    )
+                }
+            })
+        },
+        |_| Ok(()),
+    )
+}
+
+fn regenerate_property_ids<T: VisitTimelines + Clone>(item: &mut T) {
+    let mut seen = HashSet::new();
+    item.clone().ensure_ids(&mut seen);
+    item.ensure_ids(&mut seen);
+}
+
+macro_rules! check {
+    ($cond:expr, $msg:expr) => {
+        if !($cond) {
+            return Err($msg.into());
+        }
+    };
+}
+
+fn in_unit_vec2(v: Vec2) -> bool {
+    v.is_finite() && (0.0..=1.0).contains(&v.x) && (0.0..=1.0).contains(&v.y)
 }
 
 pub fn validate_visual_transitions(item: &VisualItem) -> Result<(), String> {
     validate_transition_durations(
         item.end.saturating_sub(item.start),
-        item.transitions.intro.as_ref().map(|value| value.duration),
-        item.transitions.outro.as_ref().map(|value| value.duration),
+        item.transitions.intro.as_ref().map(|v| v.duration),
+        item.transitions.outro.as_ref().map(|v| v.duration),
     )?;
-    if matches!(
-        item.content,
-        VisualSource::Obj(_) | VisualSource::Gaussian(_)
-    ) && (item.transitions.intro.is_some() || item.transitions.outro.is_some())
-    {
-        return Err("2D visual transitions are not supported for 3D scene items".into());
-    }
-    for (side, transition) in [
+    check!(
+        !matches!(
+            item.content,
+            VisualSource::Obj(_) | VisualSource::Gaussian(_)
+        ) || (item.transitions.intro.is_none() && item.transitions.outro.is_none()),
+        "2D visual transitions are not supported for 3D scene items"
+    );
+    for (side, t) in [
         (TransitionSide::Intro, item.transitions.intro.as_ref()),
         (TransitionSide::Outro, item.transitions.outro.as_ref()),
     ]
     .into_iter()
-    .filter_map(|(side, transition)| transition.map(|transition| (side, transition)))
+    .filter_map(|(s, t)| t.map(|t| (s, t)))
     {
-        if !transition.slide_rotation_degrees.is_finite()
-            || !transition.slide_distance.is_finite()
-            || transition.slide_distance < 0.0
-        {
-            return Err("slide parameters must be finite and distance must be nonnegative".into());
-        }
-        if !transition.effect_amount.is_finite()
-            || !transition.effect_detail.is_finite()
-            || !transition.effect_angle_degrees.is_finite()
-            || !transition.effect_softness.is_finite()
-            || transition.effect_amount < 0.0
-            || transition.effect_detail < 0.0
-            || transition.effect_softness < 0.0
-        {
-            return Err("transition effect parameters must be finite and nonnegative".into());
-        }
-        if !(0.0..=1.0).contains(&transition.circle_direction_strength)
-            || !(0.0..=1.0).contains(&transition.circle_growth_feather)
-        {
-            return Err(
-                "circle direction strength and growth feather must be between 0 and 1".into(),
-            );
-        }
-        if !transition.iris_center.is_finite()
-            || !(0.0..=1.0).contains(&transition.iris_center.x)
-            || !(0.0..=1.0).contains(&transition.iris_center.y)
-        {
-            return Err("iris center must be between 0 and 1".into());
-        }
-        if !transition.drawing_stroke_overlap.is_finite()
-            || !(-1.0..=1.0).contains(&transition.drawing_stroke_overlap)
-            || !transition.drawing_stroke_length_weight.is_finite()
-            || !(0.0..=1.0).contains(&transition.drawing_stroke_length_weight)
-        {
-            return Err(
-                "drawing transition overlap must be between -1 and 1 and length weight must be between 0 and 1"
-                    .into(),
-            );
-        }
-        if transition.effect_evolve_seed && transition.effect_seed_frequency == 0 {
-            return Err(
-                "transition seed frequency must be positive when evolution is enabled".into(),
-            );
-        }
-        if matches!(
-            (side, transition.kind),
-            (TransitionSide::Intro, VisualTransitionKind::Diffusion)
-                | (
-                    TransitionSide::Outro,
-                    VisualTransitionKind::ReverseDiffusion
-                )
-        ) {
-            return Err("Diffusion is only supported for outros and Reverse Diffusion is only supported for intros".into());
-        }
-        if matches!(transition.kind, VisualTransitionKind::Morph)
-            && !matches!(item.content, VisualSource::Text(_))
-        {
-            return Err("Morph transitions are only supported for text".into());
-        }
-        if transition.kind == VisualTransitionKind::Drawing
-            && !matches!(item.content, VisualSource::Paint(_))
-        {
-            return Err("Drawing transitions are only supported for paint items".into());
-        }
-        if matches!(
-            transition.kind,
-            VisualTransitionKind::Write
-                | VisualTransitionKind::Create
-                | VisualTransitionKind::FacetAssembly
-                | VisualTransitionKind::Coalesce
-                | VisualTransitionKind::ContourCurrent
-                | VisualTransitionKind::SoftRefraction
-                | VisualTransitionKind::MorphologicalResolve
-                | VisualTransitionKind::LivingFill
-                | VisualTransitionKind::Diffusion
-                | VisualTransitionKind::ReverseDiffusion
-        ) && !item.supports_vector_transitions()
-        {
-            return Err("Vector transitions are only supported for SVGs, text, and shapes".into());
-        }
+        check!(
+            t.slide_rotation_degrees.is_finite()
+                && t.slide_distance.is_finite()
+                && t.slide_distance >= 0.0,
+            "slide parameters must be finite and distance must be nonnegative"
+        );
+        check!(
+            [
+                t.effect_amount,
+                t.effect_detail,
+                t.effect_angle_degrees,
+                t.effect_softness
+            ]
+            .into_iter()
+            .all(f32::is_finite)
+                && t.effect_amount >= 0.0
+                && t.effect_detail >= 0.0
+                && t.effect_softness >= 0.0,
+            "transition effect parameters must be finite and nonnegative"
+        );
+        check!(
+            (0.01..=0.99).contains(&t.grid_midpoint_radius),
+            "grid midpoint radius must be between 1% and 99%"
+        );
+        check!(
+            (0.0..=1.0).contains(&t.grid_direction_strength)
+                && (0.0..=1.0).contains(&t.grid_growth_feather),
+            "grid direction strength and growth feather must be between 0 and 1"
+        );
+        check!(
+            in_unit_vec2(t.iris_center),
+            "iris center must be between 0 and 1"
+        );
+        check!(
+            (-1.0..=1.0).contains(&t.drawing_stroke_overlap)
+                && (0.0..=1.0).contains(&t.drawing_stroke_length_weight),
+            "drawing transition overlap must be between -1 and 1 and length weight must be between 0 and 1"
+        );
+        check!(
+            !t.effect_evolve_seed || t.effect_seed_frequency != 0,
+            "transition seed frequency must be positive when evolution is enabled"
+        );
+        check!(
+            !matches!(
+                (side, t.kind),
+                (TransitionSide::Intro, VisualTransitionKind::Diffusion)
+                    | (
+                        TransitionSide::Outro,
+                        VisualTransitionKind::ReverseDiffusion
+                    )
+            ),
+            "Diffusion is only supported for outros and Reverse Diffusion is only supported for intros"
+        );
+        check!(
+            t.kind != VisualTransitionKind::Morph || matches!(item.content, VisualSource::Text(_)),
+            "Morph transitions are only supported for text"
+        );
+        check!(
+            t.kind != VisualTransitionKind::Drawing
+                || matches!(item.content, VisualSource::Paint(_)),
+            "Drawing transitions are only supported for paint items"
+        );
+        check!(
+            !matches!(
+                t.kind,
+                VisualTransitionKind::Write
+                    | VisualTransitionKind::Create
+                    | VisualTransitionKind::FacetAssembly
+                    | VisualTransitionKind::Coalesce
+                    | VisualTransitionKind::ContourCurrent
+                    | VisualTransitionKind::SoftRefraction
+                    | VisualTransitionKind::MorphologicalResolve
+                    | VisualTransitionKind::LivingFill
+                    | VisualTransitionKind::Diffusion
+                    | VisualTransitionKind::ReverseDiffusion
+            ) || item.supports_vector_transitions(),
+            "Vector transitions are only supported for SVGs, text, and shapes"
+        );
     }
     Ok(())
 }
@@ -1031,38 +1040,39 @@ fn validate_transition_durations(
     intro: Option<Time>,
     outro: Option<Time>,
 ) -> Result<(), String> {
-    if intro.is_some_and(|duration| duration < Time::ZERO)
-        || outro.is_some_and(|duration| duration < Time::ZERO)
-    {
+    if intro.is_some_and(|d| d < Time::ZERO) || outro.is_some_and(|d| d < Time::ZERO) {
         return Err("transition duration must be nonnegative".into());
     }
-    let intro = intro.unwrap_or(Time::ZERO);
-    let outro = outro.unwrap_or(Time::ZERO);
-    if intro.saturating_add(outro) > item_duration {
+    if intro
+        .unwrap_or(Time::ZERO)
+        .saturating_add(outro.unwrap_or(Time::ZERO))
+        > item_duration
+    {
         return Err("intro and outro durations overlap".into());
     }
     Ok(())
 }
 
-fn validate_track_times(
+fn validate_track_times<I: TimelineItem>(
     kind: &str,
     track_index: usize,
-    items: impl Iterator<Item = (Time, Time)>,
+    items: &[I],
 ) -> Result<(), String> {
     let mut previous_end = None;
-    for (item_index, (start, end)) in items.enumerate() {
+    for (item_index, item) in items.iter().enumerate() {
+        let (start, end) = (item.start(), item.end());
         if start >= end {
             return Err(format!(
                 "{kind} track {}, item {} has a non-positive duration",
                 track_index + 1,
-                item_index + 1,
+                item_index + 1
             ));
         }
-        if previous_end.is_some_and(|previous_end| previous_end > start) {
+        if previous_end.is_some_and(|prev| prev > start) {
             return Err(format!(
                 "{kind} track {}, item {} overlaps the preceding item",
                 track_index + 1,
-                item_index + 1,
+                item_index + 1
             ));
         }
         previous_end = Some(end);
@@ -1077,8 +1087,7 @@ fn repair_frame_aligned_times(
     fps: Fraction,
     frame_step: Time,
 ) -> bool {
-    let original_start = *start;
-    let original_end = *end;
+    let (original_start, original_end) = (*start, *end);
     let duration_frames = original_end
         .saturating_sub(original_start)
         .as_frame_ceil(fps)
@@ -1086,8 +1095,8 @@ fn repair_frame_aligned_times(
     let duration = panko_core::time_from_frame(duration_frames, fps)
         .expect("validated project duration must fit the frame grid");
     *start = original_start.snapped(frame_step);
-    if let Some(previous_end) = previous_end {
-        *start = (*start).max(*previous_end);
+    if let Some(prev) = previous_end {
+        *start = (*start).max(*prev);
     }
     *end = original_end
         .snapped(frame_step)
@@ -1097,427 +1106,158 @@ fn repair_frame_aligned_times(
 }
 
 fn validate_project_frame_alignment(project: &Project) -> Result<(), String> {
-    let frame_step = project.frame_step();
-    for (track_index, track) in project.comment_tracks.iter().enumerate() {
-        for (item_index, item) in track.items.iter().enumerate() {
-            validate_frame_aligned_times(
-                "comment",
-                track_index,
-                item_index,
-                item.start,
-                item.end,
-                frame_step,
-            )?;
-        }
-    }
-    for (track_index, track) in project.caption_tracks.iter().enumerate() {
-        for (item_index, item) in track.items.iter().enumerate() {
-            validate_frame_aligned_times(
-                "caption",
-                track_index,
-                item_index,
-                item.start,
-                item.end,
-                frame_step,
-            )?;
-        }
-    }
-
-    for (track_index, track) in project
-        .video_tracks
-        .iter()
-        .chain(
-            project
-                .folded_sequences
-                .iter()
-                .flat_map(|sequence| &sequence.video_tracks),
-        )
-        .enumerate()
-    {
-        for (item_index, item) in track.items.iter().enumerate() {
-            validate_frame_aligned_times(
-                "visual",
-                track_index,
-                item_index,
-                item.start,
-                item.end,
-                frame_step,
-            )?;
-        }
-    }
-    for (track_index, track) in project
-        .audio_tracks
-        .iter()
-        .chain(
-            project
-                .folded_sequences
-                .iter()
-                .flat_map(|sequence| &sequence.audio_tracks),
-        )
-        .enumerate()
-    {
-        for (item_index, item) in track.items.iter().enumerate() {
-            validate_frame_aligned_times(
-                "audio",
-                track_index,
-                item_index,
-                item.start,
-                item.end,
-                frame_step,
-            )?;
-        }
-    }
-    Ok(())
+    let step = project.frame_step();
+    validate_tracks_frame_alignment(project.all_comment_tracks(), step)?;
+    validate_tracks_frame_alignment(project.caption_tracks.iter(), step)?;
+    validate_tracks_frame_alignment(project.all_tracks::<VisualTrack>(), step)?;
+    validate_tracks_frame_alignment(project.all_tracks::<AudioTrack>(), step)
 }
 
-fn validate_frame_aligned_times(
-    kind: &str,
-    track_index: usize,
-    item_index: usize,
-    start: Time,
-    end: Time,
-    frame_step: Time,
-) -> Result<(), String> {
-    if start != start.snapped(frame_step) || end != end.snapped(frame_step) {
-        return Err(format!(
-            "{kind} track {}, item {} is not aligned to the project frame grid",
-            track_index + 1,
-            item_index + 1,
-        ));
-    }
-    Ok(())
-}
-
-fn validate_visual_clip_transitions(
-    track_index: usize,
-    items: &[VisualItem],
-) -> Result<(), String> {
-    for (item_index, pair) in items.windows(2).enumerate() {
-        let outgoing = &pair[0];
-        let incoming = &pair[1];
-        let Some(transition) = outgoing.transitions.to_next.as_ref() else {
-            continue;
-        };
-        validate_clip_transition(
-            "visual",
-            track_index,
-            item_index,
-            outgoing.start,
-            outgoing.end,
-            outgoing
-                .transitions
-                .intro
-                .as_ref()
-                .map(|value| value.duration),
-            outgoing.transitions.outro.is_some(),
-            incoming.id,
-            incoming.start,
-            incoming.end,
-            incoming.transitions.intro.is_some(),
-            incoming
-                .transitions
-                .outro
-                .as_ref()
-                .map(|value| value.duration),
-            transition.target_item_id,
-            transition.duration,
-        )?;
-        validate_visual_clip_transition_config(transition)?;
-    }
-    if items
-        .last()
-        .is_some_and(|item| item.transitions.to_next.is_some())
-    {
-        return Err(format!(
-            "visual track {}, last item has a transition to a missing next item",
-            track_index + 1
-        ));
-    }
-    Ok(())
-}
-
-fn validate_visual_clip_transition_config(transition: &VisualClipTransition) -> Result<(), String> {
-    if matches!(
-        transition.kind,
-        VisualClipTransitionKind::Wipe
-            | VisualClipTransitionKind::ClockWipe
-            | VisualClipTransitionKind::Slide
-            | VisualClipTransitionKind::Push
-    ) && !transition.direction_degrees.is_finite()
-    {
-        return Err("visual clip transition direction must be finite".into());
-    }
-    let maximum_softness = match transition.kind {
-        VisualClipTransitionKind::ClockWipe => Some(MAX_VISUAL_CLIP_TRANSITION_CLOCK_SOFTNESS),
-        VisualClipTransitionKind::Wipe | VisualClipTransitionKind::Iris => {
-            Some(MAX_VISUAL_CLIP_TRANSITION_SOFTNESS)
+fn validate_visual_clip_transition_config(t: &VisualClipTransition) -> Result<(), String> {
+    use VisualClipTransitionKind as K;
+    check!(
+        !matches!(t.kind, K::Wipe | K::ClockWipe | K::Slide | K::Push)
+            || t.direction_degrees.is_finite(),
+        "visual clip transition direction must be finite"
+    );
+    check!(
+        t.incoming.is_none() || t.kind.is_motion(),
+        "only motion transitions can have independent incoming settings"
+    );
+    if t.kind.is_motion() {
+        for motion in [Some(t.motion()), t.incoming].into_iter().flatten() {
+            check!(
+                motion.kind.is_motion()
+                    && motion.direction_degrees.is_finite()
+                    && (!matches!(motion.kind, K::WhipPan | K::BouncePush)
+                        || [0.0, 180.0, 90.0, -90.0].contains(&motion.direction_degrees))
+                    && (0.0..=1.0).contains(&motion.strength),
+                "invalid clip transition motion settings"
+            );
         }
+    }
+    let max_softness = match t.kind {
+        K::ClockWipe => Some(MAX_VISUAL_CLIP_TRANSITION_CLOCK_SOFTNESS),
+        K::Wipe | K::Iris => Some(MAX_VISUAL_CLIP_TRANSITION_SOFTNESS),
         _ => None,
     };
-    if maximum_softness.is_some_and(|maximum| {
-        !transition.softness.is_finite() || !(0.0..=maximum).contains(&transition.softness)
-    }) {
-        return Err("visual clip transition softness is out of range".into());
-    }
-    if matches!(
-        transition.kind,
-        VisualClipTransitionKind::Iris
-            | VisualClipTransitionKind::ClockWipe
-            | VisualClipTransitionKind::Zoom
-    ) && (!transition.center.is_finite()
-        || !(0.0..=1.0).contains(&transition.center.x)
-        || !(0.0..=1.0).contains(&transition.center.y))
-    {
-        return Err("visual clip transition center must be between 0 and 1".into());
-    }
-    if transition.kind == VisualClipTransitionKind::FadeThroughColor
-        && transition.fade_color.a != u8::MAX
-    {
-        return Err("fade-through color must be opaque".into());
-    }
-    if transition.kind == VisualClipTransitionKind::Dissolve
-        && !(1..=MAX_VISUAL_CLIP_TRANSITION_DISSOLVE_GRAIN_SIZE)
-            .contains(&transition.dissolve_grain_size)
-    {
-        return Err("visual clip transition grain size is out of range".into());
-    }
-    if transition.kind == VisualClipTransitionKind::Zoom
-        && (!transition.zoom_start_scale.is_finite()
-            || !(0.0..=MAX_VISUAL_CLIP_TRANSITION_ZOOM_SCALE)
-                .contains(&transition.zoom_start_scale))
-    {
-        return Err("visual clip transition zoom scale is out of range".into());
-    }
+    check!(
+        !max_softness.is_some_and(|max| !(0.0..=max).contains(&t.softness)),
+        "visual clip transition softness is out of range"
+    );
+    check!(
+        !(t.kind.is_motion() || matches!(t.kind, K::Iris | K::ClockWipe | K::Zoom))
+            || in_unit_vec2(t.center),
+        "visual clip transition center must be between 0 and 1"
+    );
+    check!(
+        t.kind != K::FadeThroughColor || t.fade_color.a == u8::MAX,
+        "fade-through color must be opaque"
+    );
+    check!(
+        t.kind != K::Dissolve
+            || (1..=MAX_VISUAL_CLIP_TRANSITION_DISSOLVE_GRAIN_SIZE)
+                .contains(&t.dissolve_grain_size),
+        "visual clip transition grain size is out of range"
+    );
+    check!(
+        t.kind != K::Zoom
+            || (0.0..=MAX_VISUAL_CLIP_TRANSITION_ZOOM_SCALE).contains(&t.zoom_start_scale),
+        "visual clip transition zoom scale is out of range"
+    );
     Ok(())
 }
 
-fn normalize_visual_clip_transitions(items: &mut [VisualItem]) {
-    for index in 0..items.len() {
-        let valid = items[index]
-            .transitions
-            .to_next
-            .as_ref()
-            .zip(items.get(index + 1))
-            .filter(|(transition, incoming)| {
-                transition.target_item_id == incoming.id
-                    && items[index].end == incoming.start
-                    && items[index].transitions.outro.is_none()
-                    && incoming.transitions.intro.is_none()
-            })
-            .map(|(_, incoming)| {
-                panko_media::maximum_clip_transition_duration(
-                    items[index].end.saturating_sub(items[index].start),
-                    incoming.end.saturating_sub(incoming.start),
-                    items[index]
-                        .transitions
-                        .intro
-                        .as_ref()
-                        .map(|transition| transition.duration),
-                    incoming
-                        .transitions
-                        .outro
-                        .as_ref()
-                        .map(|transition| transition.duration),
-                )
-            });
-        match valid {
-            Some(maximum) => {
-                let transition = items[index]
-                    .transitions
-                    .to_next
-                    .as_mut()
-                    .expect("validated transition");
-                transition.duration = transition.duration.min(maximum);
-                if transition.duration <= Time::ZERO {
-                    items[index].transitions.to_next = None;
-                }
-            }
-            None => {
-                items[index].transitions.to_next = None;
-            }
-        }
-    }
-}
-
-fn normalize_audio_clip_transitions(items: &mut [AudioItem]) {
-    for index in 0..items.len() {
-        let valid = items[index]
-            .transitions
-            .to_next
-            .as_ref()
-            .zip(items.get(index + 1))
-            .filter(|(transition, incoming)| {
-                transition.target_item_id == incoming.id
-                    && items[index].end == incoming.start
-                    && items[index].transitions.outro.is_none()
-                    && incoming.transitions.intro.is_none()
-            })
-            .map(|(_, incoming)| {
-                panko_media::maximum_clip_transition_duration(
-                    items[index].end.saturating_sub(items[index].start),
-                    incoming.end.saturating_sub(incoming.start),
-                    items[index]
-                        .transitions
-                        .intro
-                        .as_ref()
-                        .map(|transition| transition.duration),
-                    incoming
-                        .transitions
-                        .outro
-                        .as_ref()
-                        .map(|transition| transition.duration),
-                )
-            });
-        match valid {
-            Some(maximum) => {
-                let transition = items[index]
-                    .transitions
-                    .to_next
-                    .as_mut()
-                    .expect("validated transition");
-                transition.duration = transition.duration.min(maximum);
-                if transition.duration <= Time::ZERO {
-                    items[index].transitions.to_next = None;
-                }
-            }
-            None => {
-                items[index].transitions.to_next = None;
-            }
-        }
-    }
-}
-
-fn validate_audio_clip_transitions(track_index: usize, items: &[AudioItem]) -> Result<(), String> {
-    for (item_index, pair) in items.windows(2).enumerate() {
-        let outgoing = &pair[0];
-        let incoming = &pair[1];
-        let Some(transition) = outgoing.transitions.to_next.as_ref() else {
+fn normalize_clip_transitions<T: SequenceTrack>(track: &mut T) {
+    for index in 0..track.items().len() {
+        let outgoing = &track.items()[index];
+        let out_info = T::clip_transition_info(outgoing);
+        let Some((target_id, duration)) = out_info.to_next else {
             continue;
         };
-        validate_clip_transition(
-            "audio",
-            track_index,
-            item_index,
-            outgoing.start,
-            outgoing.end,
-            outgoing
-                .transitions
-                .intro
-                .as_ref()
-                .map(|value| value.duration),
-            outgoing.transitions.outro.is_some(),
-            incoming.id,
-            incoming.start,
-            incoming.end,
-            incoming.transitions.intro.is_some(),
-            incoming
-                .transitions
+        let maximum = track.items().get(index + 1).and_then(|incoming| {
+            let in_info = T::clip_transition_info(incoming);
+            (target_id == incoming.id()
+                && outgoing.end() == incoming.start()
+                && out_info.outro.is_none()
+                && in_info.intro.is_none())
+            .then(|| {
+                panko_media::maximum_clip_transition_duration(
+                    outgoing.end().saturating_sub(outgoing.start()),
+                    incoming.end().saturating_sub(incoming.start()),
+                    out_info.intro,
+                    in_info.outro,
+                )
+            })
+        });
+        let normalized = duration.min(maximum.unwrap_or(Time::ZERO));
+        if normalized <= Time::ZERO {
+            T::clear_to_next(&mut track.items_mut()[index]);
+        } else if normalized < duration {
+            T::set_to_next_duration(&mut track.items_mut()[index], normalized);
+        }
+    }
+}
+
+fn validate_clip_transitions<T: SequenceTrack>(
+    track_index: usize,
+    items: &[T::Item],
+    validate_extra: &impl Fn(&T::Item) -> Result<(), String>,
+) -> Result<(), String> {
+    let two = Fraction::from(2_u8);
+    for (item_index, pair) in items.windows(2).enumerate() {
+        let (outgoing, incoming) = (&pair[0], &pair[1]);
+        let out_info = T::clip_transition_info(outgoing);
+        let Some((target_item_id, duration)) = out_info.to_next else {
+            continue;
+        };
+        let in_info = T::clip_transition_info(incoming);
+        let label = format!(
+            "{} track {}, item {}",
+            T::KIND_NAME,
+            track_index + 1,
+            item_index + 1
+        );
+        if target_item_id != incoming.id() || outgoing.end() != incoming.start() {
+            return Err(format!("{label} has a transition to a non-adjacent item"));
+        }
+        if out_info.outro.is_some() || in_info.intro.is_some() {
+            return Err(format!(
+                "{label} has an edit-point transition overlapping an outro or intro"
+            ));
+        }
+        if duration <= Time::ZERO {
+            return Err(format!("{label} has a non-positive edit-point transition"));
+        }
+        let out_dur = outgoing.end().saturating_sub(outgoing.start());
+        let in_dur = incoming.end().saturating_sub(incoming.start());
+        if duration.seconds * two > out_dur.min(in_dur).seconds {
+            return Err(format!(
+                "{label} edit-point transition exceeds half the shorter item"
+            ));
+        }
+        if out_info
+            .intro
+            .is_some_and(|i| i.seconds * two + duration.seconds > out_dur.seconds * two)
+            || in_info
                 .outro
-                .as_ref()
-                .map(|value| value.duration),
-            transition.target_item_id,
-            transition.duration,
-        )?;
+                .is_some_and(|o| o.seconds * two + duration.seconds > in_dur.seconds * two)
+        {
+            return Err(format!(
+                "{label} edit-point transition overlaps another transition"
+            ));
+        }
+        validate_extra(outgoing)?;
     }
     if items
         .last()
-        .is_some_and(|item| item.transitions.to_next.is_some())
+        .is_some_and(|item| T::clip_transition_info(item).to_next.is_some())
     {
         return Err(format!(
-            "audio track {}, last item has a transition to a missing next item",
+            "{} track {}, last item has a transition to a missing next item",
+            T::KIND_NAME,
             track_index + 1
         ));
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_clip_transition(
-    kind: &str,
-    track_index: usize,
-    item_index: usize,
-    outgoing_start: Time,
-    outgoing_end: Time,
-    outgoing_intro: Option<Time>,
-    outgoing_outro: bool,
-    incoming_id: Uuid,
-    incoming_start: Time,
-    incoming_end: Time,
-    incoming_intro: bool,
-    incoming_outro: Option<Time>,
-    target_item_id: Uuid,
-    duration: Time,
-) -> Result<(), String> {
-    let label = format!("{kind} track {}, item {}", track_index + 1, item_index + 1);
-    if target_item_id != incoming_id || outgoing_end != incoming_start {
-        return Err(format!("{label} has a transition to a non-adjacent item"));
-    }
-    if outgoing_outro || incoming_intro {
-        return Err(format!(
-            "{label} has an edit-point transition overlapping an outro or intro"
-        ));
-    }
-    if duration <= Time::ZERO {
-        return Err(format!("{label} has a non-positive edit-point transition"));
-    }
-    let outgoing_duration = outgoing_end.saturating_sub(outgoing_start);
-    let incoming_duration = incoming_end.saturating_sub(incoming_start);
-    let shortest = outgoing_duration.min(incoming_duration);
-    if duration.seconds * Fraction::from(2_u8) > shortest.seconds {
-        return Err(format!(
-            "{label} edit-point transition exceeds half the shorter item"
-        ));
-    }
-    let doubled_outgoing = outgoing_duration.seconds * Fraction::from(2_u8);
-    let doubled_incoming = incoming_duration.seconds * Fraction::from(2_u8);
-    if outgoing_intro.is_some_and(|intro| {
-        intro.seconds * Fraction::from(2_u8) + duration.seconds > doubled_outgoing
-    }) || incoming_outro.is_some_and(|outro| {
-        outro.seconds * Fraction::from(2_u8) + duration.seconds > doubled_incoming
-    }) {
-        return Err(format!(
-            "{label} edit-point transition overlaps another transition"
-        ));
-    }
-    Ok(())
-}
-
-fn validate_folded_sequence(sequence: &FoldedSequence) -> Result<(), String> {
-    for (track_index, track) in sequence.video_tracks.iter().enumerate() {
-        for (item_index, item) in track.items.iter().enumerate() {
-            item.modifier_output_kind().map_err(|error| {
-                format!(
-                    "invalid modifier chain in folded sequence {} visual track {}, item {}: {error}",
-                    sequence.id,
-                    track_index + 1,
-                    item_index + 1
-                )
-            })?;
-            validate_visual_alpha_masks(item)?;
-            validate_visual_transitions(item)?;
-            paint::validate_item(item)?;
-        }
-        validate_track_times(
-            "folded visual",
-            track_index,
-            track.items.iter().map(|item| (item.start, item.end)),
-        )?;
-        validate_visual_clip_transitions(track_index, &track.items)?;
-    }
-    for (track_index, track) in sequence.audio_tracks.iter().enumerate() {
-        for item in &track.items {
-            validate_transition_durations(
-                item.end.saturating_sub(item.start),
-                item.transitions.intro.as_ref().map(|value| value.duration),
-                item.transitions.outro.as_ref().map(|value| value.duration),
-            )?;
-        }
-        validate_track_times(
-            "folded audio",
-            track_index,
-            track.items.iter().map(|item| (item.start, item.end)),
-        )?;
-        validate_audio_clip_transitions(track_index, &track.items)?;
     }
     Ok(())
 }
@@ -1536,15 +1276,11 @@ fn validate_visual_alpha_masks(item: &VideoItem) -> Result<(), String> {
     }
     if let Some(mask) = &item.compositing.alpha_mask {
         validate_visual_alpha_mask(mask)?;
-    }
-    if item
-        .compositing
-        .alpha_mask
-        .as_ref()
-        .is_some_and(|mask| mask.enabled)
-        && item.modifier_output_kind()? != shrimply_visual_modifiers::VisualKind::Raster
-    {
-        return Err("enabled compositing alpha mask requires raster output".to_string());
+        if mask.enabled
+            && item.modifier_output_kind()? != shrimply_visual_modifiers::VisualKind::Raster
+        {
+            return Err("enabled compositing alpha mask requires raster output".to_string());
+        }
     }
     Ok(())
 }
@@ -1588,60 +1324,25 @@ fn validate_sequence_references(project: &Project) -> Result<(), String> {
             return Err(format!("missing folded sequence {}", reference.sequence_id));
         }
     }
-    let mut visiting = Vec::new();
-    let mut visited = HashSet::new();
+    let (mut visiting, mut visited) = (Vec::new(), HashSet::new());
     for sequence in &project.folded_sequences {
         visit(project, sequence.id, &mut visiting, &mut visited)?;
     }
     Ok(())
 }
 
-fn sequence_references<'a>(
+pub(super) fn sequence_references<'a>(
     video_tracks: &'a [VisualTrack],
     audio_tracks: &'a [AudioTrack],
 ) -> impl Iterator<Item = SequenceReference> + 'a {
     video_tracks
         .iter()
         .flat_map(|track| &track.items)
-        .filter_map(|item| match &item.content {
-            VisualSource::FoldedSequence(reference) => Some(*reference),
-            _ => None,
-        })
+        .filter_map(VisualTrack::sequence_reference)
         .chain(
             audio_tracks
                 .iter()
                 .flat_map(|track| &track.items)
-                .filter_map(|item| match &item.source {
-                    AudioSource::FoldedSequence(reference) => Some(*reference),
-                    AudioSource::Media
-                    | AudioSource::Tts(_)
-                    | AudioSource::Generator(_)
-                    | AudioSource::Live(_) => None,
-                }),
-        )
-}
-
-fn sequence_reference_items<'a>(
-    video_tracks: &'a [VisualTrack],
-    audio_tracks: &'a [AudioTrack],
-) -> impl Iterator<Item = (Uuid, SequenceReference)> + 'a {
-    video_tracks
-        .iter()
-        .flat_map(|track| &track.items)
-        .filter_map(|item| match &item.content {
-            VisualSource::FoldedSequence(reference) => Some((item.id, *reference)),
-            _ => None,
-        })
-        .chain(
-            audio_tracks
-                .iter()
-                .flat_map(|track| &track.items)
-                .filter_map(|item| match &item.source {
-                    AudioSource::FoldedSequence(reference) => Some((item.id, *reference)),
-                    AudioSource::Media
-                    | AudioSource::Tts(_)
-                    | AudioSource::Generator(_)
-                    | AudioSource::Live(_) => None,
-                }),
+                .filter_map(AudioTrack::sequence_reference),
         )
 }

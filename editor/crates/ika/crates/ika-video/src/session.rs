@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::backend::DecoderBackend;
-use crate::math::{frame_time, source_time_to_stream_timestamp};
+use crate::math::{
+    frame_time, rational_to_fraction, source_time_to_stream_timestamp, ticks_to_time,
+    ticks_to_time_saturating,
+};
 use ffmpeg::sys;
 use ffmpeg_next as ffmpeg;
 use panko_core::Time;
@@ -32,14 +35,6 @@ impl DecodeControl {
 
     pub fn superseded(&self) -> bool {
         self.latest_generation.load(Ordering::Acquire) != self.generation
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn generation_check(&self) -> (&AtomicU64, u64) {
-        (self.latest_generation.as_ref(), self.generation)
     }
 }
 
@@ -118,6 +113,156 @@ pub fn braw_uses_sdk_sidecar(source: &AssetSnapshot) -> bool {
     }
 }
 
+pub(crate) fn is_superseded(controls: DecodeControls<'_>) -> bool {
+    controls.iter().flatten().any(|c| c.superseded())
+}
+
+pub(crate) struct IndexedCursor {
+    pub next: u64,
+    frames: u64,
+    rate: panko_core::Fraction,
+}
+
+impl IndexedCursor {
+    pub(crate) fn new(frames: u64, rate: panko_core::Fraction) -> Self {
+        Self {
+            next: 0,
+            frames,
+            rate,
+        }
+    }
+
+    pub(crate) fn frame_rate(&self) -> panko_core::Fraction {
+        self.rate
+    }
+
+    pub(crate) fn duration(&self) -> Option<Time> {
+        panko_core::time_from_frame(self.frames, self.rate)
+    }
+
+    pub(crate) fn next_frame_time(&self) -> Option<Time> {
+        (self.next < self.frames)
+            .then(|| panko_core::time_from_frame(self.next, self.rate))
+            .flatten()
+    }
+
+    pub(crate) fn seek(&mut self, time: Time) {
+        self.next = time.as_frame(self.rate);
+    }
+
+    pub(crate) fn cached_hit(
+        &mut self,
+        index: u64,
+        cached: Option<DecodedVisual>,
+        controls: DecodeControls<'_>,
+        source: &AssetSnapshot,
+        accept: impl FnOnce(&DecodedVisual) -> bool,
+    ) -> Result<Option<DecodedVisual>, String> {
+        if let Some(frame) = cached
+            && !is_superseded(controls)
+            && panko_core::time_from_frame(index, self.rate) == Some(frame.0)
+            && accept(&frame)
+        {
+            source.verify_current()?;
+            self.next = index.saturating_add(1);
+            return Ok(Some(frame));
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) fn hw_frames_context(frame: &ffmpeg::frame::Video) -> Option<&sys::AVHWFramesContext> {
+    unsafe {
+        (*frame.as_ptr())
+            .hw_frames_ctx
+            .as_ref()
+            .and_then(|reference| reference.data.cast::<sys::AVHWFramesContext>().as_ref())
+    }
+}
+
+pub(crate) fn validate_frame_geometry(
+    width: u32,
+    height: u32,
+    pixel_limit: Option<i64>,
+    label: &str,
+) -> Result<(), String> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0
+        || width > i32::MAX as u32
+        || height > i32::MAX as u32
+        || pixel_limit.is_some_and(|limit| pixels > limit.max(0) as u64)
+    {
+        return Err(format!(
+            "{label} reported invalid video dimensions or timing"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn wrap_packed_frame<T>(
+    [width, height]: [u32; 2],
+    bpp: u32,
+    padding: usize,
+    format: ffmpeg::format::Pixel,
+    owner: T,
+    slice: fn(&mut T) -> (*mut u8, usize),
+    label: &str,
+) -> Result<VideoFrame, String> {
+    use std::ffi::c_void;
+    unsafe extern "C" fn release<T>(owner: *mut c_void, _: *mut u8) {
+        drop(unsafe { Box::from_raw(owner.cast::<T>()) });
+    }
+    let stride = width
+        .checked_mul(bpp)
+        .filter(|&v| v <= i32::MAX as u32)
+        .ok_or_else(|| format!("Invalid {label} stride"))?;
+    let mut boxed = Box::new(owner);
+    let (data, length) = slice(&mut boxed);
+    if u64::from(stride) * u64::from(height) + padding as u64 != length as u64 {
+        return Err(format!("Invalid {label} layout"));
+    }
+    let owner_ptr = Box::into_raw(boxed).cast::<c_void>();
+    let buffer = unsafe {
+        sys::av_buffer_create(
+            data,
+            length,
+            Some(release::<T>),
+            owner_ptr,
+            sys::AV_BUFFER_FLAG_READONLY,
+        )
+    };
+    if buffer.is_null() {
+        unsafe { release::<T>(owner_ptr, data) };
+        return Err(format!("Could not retain {label}"));
+    }
+    let mut frame = ffmpeg::frame::Video::empty();
+    frame.set_format(format);
+    frame.set_width(width);
+    frame.set_height(height);
+    frame.set_color_range(ffmpeg::color::Range::JPEG);
+    unsafe {
+        let raw = &mut *frame.as_mut_ptr();
+        raw.buf[0] = buffer;
+        raw.data[0] = data;
+        raw.linesize[0] = stride as i32;
+    }
+    VideoFrame::new(frame)
+}
+
+macro_rules! dispatch_session {
+    ($self:expr, $d:ident => $body:expr) => {
+        match $self {
+            Session::Ffmpeg($d) => $body,
+            Session::Braw($d) => $body,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Session::Vendor($d) => $body,
+        }
+    };
+}
+
+type BackendFactory<'a> =
+    dyn FnMut(&ffmpeg::codec::Parameters) -> Result<DecoderBackend, String> + 'a;
+
 impl VideoDecoderSession {
     pub fn open_vendor(
         source: &AssetSnapshot,
@@ -125,14 +270,31 @@ impl VideoDecoderSession {
         max_pixels: Option<i64>,
         cancellation: Option<&DecodeControl>,
     ) -> Result<Option<Self>, String> {
+        Self::open_custom(source, track, max_pixels, cancellation, false, None)
+    }
+
+    fn open_custom(
+        source: &AssetSnapshot,
+        track: u32,
+        max_pixels: Option<i64>,
+        cancellation: Option<&DecodeControl>,
+        preview: bool,
+        _cuda_backend: Option<&mut BackendFactory<'_>>,
+    ) -> Result<Option<Self>, String> {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(decoder) =
-            crate::vendor::VendorSession::open(source, track, max_pixels, cancellation, false)?
+            crate::vendor::VendorSession::open(source, track, max_pixels, cancellation, preview)?
         {
+            #[cfg(target_os = "linux")]
+            let decoder = if let Some(backend) = _cuda_backend {
+                decoder.prefer_cuda(backend, max_pixels, cancellation)
+            } else {
+                decoder
+            };
             return Ok(Some(Self(Session::Vendor(Box::new(decoder)))));
         }
-        crate::braw::BrawSession::open(source, track, max_pixels, cancellation, false)
-            .map(|decoder| decoder.map(|decoder| Self(Session::Braw(Box::new(decoder)))))
+        crate::braw::BrawSession::open(source, track, max_pixels, cancellation, preview)
+            .map(|d| d.map(|d| Self(Session::Braw(Box::new(d)))))
     }
 
     pub fn open(
@@ -176,7 +338,7 @@ impl VideoDecoderSession {
         )
     }
 
-    pub fn open_with_pixel_limit(
+    pub(crate) fn open_with_pixel_limit(
         source: &AssetSnapshot,
         track: u32,
         backend: impl FnOnce(&ffmpeg::codec::Parameters) -> Result<DecoderBackend, String>,
@@ -201,89 +363,78 @@ impl VideoDecoderSession {
         max_pixels: Option<i64>,
         mode: OpenMode,
     ) -> Result<Self, String> {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if let Some(decoder) = crate::vendor::VendorSession::open(
+        let mut backend = Some(backend);
+        let mut call_backend = |params: &ffmpeg::codec::Parameters| {
+            (backend.take().expect("backend called once"))(params)
+        };
+        if let Some(session) = Self::open_custom(
             source,
             track,
             max_pixels,
             cancellation.as_ref(),
             matches!(mode, OpenMode::Preview),
+            Some(&mut call_backend),
         )? {
-            #[cfg(target_os = "linux")]
-            let decoder = decoder.prefer_cuda(backend, max_pixels, cancellation.as_ref());
-            return Ok(Self(Session::Vendor(Box::new(decoder))));
-        }
-        if let Some(decoder) = crate::braw::BrawSession::open(
-            source,
-            track,
-            max_pixels,
-            cancellation.as_ref(),
-            matches!(mode, OpenMode::Preview),
-        )? {
-            return Ok(Self(Session::Braw(Box::new(decoder))));
+            return Ok(session);
         }
         FfmpegSession::open_inner(
             source,
             track,
-            backend,
+            backend.expect("ffmpeg backend"),
             cancellation,
             max_pixels,
             !matches!(mode, OpenMode::Strict),
         )
-        .map(|decoder| Self(Session::Ffmpeg(Box::new(decoder))))
+        .map(|d| Self(Session::Ffmpeg(Box::new(d))))
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
-        match &self.0 {
-            Session::Ffmpeg(decoder) => decoder.dimensions(),
-            Session::Braw(decoder) => decoder.dimensions(),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Session::Vendor(decoder) => decoder.dimensions(),
-        }
+        dispatch_session!(&self.0, d => d.dimensions())
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn uses_mediacodec(&self) -> bool {
+        matches!(&self.0, Session::Ffmpeg(d) if d.decoder_name.ends_with("_mediacodec"))
     }
 
     pub fn rotation_degrees(&self) -> i32 {
         match &self.0 {
-            Session::Ffmpeg(decoder) => decoder.rotation_degrees(),
-            Session::Braw(_) => 0,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Session::Vendor(_) => 0,
+            Session::Ffmpeg(d) => d.rotation_degrees(),
+            _ => 0,
         }
     }
 
     pub fn frame_rate(&self) -> panko_core::Fraction {
-        match &self.0 {
-            Session::Ffmpeg(decoder) => decoder.frame_rate(),
-            Session::Braw(decoder) => decoder.frame_rate(),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Session::Vendor(decoder) => decoder.frame_rate(),
-        }
+        dispatch_session!(&self.0, d => d.frame_rate())
     }
 
     pub fn next_frame_time(&self) -> Option<Time> {
-        match &self.0 {
-            Session::Ffmpeg(decoder) => decoder.next_frame_time(),
-            Session::Braw(decoder) => decoder.next_frame_time(),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Session::Vendor(decoder) => decoder.next_frame_time(),
+        dispatch_session!(&self.0, d => d.next_frame_time())
+    }
+
+    /// Fill the demuxer's existing pending packet slot without advancing
+    /// the decoder. A subsequent seek discards it with the rest of the cursor.
+    pub fn prefetch_raw_packet(&mut self) -> Result<(), String> {
+        if let Session::Ffmpeg(d) = &mut self.0
+            && d.lookahead.is_some()
+            && !d.pending_packet
+            && !d.input_eof
+            && d.decoder.info().id() == ffmpeg::codec::Id::RAWVIDEO
+            && !d.source.asset().has_bound_reader()
+        {
+            let _measurement = shrimply_profiling::measure("Video decode / Prefetch raw packet");
+            d.read_packet()?;
         }
+        Ok(())
     }
 
     pub fn duration(&self) -> Option<Time> {
-        match &self.0 {
-            Session::Ffmpeg(decoder) => decoder.duration(),
-            Session::Braw(decoder) => decoder.duration(),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Session::Vendor(decoder) => decoder.duration(),
-        }
+        dispatch_session!(&self.0, d => d.duration())
     }
 
-    pub fn update_io_control(&mut self, control: DecodeControl) {
-        match &mut self.0 {
-            Session::Ffmpeg(decoder) => decoder.update_io_control(control),
-            Session::Braw(_) => {}
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Session::Vendor(_) => {}
+    pub(crate) fn update_io_control(&mut self, control: DecodeControl) {
+        if let Session::Ffmpeg(d) = &mut self.0 {
+            d.update_io_control(control);
         }
     }
 
@@ -293,12 +444,12 @@ impl VideoDecoderSession {
         controls: DecodeControls<'_>,
     ) -> Result<DecodeOutcome, String> {
         match &mut self.0 {
-            Session::Ffmpeg(decoder) => decoder.frame_by_index(index, controls),
-            Session::Braw(decoder) => decoder
+            Session::Ffmpeg(d) => d.frame_by_index(index, controls),
+            Session::Braw(d) => d
                 .frame_at(index, None, controls, DecodeMode::Accurate)
                 .map(frame_outcome),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Session::Vendor(decoder) => decoder.frame_at(index, None, controls).map(frame_outcome),
+            Session::Vendor(d) => d.frame_at(index, None, controls).map(frame_outcome),
         }
     }
 
@@ -310,43 +461,23 @@ impl VideoDecoderSession {
         mode: DecodeMode,
     ) -> Result<DecodeOutcome, String> {
         match &mut self.0 {
-            Session::Ffmpeg(decoder) => decoder.frame(position, cached, controls, mode),
-            Session::Braw(decoder) => {
-                let index = position.as_frame(decoder.frame_rate());
-                decoder
-                    .frame_at(index, cached, controls, mode)
-                    .map(frame_outcome)
-            }
+            Session::Ffmpeg(d) => d.frame(position, cached, controls, mode),
+            Session::Braw(d) => d
+                .frame_at(position.as_frame(d.frame_rate()), cached, controls, mode)
+                .map(frame_outcome),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Session::Vendor(decoder) => {
-                let index = position.as_frame(decoder.frame_rate());
-                decoder.frame_at(index, cached, controls).map(frame_outcome)
-            }
+            Session::Vendor(d) => d
+                .frame_at(position.as_frame(d.frame_rate()), cached, controls)
+                .map(frame_outcome),
         }
     }
 
     pub fn seek(&mut self, position: Time) -> Result<(), String> {
-        match &mut self.0 {
-            Session::Ffmpeg(decoder) => decoder.seek(position),
-            Session::Braw(decoder) => {
-                decoder.seek(position);
-                Ok(())
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Session::Vendor(decoder) => {
-                decoder.seek(position);
-                Ok(())
-            }
-        }
+        dispatch_session!(&mut self.0, d => d.seek(position))
     }
 
     pub fn next_frame(&mut self, controls: DecodeControls<'_>) -> Result<NextFrame, String> {
-        match &mut self.0 {
-            Session::Ffmpeg(decoder) => decoder.next_frame(controls),
-            Session::Braw(decoder) => decoder.next_frame(controls),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Session::Vendor(decoder) => decoder.next_frame(controls),
-        }
+        dispatch_session!(&mut self.0, d => d.next_frame(controls))
     }
 }
 
@@ -378,7 +509,10 @@ struct FfmpegSession {
     previous_decoded_frame: Weak<VideoFrame>,
     last_decoded_frame: Weak<VideoFrame>,
     lookahead: Option<DecodedVisual>,
-    pending_packet: Option<ffmpeg::Packet>,
+    pending_packet: bool,
+    scratch_packet: ffmpeg::Packet,
+    preroll_cutoff_ts: Option<i64>,
+    skipping_nonref: bool,
     input_eof: bool,
     eof_sent: bool,
     decoder_eof: bool,
@@ -394,15 +528,25 @@ struct FfmpegSession {
 }
 
 impl FfmpegSession {
+    fn stream(&self) -> ffmpeg::Stream<'_> {
+        self.input
+            .stream(self.stream_index)
+            .expect("selected video stream")
+    }
+
+    fn clear_active(&mut self) {
+        self.active_request = None;
+        self.seek_target = None;
+        self.seek_started_at = None;
+    }
+
     pub fn dimensions(&self) -> (u32, u32) {
         (self.decoder.info().width(), self.decoder.info().height())
     }
 
     /// Clockwise display-matrix rotation; decoded pixels remain in coded orientation.
     pub fn rotation_degrees(&self) -> i32 {
-        self.input
-            .stream(self.stream_index)
-            .expect("selected video stream")
+        self.stream()
             .side_data()
             .find(|data| data.kind() == ffmpeg::codec::packet::side_data::Type::DisplayMatrix)
             .and_then(|data| crate::math::display_rotation(data.data()))
@@ -411,10 +555,7 @@ impl FfmpegSession {
 
     /// Source metadata rate, following VideoCapture's rational fallback order.
     pub fn frame_rate(&self) -> panko_core::Fraction {
-        let stream = self
-            .input
-            .stream(self.stream_index)
-            .expect("selected video stream");
+        let stream = self.stream();
         let mut rate = stream.avg_frame_rate();
         if !crate::math::usable_metadata_frame_rate(rate) {
             // FFmpeg guesses codec cadence for field-coded streams rather than
@@ -428,12 +569,11 @@ impl FfmpegSession {
             };
         }
         if crate::math::usable_metadata_frame_rate(rate) {
-            panko_core::fraction_new(i64::from(rate.numerator()), i64::from(rate.denominator()))
+            rational_to_fraction(rate)
         } else {
-            let time_base = stream.time_base();
             panko_core::fraction_new(
-                i64::from(time_base.denominator()),
-                i64::from(time_base.numerator()),
+                i64::from(self.stream_time_base.denominator()),
+                i64::from(self.stream_time_base.numerator()),
             )
         }
     }
@@ -446,12 +586,7 @@ impl FfmpegSession {
         let stream = self.input.stream(self.stream_index)?;
         let duration = stream.duration();
         if duration > 0 {
-            let base = stream.time_base();
-            let numerator = duration.checked_mul(i64::from(base.numerator()))?;
-            return Some(Time::from_fraction(
-                numerator,
-                i64::from(base.denominator()),
-            ));
+            return ticks_to_time(duration, self.stream_time_base);
         }
         let duration = self.input.duration();
         (duration > 0).then(|| Time::from_fraction(duration, i64::from(sys::AV_TIME_BASE)))
@@ -462,15 +597,6 @@ impl FfmpegSession {
             *current.lock().expect("video I/O cancellation") = control;
             self.input.clear_interrupt();
         }
-    }
-
-    pub fn open(
-        source: &AssetSnapshot,
-        media_track_id: u32,
-        backend: impl FnOnce(&ffmpeg::codec::Parameters) -> Result<DecoderBackend, String>,
-        cancellation: Option<DecodeControl>,
-    ) -> Result<Self, String> {
-        Self::open_inner(source, media_track_id, backend, cancellation, None, false)
     }
 
     fn open_inner(
@@ -490,28 +616,21 @@ impl FfmpegSession {
                 .as_ref()
                 .is_some_and(|control| control.lock().expect("video I/O cancellation").superseded())
         };
-        let mut input = if max_pixels.is_some() {
-            shrimply_media_info::demux::open_isolated_asset_with_interrupt(source, cancelled)?
-        } else {
-            shrimply_media_info::demux::open_asset_with_interrupt(source, cancelled)?
-        };
-        let (stream_index, stream_time_base, stream_start_time, frame_rate, parameters) = {
+        let (mut input, stream_index) = shrimply_media_info::demux::open_video_with_interrupt(
+            source,
+            media_track_id,
+            max_pixels.is_some(),
+            cancelled,
+        )?;
+        let (stream_time_base, stream_start_time, frame_rate, parameters) = {
             let stream = input
-                .streams()
-                .filter(|stream| stream.parameters().medium() == ffmpeg::media::Type::Video)
-                .filter(|stream| {
-                    !stream
-                        .disposition()
-                        .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
-                })
-                .nth(media_track_id as usize)
-                .ok_or_else(|| format!("video stream {} not found", media_track_id))?;
+                .stream(stream_index)
+                .ok_or("selected video stream disappeared")?;
             let mut frame_rate = stream.avg_frame_rate();
             if frame_rate.numerator() <= 0 || frame_rate.denominator() <= 0 {
                 frame_rate = stream.rate();
             }
             (
-                stream.index(),
                 stream.time_base(),
                 stream.start_time(),
                 frame_rate,
@@ -587,7 +706,10 @@ impl FfmpegSession {
             previous_decoded_frame: Weak::new(),
             last_decoded_frame: Weak::new(),
             lookahead: None,
-            pending_packet: None,
+            pending_packet: false,
+            scratch_packet: ffmpeg::Packet::empty(),
+            preroll_cutoff_ts: None,
+            skipping_nonref: false,
             input_eof: false,
             eof_sent: false,
             decoder_eof: false,
@@ -636,10 +758,7 @@ impl FfmpegSession {
             }
         }
         let frame_rate = self.frame_rate();
-        let stream = self
-            .input
-            .stream(self.stream_index)
-            .expect("selected video stream");
+        let stream = self.stream();
         let total_frames = if stream.frames() != 0 {
             stream.frames()
         } else {
@@ -763,21 +882,20 @@ impl FfmpegSession {
                 if self.retry_in_software
                     && !self.initialized
                     && !startup_pressure(&error)
-                    && !controls
-                        .into_iter()
-                        .flatten()
-                        .any(DecodeControl::superseded) =>
+                    && !is_superseded(controls) =>
             {
                 tracing::debug!(codec = self.decoder_name, %error, "Retry video in software");
                 let cancellation = self
                     .io_control
                     .as_ref()
                     .map(|control| control.lock().expect("video I/O cancellation").clone());
-                *self = Self::open(
+                *self = Self::open_inner(
                     &self.source,
                     self.media_track_id,
                     |_| Ok(DecoderBackend::Software),
                     cancellation,
+                    None,
+                    false,
                 )?;
                 self.frame_inner(position, None, controls, mode)
             }
@@ -805,7 +923,9 @@ impl FfmpegSession {
         self.previous_decoded_frame = Weak::new();
         self.last_decoded_frame = Weak::new();
         self.lookahead = None;
-        self.pending_packet = None;
+        self.pending_packet = false;
+        self.unref_scratch_packet();
+        self.clear_preroll();
         self.input_eof = false;
         self.eof_sent = false;
         self.decoder_eof = false;
@@ -827,49 +947,53 @@ impl FfmpegSession {
             shrimply_profiling::increment("Video decoder retained state / Hit");
             return Ok(DecodeOutcome::Frame(Some(frame)));
         }
-        if self.decoder_eof && self.position_at_or_after_decoded_end(position) {
-            self.active_request = None;
-            let frame = cached.filter(|frame| frame.0 <= position).ok_or_else(|| {
-                self.missing_frame_error(position, "interactive request started at end-of-stream")
-            })?;
-            return Ok(DecodeOutcome::Frame(Some(frame)));
+        let mut progress = cached.filter(|frame| frame.0 <= position);
+        if self.decoder_eof
+            && self
+                .last_decoded_position
+                .is_none_or(|last| position >= last)
+        {
+            return self.eof_frame(
+                position,
+                progress,
+                "interactive request started at end-of-stream",
+                false,
+            );
         }
 
         // Random interactive seeks deliberately return the first decoded frame. A later settled
         // request takes the exact path and decodes from that keyframe to the requested timestamp.
         let decode_to_target = self.can_decode_forward(
             position,
-            self.frame_duration,
+            Time::ZERO,
             Some(Time::from_seconds(LOCAL_FORWARD_DECODE_SECONDS)),
         );
-        let continuing_active_seek = self
-            .active_request
-            .as_ref()
-            .is_some_and(|request| request.target == position);
+        let continuing_active_seek = self.last_decoded_position.is_none()
+            && self
+                .active_request
+                .as_ref()
+                .is_some_and(|request| request.target == position);
         if !decode_to_target && !continuing_active_seek {
             self.seek(position)?;
         } else {
             self.active_request = Some(DecodeRequestState {
                 target: position,
-                best_before: cached.clone().filter(|frame| frame.0 <= position),
+                best_before: progress.clone(),
             });
         }
 
         let target = decode_to_target.then_some(position);
-        let mut progress = cached.clone().filter(|frame| frame.0 <= position);
         let _packet_loop = shrimply_profiling::measure("Video decode / Interactive packet loop");
         loop {
             let frame = match self.next_frame(controls)? {
                 NextFrame::Frame(frame) => frame,
                 NextFrame::EndOfStream => {
-                    self.active_request = None;
-                    let frame = cached.filter(|frame| frame.0 <= position).ok_or_else(|| {
-                        self.missing_frame_error(
-                            position,
-                            "interactive request reached end-of-stream",
-                        )
-                    })?;
-                    return Ok(DecodeOutcome::Frame(Some(frame)));
+                    return self.eof_frame(
+                        position,
+                        progress,
+                        "interactive request reached end-of-stream",
+                        false,
+                    );
                 }
                 NextFrame::Superseded => return Ok(DecodeOutcome::Superseded(progress)),
             };
@@ -906,26 +1030,26 @@ impl FfmpegSession {
             self.finish_exact(position);
             return Ok(DecodeOutcome::Frame(Some(frame)));
         }
-        let continuing_active_seek = self
+        let active = self
             .active_request
             .as_ref()
-            .is_some_and(|request| request.target == position);
+            .filter(|req| req.target == position);
         let mut candidate = cached.filter(|frame| frame.0 <= position);
         let last_visible_time = candidate.as_ref().map(|frame| frame.0);
-        if let Some(best_before) = self
-            .active_request
-            .as_ref()
-            .filter(|request| request.target == position)
-            .and_then(|request| request.best_before.clone())
-        {
+        if let Some(best_before) = active.and_then(|req| req.best_before.clone()) {
             candidate = Some(best_before);
         }
-        if self.decoder_eof && self.position_at_or_after_decoded_end(position) {
-            self.finish_exact(position);
-            let frame = candidate.ok_or_else(|| {
-                self.missing_frame_error(position, "exact request started at end-of-stream")
-            })?;
-            return Ok(DecodeOutcome::Frame(Some(frame)));
+        if self.decoder_eof
+            && self
+                .last_decoded_position
+                .is_none_or(|last| position >= last)
+        {
+            return self.eof_frame(
+                position,
+                candidate,
+                "exact request started at end-of-stream",
+                true,
+            );
         }
 
         // A settled cursor's consecutive decoded frames prove this interval
@@ -956,7 +1080,7 @@ impl FfmpegSession {
             } else {
                 Time::ZERO
             };
-        if !continuing_active_seek {
+        if active.is_none() || (candidate.is_none() && self.last_decoded_position.is_some()) {
             let must_seek =
                 !self.can_decode_forward(position, backward_tolerance, maximum_forward_gap);
             let seeked = if must_seek {
@@ -996,18 +1120,42 @@ impl FfmpegSession {
             }
         }
 
+        // Skip non-reference B-frames far ahead of `position` during long-GOP preroll on CFR
+        // streams; reference pictures remain bit-identical and normal decode resumes before the
+        // reorder window. Skip for VFR streams where a held non-ref frame could span across cutoff.
+        let stream = self.stream();
+        let avg_rate = stream.avg_frame_rate();
+        let real_rate = stream.rate();
+        let is_cfr = crate::math::usable_metadata_frame_rate(avg_rate)
+            && crate::math::usable_metadata_frame_rate(real_rate)
+            && i64::from(avg_rate.numerator()) * i64::from(real_rate.denominator())
+                == i64::from(real_rate.numerator()) * i64::from(avg_rate.denominator());
+        let margin = self
+            .frame_duration
+            .scaled(panko_core::fraction_from_integer(16))
+            .max(Time::from_fraction(1, 2));
+        if is_cfr && position > margin {
+            let cutoff = position.saturating_sub(margin);
+            self.preroll_cutoff_ts = Some(source_time_to_stream_timestamp(
+                cutoff,
+                self.stream_time_base,
+                self.stream_start_time,
+            ));
+        }
         let _fill = shrimply_profiling::measure("Video decode / Exact fill");
-        loop {
-            let frame = match self.next_frame(controls)? {
-                NextFrame::Frame(frame) => frame,
-                NextFrame::EndOfStream => {
-                    self.finish_exact(position);
-                    let frame = candidate.ok_or_else(|| {
-                        self.missing_frame_error(position, "exact request reached end-of-stream")
-                    })?;
-                    return Ok(DecodeOutcome::Frame(Some(frame)));
+        let outcome = loop {
+            let frame = match self.next_frame(controls) {
+                Ok(NextFrame::Frame(frame)) => frame,
+                Ok(NextFrame::EndOfStream) => {
+                    break self.eof_frame(
+                        position,
+                        candidate,
+                        "exact request reached end-of-stream",
+                        true,
+                    );
                 }
-                NextFrame::Superseded => return Ok(DecodeOutcome::Superseded(candidate)),
+                Ok(NextFrame::Superseded) => break Ok(DecodeOutcome::Superseded(candidate)),
+                Err(error) => break Err(error),
             };
             if frame.0 <= position {
                 if playback_started
@@ -1017,13 +1165,11 @@ impl FfmpegSession {
                 {
                     // Publish forward progress while the decoder chases the clock.
                     // A restarted GOP can initially yield frames we already showed.
-                    self.active_request = None;
-                    self.seek_target = None;
-                    self.seek_started_at = None;
+                    self.clear_active();
                     shrimply_profiling::increment(
                         "Video decode / Playback partial fills published",
                     );
-                    return Ok(DecodeOutcome::Progress(frame));
+                    break Ok(DecodeOutcome::Progress(frame));
                 }
                 candidate = Some(frame.clone());
                 if let Some(request) = self.active_request.as_mut() {
@@ -1037,8 +1183,10 @@ impl FfmpegSession {
             }
             self.lookahead = Some(frame);
             self.finish_exact(position);
-            return Ok(DecodeOutcome::Frame(candidate));
-        }
+            break Ok(DecodeOutcome::Frame(candidate));
+        };
+        self.clear_preroll();
+        outcome
     }
 
     fn catch_up_restart_timestamp(&self, position: Time) -> Option<i64> {
@@ -1058,10 +1206,7 @@ impl FfmpegSession {
         let timestamp = |time| {
             source_time_to_stream_timestamp(time, self.stream_time_base, self.stream_start_time)
         };
-        let stream = self
-            .input
-            .stream(self.stream_index)
-            .expect("active video stream");
+        let stream = self.stream();
         indexed_keyframe_in_range(&stream, timestamp(earliest), timestamp(position))
             .then(|| timestamp(last))
     }
@@ -1121,6 +1266,21 @@ impl FfmpegSession {
         Ok(())
     }
 
+    fn unref_scratch_packet(&mut self) {
+        unsafe {
+            sys::av_packet_unref(ffmpeg::packet::Mut::as_mut_ptr(&mut self.scratch_packet));
+        }
+    }
+
+    fn clear_preroll(&mut self) {
+        self.preroll_cutoff_ts = None;
+        if self.skipping_nonref {
+            self.decoder
+                .set_skip_frame(sys::AVDiscard::AVDISCARD_DEFAULT);
+            self.skipping_nonref = false;
+        }
+    }
+
     fn can_decode_forward(
         &self,
         position: Time,
@@ -1130,26 +1290,48 @@ impl FfmpegSession {
         let Some(last_decoded_position) = self.last_decoded_position else {
             return false;
         };
-        if position.saturating_add(backward_tolerance) < last_decoded_position {
+        // Cancellation can consume the requested frame before it reaches the caller.
+        // With no retained lookahead, reading forward would skip that frame.
+        if position.saturating_add(backward_tolerance) < last_decoded_position
+            || (position == last_decoded_position && self.lookahead.is_none())
+        {
             return false;
         }
-        maximum_forward_gap
-            .is_none_or(|maximum| position.saturating_sub(last_decoded_position) <= maximum)
-    }
-
-    fn position_at_or_after_decoded_end(&self, position: Time) -> bool {
-        let Some(last_decoded_position) = self.last_decoded_position else {
-            return true;
-        };
-        position >= last_decoded_position
+        let gap = position.saturating_sub(last_decoded_position);
+        let long_gap = maximum_forward_gap.is_some_and(|max| gap > max);
+        // Indexed raw frames are independent, and each skipped 4K frame
+        // would otherwise mean reading another 16 MB or more.
+        let raw_jump = self.indexed_catch_up
+            && self.decoder.info().id() == ffmpeg::codec::Id::RAWVIDEO
+            && gap > self.frame_duration;
+        if long_gap || raw_jump {
+            // If the demuxer index shows no closer keyframe ahead of our current position,
+            // seeking would jump backward and re-decode the same GOP.
+            let target_ts = source_time_to_stream_timestamp(
+                position,
+                self.stream_time_base,
+                self.stream_start_time,
+            );
+            let last_ts = source_time_to_stream_timestamp(
+                last_decoded_position,
+                self.stream_time_base,
+                self.stream_start_time,
+            );
+            let stream = self.stream();
+            if index_covers_timestamp(&stream, target_ts)
+                && let Some(keyframe_ts) = indexed_keyframe_timestamp(&stream, target_ts)
+            {
+                return keyframe_ts <= last_ts;
+            }
+            return !long_gap;
+        }
+        true
     }
 
     pub fn next_frame(&mut self, controls: DecodeControls<'_>) -> Result<NextFrame, String> {
         let result = self.next_frame_inner(controls);
         if result.is_err() {
-            self.active_request = None;
-            self.seek_target = None;
-            self.seek_started_at = None;
+            self.clear_active();
         }
         result
     }
@@ -1182,20 +1364,39 @@ impl FfmpegSession {
                 ReceiveState::NeedInput => {}
             }
 
-            if self.pending_packet.is_none() && !self.input_eof {
+            while !self.pending_packet && !self.input_eof {
                 if self.cancel_if_superseded(controls) {
                     return Ok(NextFrame::Superseded);
                 }
-                self.pending_packet = self.read_video_packet()?;
-                self.input_eof = self.pending_packet.is_none();
+                self.read_packet()?;
             }
-
-            if self.pending_packet.is_some() {
-                let packet = self.pending_packet.as_ref().expect("pending packet");
+            if self.pending_packet {
+                if self.scratch_packet.duration() > 0 {
+                    self.frame_duration = ticks_to_time_saturating(
+                        self.scratch_packet.duration(),
+                        self.stream_time_base,
+                    );
+                }
+                if let Some(cutoff_ts) = self.preroll_cutoff_ts {
+                    let want_skip = self
+                        .scratch_packet
+                        .pts()
+                        .or_else(|| self.scratch_packet.dts())
+                        .is_some_and(|ts| ts < cutoff_ts);
+                    if want_skip != self.skipping_nonref {
+                        self.decoder.set_skip_frame(if want_skip {
+                            sys::AVDiscard::AVDISCARD_NONREF
+                        } else {
+                            sys::AVDiscard::AVDISCARD_DEFAULT
+                        });
+                        self.skipping_nonref = want_skip;
+                    }
+                }
                 shrimply_profiling::increment("Video decode / Video packets offered");
-                match self.decoder.submit(Some(packet)) {
+                match self.decoder.submit(Some(&self.scratch_packet)) {
                     Ok(()) => {
-                        self.pending_packet = None;
+                        self.pending_packet = false;
+                        self.unref_scratch_packet();
                         shrimply_profiling::increment("Video decode / Video packets accepted");
                         if self.cancel_if_superseded(controls) {
                             return Ok(NextFrame::Superseded);
@@ -1275,7 +1476,9 @@ impl FfmpegSession {
                 self.frame_index += 1;
                 self.record_first_frame(&decoded);
                 #[cfg(target_os = "android")]
-                let frame = if let Some(pool) = &self.android_pool {
+                let frame = if let Some(pool) = &self.android_pool
+                    && decoded.format() == ffmpeg::format::Pixel::MEDIACODEC
+                {
                     VideoFrame::from_android(decoded, pool.clone())?
                 } else {
                     VideoFrame::new(decoded)?
@@ -1303,28 +1506,34 @@ impl FfmpegSession {
         }
     }
 
-    fn read_video_packet(&mut self) -> Result<Option<ffmpeg::Packet>, String> {
-        loop {
-            let mut packet = ffmpeg::Packet::empty();
-            match packet.read(&mut self.input) {
-                Ok(()) => {}
-                Err(ffmpeg::Error::Eof) => return Ok(None),
-                Err(error) => return Err(format!("read video packet: {error}")),
+    // Read at most one packet during prefetch, even on interleaved audio tails.
+    fn read_packet(&mut self) -> Result<(), String> {
+        self.unref_scratch_packet();
+        match self.scratch_packet.read(&mut self.input) {
+            Ok(()) => {
+                shrimply_profiling::increment("Video decode / Demux packets read");
+                self.pending_packet = self.scratch_packet.stream() == self.stream_index;
             }
-            let stream_index = packet.stream();
-            shrimply_profiling::increment("Video decode / Demux packets read");
-            if stream_index == self.stream_index {
-                if packet.duration() > 0 {
-                    self.frame_duration = Time::from_fraction(
-                        packet
-                            .duration()
-                            .saturating_mul(i64::from(self.stream_time_base.numerator())),
-                        i64::from(self.stream_time_base.denominator()),
-                    );
-                }
-                return Ok(Some(packet));
-            }
+            Err(ffmpeg::Error::Eof) => self.input_eof = true,
+            Err(error) => return Err(format!("read video packet: {error}")),
         }
+        Ok(())
+    }
+
+    fn eof_frame(
+        &mut self,
+        position: Time,
+        candidate: Option<DecodedVisual>,
+        stage: &str,
+        exact: bool,
+    ) -> Result<DecodeOutcome, String> {
+        if exact {
+            self.finish_exact(position);
+        } else {
+            self.active_request = None;
+        }
+        let frame = candidate.ok_or_else(|| self.missing_frame_error(position, stage))?;
+        Ok(DecodeOutcome::Frame(Some(frame)))
     }
 
     fn missing_frame_error(&self, position: Time, stage: &str) -> String {
@@ -1362,28 +1571,21 @@ impl FfmpegSession {
         }
         self.initialized = true;
 
+        let hw_ctx = hw_frames_context(frame);
+        let (software_format, initial_pool_size) = hw_ctx
+            .map_or((sys::AVPixelFormat::AV_PIX_FMT_NONE, 0), |ctx| {
+                (ctx.sw_format, ctx.initial_pool_size)
+            });
         unsafe {
             let context = self.decoder.info().as_ptr();
             let raw_frame = frame.as_ptr();
-            let frames_context = (*raw_frame)
-                .hw_frames_ctx
-                .as_ref()
-                .map(|reference| reference.data.cast::<sys::AVHWFramesContext>())
-                .unwrap_or(ptr::null_mut());
-            let (software_format, initial_pool_size) = if frames_context.is_null() {
-                (sys::AVPixelFormat::AV_PIX_FMT_NONE, 0)
-            } else {
-                (
-                    (*frames_context).sw_format,
-                    (*frames_context).initial_pool_size,
-                )
-            };
             tracing::info!(
                 codec = self.decoder_name,
                 codec_id = ?self.decoder.info().id(),
                 flags = (*context).flags,
                 low_delay = ((*context).flags & sys::AV_CODEC_FLAG_LOW_DELAY as i32) != 0,
-                hardware_format = (*raw_frame).format,
+                frame_format = ?frame.format(),
+                hardware_surface = hw_ctx.is_some(),
                 software_format = ?software_format,
                 coded_width = (*context).coded_width,
                 coded_height = (*context).coded_height,
@@ -1399,21 +1601,16 @@ impl FfmpegSession {
         }
     }
 
-    fn record_seek_to_exact(&mut self, position: Time) {
-        if self.seek_target != Some(position) {
-            return;
-        }
-        if let Some(seek_started_at) = self.seek_started_at.take() {
-            shrimply_profiling::record(
-                "Video decode / Seek to requested exact frame",
-                seek_started_at.elapsed(),
-            );
-        }
-        self.seek_target = None;
-    }
-
     fn finish_exact(&mut self, position: Time) {
-        self.record_seek_to_exact(position);
+        if self.seek_target == Some(position) {
+            if let Some(seek_started_at) = self.seek_started_at.take() {
+                shrimply_profiling::record(
+                    "Video decode / Seek to requested exact frame",
+                    seek_started_at.elapsed(),
+                );
+            }
+            self.seek_target = None;
+        }
         if self
             .active_request
             .as_ref()
@@ -1424,10 +1621,7 @@ impl FfmpegSession {
     }
 
     fn cancel_if_superseded(&mut self, controls: DecodeControls<'_>) -> bool {
-        let superseded = controls
-            .into_iter()
-            .flatten()
-            .any(DecodeControl::superseded);
+        let superseded = is_superseded(controls);
         if superseded {
             shrimply_profiling::increment("Video decode / Superseded requests");
             self.active_request = None;
@@ -1452,7 +1646,19 @@ fn startup_pressure(error: &str) -> bool {
     error.to_ascii_lowercase().contains("out of memory")
 }
 
-fn indexed_keyframe_in_range(stream: &ffmpeg::Stream<'_>, earliest: i64, target: i64) -> bool {
+fn index_covers_timestamp(stream: &ffmpeg::Stream<'_>, target: i64) -> bool {
+    unsafe {
+        let count = sys::avformat_index_get_entries_count(stream.as_ptr());
+        if count <= 0 {
+            return false;
+        }
+        sys::avformat_index_get_entry(stream.as_ptr().cast_mut(), count - 1)
+            .as_ref()
+            .is_some_and(|entry| entry.timestamp >= target)
+    }
+}
+
+fn indexed_keyframe_timestamp(stream: &ffmpeg::Stream<'_>, target: i64) -> Option<i64> {
     // Copy the timestamp while the selected stream and its index are borrowed.
     unsafe {
         sys::avformat_index_get_entry_from_timestamp(
@@ -1461,8 +1667,13 @@ fn indexed_keyframe_in_range(stream: &ffmpeg::Stream<'_>, earliest: i64, target:
             sys::AVSEEK_FLAG_BACKWARD,
         )
         .as_ref()
-        .is_some_and(|entry| entry.timestamp >= earliest && entry.timestamp <= target)
+        .map(|entry| entry.timestamp)
     }
+}
+
+fn indexed_keyframe_in_range(stream: &ffmpeg::Stream<'_>, earliest: i64, target: i64) -> bool {
+    indexed_keyframe_timestamp(stream, target)
+        .is_some_and(|timestamp| timestamp >= earliest && timestamp <= target)
 }
 
 fn cached_frame(

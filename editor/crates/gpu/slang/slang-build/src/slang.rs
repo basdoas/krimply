@@ -20,13 +20,7 @@ static DLL_SEARCH_INITIALIZED: Once = Once::new();
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub enum Target {
-    Spirv,
-    Metal,
     Host,
-    Vulkan,
-    VulkanPortable,
-    VulkanWordStorage,
-    SpirvPortable,
     Wgsl,
 }
 
@@ -34,6 +28,7 @@ pub enum Target {
 struct CompileRequest {
     directory: *const c_char,
     shared_modules: *const c_char,
+    generated_modules: *const c_char,
     module: *const c_char,
     target: Target,
     code_path: *const c_char,
@@ -42,6 +37,7 @@ struct CompileRequest {
     entries: *const *const c_char,
     entry_count: usize,
     precise_math: u32,
+    define: *const c_char,
 }
 
 pub struct Artifacts {
@@ -59,6 +55,7 @@ pub struct Compiler {
     directory: PathBuf,
     output: PathBuf,
     precise_math: bool,
+    define: Option<&'static std::ffi::CStr>,
 }
 
 impl Compiler {
@@ -78,6 +75,7 @@ impl Compiler {
                 );
             }
         }
+        println!("cargo:rerun-if-changed={}", crate::ADW_TOML);
         println!("cargo:rerun-if-changed={}", crate::LIBRARY_DIR);
         // Load the bridge built with this crate; it links the pinned Slang C++ API.
         #[cfg(windows)]
@@ -109,12 +107,18 @@ impl Compiler {
             directory: directory.to_owned(),
             output: output.to_owned(),
             precise_math: false,
+            define: None,
         }
     }
 
     /// Preserve floating-point operation order for numerical kernels.
     pub fn precise_math(mut self) -> Self {
         self.precise_math = true;
+        self
+    }
+
+    pub fn define(mut self, name: &'static std::ffi::CStr) -> Self {
+        self.define = Some(name);
         self
     }
 
@@ -145,12 +149,6 @@ impl Compiler {
             "Slang artifact name must contain only ASCII letters, digits, '_' or '-'"
         );
         let extension = match target {
-            Target::Spirv
-            | Target::SpirvPortable
-            | Target::Vulkan
-            | Target::VulkanPortable
-            | Target::VulkanWordStorage => "spv",
-            Target::Metal => "metal",
             Target::Host => "cpp",
             Target::Wgsl => "wgsl",
         };
@@ -163,6 +161,7 @@ impl Compiler {
         let strings = [
             self.directory.as_path(),
             Path::new(crate::SHARED_SHADER_MODULES),
+            Path::new(crate::GENERATED_SHADER_MODULES),
             Path::new(module),
             &code,
             &reflection,
@@ -174,6 +173,7 @@ impl Compiler {
         let [
             directory,
             shared_modules,
+            generated_modules,
             module_name,
             code_path,
             reflection_path,
@@ -187,6 +187,7 @@ impl Compiler {
         let request = CompileRequest {
             directory: directory.as_ptr(),
             shared_modules: shared_modules.as_ptr(),
+            generated_modules: generated_modules.as_ptr(),
             module: module_name.as_ptr(),
             target,
             code_path: code_path.as_ptr(),
@@ -195,6 +196,7 @@ impl Compiler {
             entries: entry_pointers.as_ptr(),
             entry_count: entry_pointers.len(),
             precise_math: u32::from(self.precise_math),
+            define: self.define.map_or(std::ptr::null(), |name| name.as_ptr()),
         };
         // The synchronous C++ API call borrows only the strings owned above.
         let result = unsafe {
@@ -210,14 +212,6 @@ impl Compiler {
             result, 0,
             "compile Slang module {module} for {target:?}; see compiler diagnostics"
         );
-        if matches!(
-            target,
-            Target::SpirvPortable | Target::VulkanPortable | Target::VulkanWordStorage
-        ) {
-            let bytes = fs::read(&code).expect("read portable SPIR-V code");
-            fs::write(&code, crate::spirv::order_declarations(&bytes))
-                .expect("write ordered portable SPIR-V code");
-        }
         Artifacts {
             filename,
             reflection: fs::read(&reflection)

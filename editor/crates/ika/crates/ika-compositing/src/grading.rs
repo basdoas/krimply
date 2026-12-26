@@ -2,7 +2,7 @@
 
 pub use shrimply_braw::{CubeLut, kelvin_tint_relative_gains};
 
-use std::collections::HashMap;
+use shrimply_resource_pipeline::cache::Cache;
 use std::io::{Read, Seek};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,76 +12,51 @@ mod spi;
 
 pub use shrimply_project_types::{ColorGradingGamut, ColorGradingTransfer};
 
-/// Resolved per-frame color grading parameters evaluated by Ika's compositing shaders.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ColorGradingSpec {
+/// Resolved per-frame Color Space Transform (transfer curve + gamut matrix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorSpaceTransformSpec {
     pub input_transfer: ColorGradingTransfer,
-    pub output_transfer: ColorGradingTransfer,
     pub input_gamut: ColorGradingGamut,
+    pub output_transfer: ColorGradingTransfer,
     pub output_gamut: ColorGradingGamut,
-    pub kelvin: f32,
-    pub tint: f32,
-    pub exposure: f32,
-    pub highlight_recovery: f32,
-    pub contrast: f32,
-    pub midpoint: f32,
-    pub highlights: f32,
-    pub shadows: f32,
-    pub saturation: f32,
-    pub lift: [f32; 3],
-    pub gamma: [f32; 3],
-    pub gain: [f32; 3],
-    pub offset: [f32; 3],
-    pub hue_shift: f32,
-    pub vibrance: f32,
-    pub mix: f32,
-    pub hue_center: f32,
-    pub hue_range: f32,
-    pub luma_min: f32,
-    pub luma_max: f32,
-    pub lut: Option<Arc<CubeLut>>,
-    pub lut_intensity: f32,
-    pub lut_before_grade: bool,
 }
 
-impl Default for ColorGradingSpec {
+impl Default for ColorSpaceTransformSpec {
     fn default() -> Self {
         Self {
             input_transfer: ColorGradingTransfer::Srgb,
-            output_transfer: ColorGradingTransfer::Srgb,
             input_gamut: ColorGradingGamut::Rec709,
+            output_transfer: ColorGradingTransfer::Srgb,
             output_gamut: ColorGradingGamut::Rec709,
-            kelvin: 5600.0,
-            tint: 0.0,
-            exposure: 0.0,
-            highlight_recovery: 0.0,
-            contrast: 1.0,
-            midpoint: 0.5,
-            highlights: 0.0,
-            shadows: 0.0,
-            saturation: 1.0,
-            lift: [0.0; 3],
-            gamma: [1.0; 3],
-            gain: [1.0; 3],
-            offset: [0.0; 3],
-            hue_shift: 0.0,
-            vibrance: 0.0,
-            mix: 1.0,
-            hue_center: 0.0,
-            hue_range: 1.0,
-            luma_min: 0.0,
-            luma_max: 1.0,
-            lut: None,
-            lut_intensity: 1.0,
-            lut_before_grade: false,
         }
     }
 }
 
-impl ColorGradingSpec {
-    /// White balance RGB multipliers derived from Kelvin and Tint relative to 5600K.
-    pub fn wb_gains(&self) -> [f32; 3] {
-        kelvin_tint_relative_gains(self.kelvin, self.tint, 5600.0)
+impl ColorSpaceTransformSpec {
+    pub fn is_identity(self) -> bool {
+        self.input_transfer == self.output_transfer && self.input_gamut == self.output_gamut
+    }
+}
+
+/// Resolved per-frame 1D/3D LUT application.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LutSpec {
+    pub lut: Option<Arc<CubeLut>>,
+    pub intensity: f32,
+}
+
+impl Default for LutSpec {
+    fn default() -> Self {
+        Self {
+            lut: None,
+            intensity: 1.0,
+        }
+    }
+}
+
+impl LutSpec {
+    pub fn is_identity(&self) -> bool {
+        self.lut.is_none() || self.intensity <= 1e-4
     }
 
     /// LUT domain bounds and inverse span for GPU shaders.
@@ -95,6 +70,93 @@ impl ColorGradingSpec {
         } else {
             (0, 0, [0.0; 3], [1.0; 3])
         }
+    }
+}
+
+/// Resolved per-frame color grading parameters evaluated by Ika's compositing shaders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorGradingSpec {
+    pub kelvin: f32,
+    pub tint: f32,
+    pub exposure: f32,
+    pub highlight_recovery: f32,
+    pub contrast: f32,
+    pub midpoint: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub saturation: f32,
+    pub lift: [f32; 3],
+    pub gamma: [f32; 3],
+    pub gain: [f32; 3],
+    pub offset: [f32; 3],
+    pub lift_saturation: f32,
+    pub gamma_saturation: f32,
+    pub gain_saturation: f32,
+    pub hue_shift: f32,
+    pub vibrance: f32,
+    pub mix: f32,
+    pub hue_center: f32,
+    pub hue_range: f32,
+    pub luma_min: f32,
+    pub luma_max: f32,
+}
+
+impl Default for ColorGradingSpec {
+    fn default() -> Self {
+        Self {
+            kelvin: 5600.0,
+            tint: 0.0,
+            exposure: 0.0,
+            highlight_recovery: 0.0,
+            contrast: 1.0,
+            midpoint: 0.5,
+            highlights: 0.0,
+            shadows: 0.0,
+            saturation: 1.0,
+            lift: [0.0; 3],
+            gamma: [1.0; 3],
+            gain: [1.0; 3],
+            offset: [0.0; 3],
+            lift_saturation: 1.0,
+            gamma_saturation: 1.0,
+            gain_saturation: 1.0,
+            hue_shift: 0.0,
+            vibrance: 0.0,
+            mix: 1.0,
+            hue_center: 0.0,
+            hue_range: 1.0,
+            luma_min: 0.0,
+            luma_max: 1.0,
+        }
+    }
+}
+
+impl ColorGradingSpec {
+    /// White balance RGB multipliers derived from Kelvin and Tint relative to 5600K.
+    pub fn wb_gains(&self) -> [f32; 3] {
+        kelvin_tint_relative_gains(self.kelvin, self.tint, 5600.0)
+    }
+
+    pub fn is_identity(&self) -> bool {
+        let d = Self::default();
+        self.mix <= 1e-4
+            || ((self.kelvin - d.kelvin).abs() < 1e-3
+                && self.tint.abs() < 1e-4
+                && self.exposure.abs() < 1e-4
+                && self.highlight_recovery.abs() < 1e-4
+                && (self.contrast - 1.0).abs() < 1e-4
+                && self.highlights.abs() < 1e-4
+                && self.shadows.abs() < 1e-4
+                && (self.saturation - 1.0).abs() < 1e-4
+                && (self.lift_saturation - 1.0).abs() < 1e-4
+                && (self.gamma_saturation - 1.0).abs() < 1e-4
+                && (self.gain_saturation - 1.0).abs() < 1e-4
+                && self.lift.iter().all(|&v| v.abs() < 1e-4)
+                && self.gamma.iter().all(|&v| (v - 1.0).abs() < 1e-4)
+                && self.gain.iter().all(|&v| (v - 1.0).abs() < 1e-4)
+                && self.offset.iter().all(|&v| v.abs() < 1e-4)
+                && self.hue_shift.abs() < 1e-4
+                && self.vibrance.abs() < 1e-4)
     }
 }
 
@@ -156,13 +218,10 @@ pub enum BrawInputTransform {
     AsShot,
 }
 
-struct CachedLut {
-    modified: Option<SystemTime>,
-    len: u64,
-    lut: Result<Arc<CubeLut>, &'static str>,
-}
+type LutCacheKey = (PathBuf, Option<SystemTime>, u64);
+type LutCacheEntry = Result<Arc<CubeLut>, &'static str>;
 
-static LUT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedLut>>> = OnceLock::new();
+static LUT_CACHE: OnceLock<Mutex<Cache<LutCacheKey, (), LutCacheEntry>>> = OnceLock::new();
 
 /// Load a Cube or Sony Pictures Imageworks LUT, caching the result by file metadata.
 pub fn load_lut_cached(path: &str) -> Result<Option<Arc<CubeLut>>, String> {
@@ -173,41 +232,28 @@ pub fn load_lut_cached(path: &str) -> Result<Option<Arc<CubeLut>>, String> {
     let path_buf = PathBuf::from(trimmed);
     let lut_error = |error: &dyn std::fmt::Display| format!("LUT {trimmed}: {error}");
     let meta = std::fs::metadata(&path_buf).map_err(|error| lut_error(&error))?;
-    let modified = meta.modified().ok();
-    let len = meta.len();
+    let key = (path_buf.clone(), meta.modified().ok(), meta.len());
 
-    let cache = LUT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(entry) = guard.get(&path_buf)
-        && entry.modified == modified
-        && entry.len == len
+    let cache = LUT_CACHE.get_or_init(|| Mutex::new(Cache::new(usize::MAX, 32)));
+    if let Ok(mut guard) = cache.lock()
+        && let Some(entry) = guard.get(&key)
     {
-        return entry
-            .lut
-            .clone()
-            .map(Some)
-            .map_err(|error| lut_error(&error));
+        return entry.map(Some).map_err(|error| lut_error(&error));
     }
 
     let text = std::fs::read_to_string(&path_buf).map_err(|error| lut_error(&error))?;
-    let parsed = match path_buf.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("spi1d") => spi::parse_1d(&text),
-        Some(ext) if ext.eq_ignore_ascii_case("spi3d") => spi::parse_3d(&text),
-        _ => CubeLut::parse(&text),
-    }
-    .map(Arc::new);
+    let parsed = parse_lut(&path_buf, &text);
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 32 {
-            guard.clear();
-        }
-        guard.insert(
-            path_buf,
-            CachedLut {
-                modified,
-                len,
-                lut: parsed.clone(),
-            },
-        );
+        guard.insert(key, parsed.clone(), 0);
     }
     parsed.map(Some).map_err(|error| lut_error(&error))
+}
+
+pub fn parse_lut(path: &std::path::Path, text: &str) -> Result<Arc<CubeLut>, &'static str> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("spi1d") => spi::parse_1d(text),
+        Some(ext) if ext.eq_ignore_ascii_case("spi3d") => spi::parse_3d(text),
+        _ => CubeLut::parse(text),
+    }
+    .map(Arc::new)
 }

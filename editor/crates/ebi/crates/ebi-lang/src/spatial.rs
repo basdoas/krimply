@@ -1,27 +1,29 @@
 //! Register scene composition and world-space geometry for Ebi.
 use crate::{
     native::{self, Context},
-    prelude::{Builtin, element_parameters, parameter},
+    prelude::{Builtin, element_parameters, opt},
 };
 use ebi_core::{
-    Property, Type, Unit, Value,
+    Property, Type, Value,
+    args::Args,
     code::values::Native,
     math::{
         self,
-        projection::{self, Camera, Plot, Scene, Series, list_type},
+        projection::{self, Camera, Plot, Scene, Series},
     },
 };
 use imbl::OrdMap;
+mod view;
 
 pub(crate) fn builtins() -> impl Iterator<Item = Builtin> {
-    ["Scene3D", "Plot3D"]
+    view::builtins()
         .into_iter()
-        .map(|name| {
+        .chain(["Scene3D", "Plot3D"].into_iter().map(|name| {
             let mut parameters = vec![
-                parameter("series", list_type(Series::input_type()), false),
-                parameter("children", list_type(Series::input_type()), false),
-                parameter("depth", Type::Numeric(Unit::Number), false),
-                parameter("camera", Camera::ty(), false),
+                opt("series", Type::list(Series::input_type())),
+                opt("children", Type::list(Series::input_type())),
+                opt("depth", Type::number()),
+                opt("camera", Camera::ty()),
             ];
             parameters.extend(element_parameters());
             Builtin::pure(
@@ -31,7 +33,7 @@ pub(crate) fn builtins() -> impl Iterator<Item = Builtin> {
                 Type::Element,
                 scene,
             )
-        })
+        }))
         .chain(
             projection::native::Op::ALL
                 .into_iter()
@@ -60,17 +62,13 @@ fn scene(_name: &str, args: &OrdMap<String, Value>, context: Context<'_>) -> Res
     if args.contains_key("children") && args.contains_key("series") {
         return Err("Scene3D accepts objects as children or through series=".into());
     }
+    let a = Args::new(args);
     let scene = Scene {
-        camera: projection::native::camera(args.get("camera"))?,
-        depth: Scene::depth(
-            args.get("depth")
-                .map(|value| math::to_f64(value.number()?.value))
-                .transpose()?
-                .unwrap_or_else(Scene::full_depth),
-        )?,
-        series: args
+        camera: projection::native::camera(a.get("camera"))?,
+        depth: Scene::depth(a.f64_or("depth", Scene::full_depth())?)?,
+        series: a
             .get("children")
-            .or_else(|| args.get("series"))
+            .or_else(|| a.get("series"))
             .map(|series| Scene::read_series(series, context.limits.max_elements))
             .transpose()?
             .unwrap_or_default(),
@@ -80,13 +78,12 @@ fn scene(_name: &str, args: &OrdMap<String, Value>, context: Context<'_>) -> Res
 }
 
 pub(crate) fn retained_property(name: &str, field: &str) -> Option<Property> {
-    if !matches!(name, "Scene3D" | "Plot3D") {
-        return None;
-    }
-    match field {
-        "camera" => Some(Property::PlotCamera),
-        "depth" => Some(Property::PlotDepth),
-        "series" | "children" => Some(Property::PlotSeries),
+    match (name, field) {
+        ("Scene2D", "camera") => Some(Property::Camera2D),
+        ("Attach", "offset") => Some(Property::AttachmentOffset),
+        ("Scene3D" | "Plot3D", "camera") => Some(Property::PlotCamera),
+        ("Scene3D" | "Plot3D", "depth") => Some(Property::PlotDepth),
+        ("Scene3D" | "Plot3D", "series" | "children") => Some(Property::PlotSeries),
         _ => None,
     }
 }

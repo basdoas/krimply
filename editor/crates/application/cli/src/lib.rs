@@ -1,14 +1,17 @@
 #![recursion_limit = "256"]
 
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, fmt::Display, path::Path};
 
 mod agent;
 mod catalog;
 mod lsp;
-mod playback;
+mod manim_text;
 mod render;
-mod render_options;
 mod search;
+
+pub(crate) fn err_str(error: impl Display) -> String {
+    error.to_string()
+}
 
 /// Handle commands before GUI startup, leaving ordinary project launching intact.
 pub fn run_if_requested() -> Option<u8> {
@@ -21,18 +24,26 @@ pub fn run_if_requested() -> Option<u8> {
     let ebi = executable == "ebi";
     if !ebi {
         let name = arguments.peek()?.to_str().unwrap_or_default();
+        if name == "--manim-text" {
+            return Some(match manim_text::render() {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            });
+        }
         if !(name.starts_with('-')
             || matches!(name, "cli" | "schema")
             || shrimply_editing_api::commands::COMMANDS
                 .iter()
-                .any(|definition| definition.path.split_whitespace().next() == Some(name)))
+                .any(|def| def.path.split_whitespace().next() == Some(name)))
         {
             return None;
         }
     }
     #[cfg(windows)]
     if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
-        // Before diagnostics, native libraries, or the editing runtime start threads.
         unsafe { std::env::set_var("CUDA_MODULE_LOADING", "EAGER") };
     }
     Some(if ebi {

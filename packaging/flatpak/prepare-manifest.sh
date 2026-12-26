@@ -22,11 +22,18 @@ source_archive="$(realpath -- "$2")"
 test -f "$source_archive"
 cargo_offline="${SHRIMPLY_CARGO_OFFLINE:-false}"
 cargo_verbose="${SHRIMPLY_CARGO_VERBOSE:-false}"
-dev_build="${SHRIMPLY_DEV_BUILD:-0}"
+channel="${SHRIMPLY_RELEASE_CHANNEL:-}"
 [[ "$cargo_offline" == true || "$cargo_offline" == false ]]
 [[ "$cargo_verbose" == true || "$cargo_verbose" == false ]]
-[[ "$dev_build" == 0 || "$dev_build" == 1 ]]
-template="${FLATPAK_MANIFEST_TEMPLATE:-$source_root/dev.shrimply.Shrimply.yml}"
+[[ -z "$channel" || "$channel" == tumbleweed || "$channel" == dev ]]
+if [[ "$channel" == dev ]]; then
+    flatpak_app_id="dev.shrimply.Shrimply.Dev"
+    app_name="Shrimply Dev"
+else
+    flatpak_app_id="dev.shrimply.Shrimply"
+    app_name="Shrimply"
+fi
+template="$source_root/dev.shrimply.Shrimply.yml"
 grep -Fq '@SHRIMPLY_SOURCE@' "$template"
 grep -Fq '@SHRIMPLY_GIT_HASH@' "$template"
 
@@ -51,11 +58,14 @@ sed \
     -e "s|@SHRIMPLY_MANIM_REVISION@|$manim_revision|g" \
     -e "s|@SHRIMPLY_CARGO_OFFLINE@|$cargo_offline|g" \
     -e "s|@SHRIMPLY_CARGO_VERBOSE@|$cargo_verbose|g" \
-    -e "s|@SHRIMPLY_DEV_BUILD@|$dev_build|g" \
+    -e "s|^app-id: dev\.shrimply\.Shrimply$|app-id: $flatpak_app_id|" \
+    -e "s|@SHRIMPLY_RELEASE_CHANNEL@|$channel|g" \
+    -e "s|@SHRIMPLY_FLATPAK_APP_ID@|$flatpak_app_id|g" \
+    -e "s|@SHRIMPLY_APP_NAME@|$app_name|g" \
     -e "s|path: packaging/\(.*\)|path: '$source_root/packaging/\1'|" \
     -e "s|@SHRIMPLY_FFMPEG@|$ffmpeg_name|g" \
     "$template" > "$temporary"
-if grep -Eq '@SHRIMPLY_(SOURCE|GIT_HASH|SOURCE_TIME|SOURCE_MTIME|MANIM_REVISION|FFMPEG|CARGO_OFFLINE|CARGO_VERBOSE|DEV_BUILD)@' "$temporary"; then
+if grep -Eq '@SHRIMPLY_[A-Z_]+@' "$temporary"; then
     echo "Flatpak manifest contains unresolved source metadata" >&2
     exit 1
 fi

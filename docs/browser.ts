@@ -1,14 +1,15 @@
 import { createRouter, intentPreload, query, useLocation, useNavigate } from "@solidjs/router";
 import { createComponent, createMemo, createRenderEffect } from "solid-js";
 import { render } from "@solidjs/web";
-import { addCodeBlockCopy, updateCodeBlockLayout } from "../editor/crates/ebi/web/code-copy";
-import { formatEbiTranscript, highlightSource } from "../editor/crates/ebi/web/code-highlight";
-import { loadEbiRuntime, mountPlaygrounds } from "../editor/crates/ebi/web/playground";
+import { addCodeBlockCopy } from "../editor/crates/ebi/web/code-copy";
+import { mountPlaygrounds } from "../editor/crates/ebi/web/playground";
 import { closeHeaderControls, searchForm, searchInput } from "./header";
 
 const script = document.currentScript as HTMLScriptElement | null;
-const root = script ? new URL("../", script.src) : new URL("/docs/", location.href);
-const playground = new URL("_ebi/", root);
+const docsRoot = script ? new URL("../", script.src) : new URL("/docs/", location.href);
+const locale = document.documentElement.dataset.locale ?? "";
+const root = new URL(locale ? locale + "/" : "", docsRoot);
+const playground = new URL("_ebi/", docsRoot);
 
 function initToc(content: HTMLElement, signal: AbortSignal) {
   const toc = content.querySelector<HTMLDetailsElement>(".toc details");
@@ -68,7 +69,7 @@ function prepareLinks(area: ParentNode, base: URL) {
     }
     const url = new URL(href, base);
     link.href = url.href;
-    if (pageId(url)) link.setAttribute("link", "");
+    if (!link.hasAttribute("hreflang") && pageId(url)) link.setAttribute("link", "");
   }
   for (const asset of area.querySelectorAll("[src]")) {
     const url = new URL(asset.getAttribute("src")!, base).href;
@@ -83,45 +84,7 @@ function activate(search: string) {
   initSearch(content, search);
   initToc(content, session.signal);
   addCodeBlockCopy(content);
-  formatEbiBlocks(content, session.signal);
   mountPlaygrounds(content, playground, session.signal);
-}
-
-function formatEbiBlocks(content: HTMLElement, signal: AbortSignal) {
-  const blocks = content.querySelectorAll<HTMLElement>("pre > code:is(.language-ebi, .language-ebi-repl)");
-  if (!blocks.length) return;
-  // Pages with only static samples need the Ebi runtime once a sample is near the viewport.
-  const observer = new IntersectionObserver((entries) => {
-    const visible = entries.filter(({ isIntersecting }) => isIntersecting);
-    if (!visible.length) return;
-    for (const { target } of visible) observer.unobserve(target);
-    void loadEbiRuntime(playground).then((ebi) => {
-      if (signal.aborted) return;
-      for (const { target: code } of visible) {
-        try {
-          if (code.classList.contains("language-ebi-repl")) {
-            const transcript = code.cloneNode(true) as Element;
-            for (const prompt of transcript.querySelectorAll("[data-prompt]")) {
-              prompt.replaceWith(prompt.getAttribute("data-prompt")!);
-            }
-            const html = formatEbiTranscript(ebi, transcript.textContent);
-            if (html !== code.innerHTML) code.innerHTML = html;
-          } else {
-            const formatted = ebi.format_source(code.textContent);
-            if (formatted === code.textContent) continue;
-            code.innerHTML = highlightSource(ebi, formatted);
-          }
-          updateCodeBlockLayout(code.closest(".code-block")!, code.textContent);
-        } catch (error) {
-          console.warn("Could not format an Ebi documentation sample", error);
-        }
-      }
-    }).catch((error) => {
-      if (!signal.aborted) console.warn("Could not load the Ebi formatter", error);
-    });
-  }, { rootMargin: "160px 0px" });
-  for (const code of blocks) observer.observe(code);
-  signal.addEventListener("abort", () => observer.disconnect(), { once: true });
 }
 
 const initial = { id: currentId, content: content.cloneNode(true) as HTMLElement, title: document.title };
@@ -241,8 +204,11 @@ function renderSearchResults(query: string, results: HTMLOListElement, status: H
       item.append(link, preview);
       results.append(item);
     }
-    status.textContent = matches.length ? matches.length + (matches.length === 1 ? " result" : " results") : "No results found.";
+    const countLabel = matches.length === 1 ? status.dataset.one! : status.dataset.many!;
+    status.textContent = matches.length
+      ? countLabel.replace("{count}", String(matches.length))
+      : status.dataset.empty!;
   } catch {
-    status.textContent = "Search is unavailable.";
+    status.textContent = status.dataset.unavailable!;
   }
 }

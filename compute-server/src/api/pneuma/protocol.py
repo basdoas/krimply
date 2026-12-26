@@ -1,15 +1,12 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import Field, TypeAdapter, model_validator
 
-from api.media import AudioUpload
+from api.media import AudioUpload, raw_audio_bytes
+from api.protocol import ErrorEvent, ModelProgressEvent, ModelResultEvent, ProtocolModel, QueuedEvent
 
 type PitchMethod = Literal["crepe", "rmvpe", "fcpe", "swift-f0"]
 type WorkerState = Literal["stopped", "loading", "converting", "ready"]
-
-
-class ProtocolModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
 
 
 class ModelMetadata(ProtocolModel):
@@ -23,10 +20,6 @@ class ModelInfo(ProtocolModel):
     metadata: ModelMetadata = ModelMetadata()
 
 
-class ModelsResponse(ProtocolModel):
-    models: list[ModelInfo]
-
-
 class ConversionRequest(ProtocolModel):
     model: str = Field(min_length=1, max_length=255)
     audio: bytes | AudioUpload
@@ -38,8 +31,7 @@ class ConversionRequest(ProtocolModel):
 
     @model_validator(mode="after")
     def validate_audio_size(self) -> "ConversionRequest":
-        data = self.audio if isinstance(self.audio, bytes) else self.audio.data
-        if not 0 < len(data) <= 64 * 1024 * 1024:
+        if not 0 < len(raw_audio_bytes(self.audio)) <= 64 * 1024 * 1024:
             raise ValueError("Audio must be between 1 byte and 64 MiB")
         return self
 
@@ -48,36 +40,11 @@ class ConvertedAudio(ProtocolModel):
     wav: bytes = Field(min_length=44)
 
 
-class ProgressEvent(ProtocolModel):
-    kind: Literal["progress"] = "progress"
-    message: str
-    model: str
-    state: WorkerState
+class ProgressEvent(ModelProgressEvent[str, WorkerState]): ...
+class ResultEvent(ModelResultEvent[ConvertedAudio]): ...
 
 
-class ResultEvent(ProtocolModel):
-    kind: Literal["result"] = "result"
-    result: ConvertedAudio
-
-
-class ErrorEvent(ProtocolModel):
-    kind: Literal["error"] = "error"
-    code: str
-    message: str
-
-
-class QueuedEvent(ProtocolModel):
-    kind: Literal["queued"] = "queued"
-    position: int = Field(ge=1)
-
-
-type WorkerEvent = Annotated[
-    ProgressEvent | ResultEvent | ErrorEvent, Field(discriminator="kind")
-]
-type StreamEvent = Annotated[
-    QueuedEvent | ProgressEvent | ResultEvent | ErrorEvent,
-    Field(discriminator="kind"),
-]
-
+type WorkerEvent = Annotated[ProgressEvent | ResultEvent | ErrorEvent, Field(discriminator="kind")]
+type StreamEvent = Annotated[QueuedEvent | ProgressEvent | ResultEvent | ErrorEvent, Field(discriminator="kind")]
 CONVERSION_REQUEST_VALIDATOR = TypeAdapter(ConversionRequest)
 WORKER_EVENT_VALIDATOR = TypeAdapter(WorkerEvent)

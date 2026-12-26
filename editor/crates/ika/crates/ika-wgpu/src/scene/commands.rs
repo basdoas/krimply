@@ -3,21 +3,22 @@ pub use ika_compositing::{Region, RetainedLayers};
 use panko::{Affine2, Color, LayerBlendMode, Vec2, Vec3};
 use std::sync::Arc;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Clip {
     pub inverse: Affine2,
     pub bounds: Rect,
     pub corners: Corners,
+    pub exclude: bool,
 }
 
 impl Clip {
     pub fn contains(&self, point: Vec2) -> bool {
         let local = self.inverse.transform_point2(point);
-        box_contains(self.bounds, self.corners, local.to_array())
+        box_contains(self.bounds, self.corners, local.to_array()) != self.exclude
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 #[repr(u32)]
 pub enum Spread {
     #[default]
@@ -26,14 +27,68 @@ pub enum Spread {
     Repeat,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Gradient {
     Linear([f32; 3]),
     Radial { inverse: Affine2, focus: Vec2 },
 }
 
+#[derive(Clone, PartialEq)]
+pub enum BrushStops {
+    Solid([f32; 5]),
+    Gradient(Vec<[f32; 5]>),
+}
+
+impl BrushStops {
+    fn capacity_bytes(&self) -> usize {
+        match self {
+            Self::Solid(_) => 0,
+            Self::Gradient(stops) => stops.capacity() * size_of::<[f32; 5]>(),
+        }
+    }
+}
+
+impl std::ops::Deref for BrushStops {
+    type Target = [[f32; 5]];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Solid(stop) => std::slice::from_ref(stop),
+            Self::Gradient(stops) => stops,
+        }
+    }
+}
+
+impl std::ops::DerefMut for BrushStops {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Solid(stop) => std::slice::from_mut(stop),
+            Self::Gradient(stops) => stops,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a BrushStops {
+    type Item = &'a [f32; 5];
+    type IntoIter = std::slice::Iter<'a, [f32; 5]>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut BrushStops {
+    type Item = &'a mut [f32; 5];
+    type IntoIter = std::slice::IterMut<'a, [f32; 5]>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Brush {
-    pub stops: Vec<[f32; 5]>,
+    pub stops: BrushStops,
     pub(super) gradient: Gradient,
     pub(super) spread: Spread,
 }
@@ -63,12 +118,16 @@ impl Brush {
 
     pub fn solid(color: Color) -> Self {
         let [r, g, b, a] = color.to_array();
-        Self::linear(vec![[r, g, b, a, 0.]], [0.; 3], Spread::Pad)
+        Self {
+            stops: BrushStops::Solid([r, g, b, a, 0.]),
+            gradient: Gradient::Linear([0.; 3]),
+            spread: Spread::Pad,
+        }
     }
 
     pub fn linear(stops: Vec<[f32; 5]>, axis: [f32; 3], spread: Spread) -> Self {
         Self {
-            stops,
+            stops: BrushStops::Gradient(stops),
             gradient: Gradient::Linear(axis),
             spread,
         }
@@ -77,7 +136,7 @@ impl Brush {
     pub fn radial(stops: Vec<[f32; 5]>, inverse: Affine2, focus: Vec2, spread: Spread) -> Self {
         let focus = panko::math::gradient::radial_focus(focus);
         Self {
-            stops,
+            stops: BrushStops::Gradient(stops),
             gradient: Gradient::Radial { inverse, focus },
             spread,
         }
@@ -131,8 +190,10 @@ impl Brush {
 }
 
 /// Tessellated 2D geometry with optional depth and lighting.
+#[derive(Clone)]
 pub struct Geometry {
     pub mesh: Arc<Mesh>,
+    pub outline: Option<Box<crate::canvas::PreparedFill>>,
     pub depth: Option<[f32; 3]>,
     pub normal: Option<[f32; 3]>,
     pub transform: Affine2,
@@ -151,28 +212,49 @@ impl Geometry {
         (self.brush.alpha(local) * self.opacity > 0.).then_some(local)
     }
 
-    pub fn bitmap_pixel(
-        &self,
-        local: Vec2,
-        [width, height]: [u32; 2],
-        pixels: &[u8],
-    ) -> Option<[u8; 4]> {
+    pub fn bitmap_pixel(&self, local: Vec2, size: [u32; 2], pixels: &[u8]) -> Option<[u8; 4]> {
+        let index = self.bitmap_index(local, size)?;
+        pixels.as_chunks::<4>().0.get(index).copied()
+    }
+
+    pub(crate) fn bitmap_index(&self, local: Vec2, [width, height]: [u32; 2]) -> Option<usize> {
         let x = (local.x - self.bounds.min.x) / self.bounds.width() * width as f32;
         let y = (local.y - self.bounds.min.y) / self.bounds.height() * height as f32;
-        if x >= 0. && y >= 0. && x < width as f32 && y < height as f32 {
-            let [pixel, ..] = pixels[(y as usize * width as usize + x as usize) * 4..]
-                .as_chunks::<4>()
-                .0
-            else {
-                return None;
-            };
-            Some(*pixel)
-        } else {
-            None
-        }
+        (x >= 0. && y >= 0. && x < width as f32 && y < height as f32)
+            .then(|| y as usize * width as usize + x as usize)
     }
 
     pub fn mesh_contains(&self, point: Vec2, local: Vec2, tolerance: f32) -> bool {
+        if let Some(fill) = &self.outline {
+            let mut winding = 0i32;
+            let tol_sq = tolerance * tolerance;
+            for &[ax, ay, bx, by] in fill.edges.iter() {
+                if (ay > local.y) != (by > local.y)
+                    && ax + (local.y - ay) * (bx - ax) / (by - ay) > local.x
+                {
+                    winding += if by > ay { 1 } else { -1 };
+                }
+                if tolerance > 0. {
+                    let a = self.transform.transform_point2(Vec2::new(ax, ay));
+                    let b = self.transform.transform_point2(Vec2::new(bx, by));
+                    let edge = b - a;
+                    let len_sq = edge.length_squared();
+                    let t = if len_sq > 0. {
+                        ((point - a).dot(edge) / len_sq).clamp(0., 1.)
+                    } else {
+                        0.
+                    };
+                    if point.distance_squared(a + t * edge) <= tol_sq {
+                        return true;
+                    }
+                }
+            }
+            return if fill.even_odd {
+                winding % 2 != 0
+            } else {
+                winding != 0
+            };
+        }
         for triangle in self.mesh.indices.as_chunks::<3>().0 {
             let [a, b, c] =
                 triangle.map(|index| Vec2::from_array(self.mesh.vertices[index as usize]));
@@ -200,9 +282,11 @@ impl Geometry {
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.mesh.vertices.capacity() * size_of::<[f32; 2]>()
-            + self.mesh.indices.capacity() * size_of::<u32>()
-            + self.brush.stops.capacity() * size_of::<[f32; 5]>()
+        self.outline
+            .as_ref()
+            .map_or(0, |fill| fill.retained_bytes())
+            + ika_2d::mesh_bytes(&self.mesh)
+            + self.brush.stops.capacity_bytes()
             + self.clips.capacity() * size_of::<Clip>()
     }
 
@@ -210,7 +294,7 @@ impl Geometry {
         self.depth.is_some()
             && self.normal.is_none()
             && self.opacity == 1.
-            && matches!(self.brush.stops.as_slice(), [[_, _, _, 1., _]])
+            && matches!(&*self.brush.stops, [[_, _, _, 1., _]])
             && self
                 .clips
                 .iter()
@@ -223,7 +307,7 @@ pub struct Projection<'a> {
     pub positions: &'a [[f32; 3]],
     pub normals: &'a [[f32; 3]],
     pub zoom: f32,
-    pub weight_z: f32,
+    pub weight: [f32; 2],
     pub clip_depth: [f32; 2],
 }
 
@@ -249,7 +333,19 @@ pub enum MeshPixels<'a> {
     Linear16(&'a [u8]),
 }
 
+/// A diffuse surface with optional base-color texture. Colors are linear RGBA.
+pub struct MeshSurface {
+    pub colors: Vec<u32>,
+    pub uvs: Vec<[f32; 2]>,
+    pub atlas: [f32; 4],
+    pub wrap: [u32; 2],
+    pub alpha_cutoff: Option<f32>,
+    pub nearest: bool,
+    pub texture: Option<crate::canvas::Bitmap>,
+}
+
 pub struct ProgrammableMesh<'a> {
+    pub surface: Option<&'a MeshSurface>,
     pub projection: Projection<'a>,
     pub indices: &'a [u32],
     pub camera: [[f32; 4]; 3],
@@ -284,11 +380,15 @@ pub enum ImageSampling {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TileSampling {
+    /// A device-aligned immutable display list, composed premultiplied at 1:1.
+    Retained,
+    /// Device-aligned coverage. Apply the destination brush to the cached alpha.
+    RetainedMask,
+    /// Immutable premultiplied display list, linearly sampled when scaled.
+    RetainedLinear,
     Repeat,
-    Resolve2x,
-    Resolve4x,
-    /// Retain the resolved texture across frames. The artwork must be immutable.
-    CachedResolve4x,
+    /// Cached 1x coverage mask sampled linearly for high-DPI displays.
+    CachedMask,
     CachedMask4x,
 }
 
@@ -296,13 +396,33 @@ impl TileSampling {
     pub(crate) const CACHE_PIXEL_LIMIT: usize = 256 * 1024;
     pub(crate) const FRAME_PIXEL_LIMIT: usize = 16 * 1024 * 1024;
 
+    pub(crate) fn is_retained(self) -> bool {
+        matches!(
+            self,
+            Self::Retained | Self::RetainedMask | Self::RetainedLinear
+        )
+    }
+
     pub const fn scale(self) -> u32 {
         match self {
-            Self::Repeat => 1,
-            Self::Resolve2x => 2,
-            Self::Resolve4x | Self::CachedResolve4x | Self::CachedMask4x => 4,
+            Self::Retained
+            | Self::RetainedMask
+            | Self::RetainedLinear
+            | Self::Repeat
+            | Self::CachedMask => 1,
+            Self::CachedMask4x => 4,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GlyphBlend {
+    Normal,
+    PlusDarker,
+    Prominent,
+    /// Smooth with the actual ink. An opaque solid fill, when known,
+    /// supplies the RGB bytes for half-precision source-over.
+    Tinted(Option<u32>),
 }
 
 pub enum Image<'a> {
@@ -323,9 +443,18 @@ pub enum Image<'a> {
     /// A texture imported on this renderer's device for the current submission.
     Input(u64),
     #[cfg(target_arch = "wasm32")]
+    ExternalVideo(&'a wgpu::ExternalTexture, ImageSampling),
+    #[cfg(target_arch = "wasm32")]
     WebVideo {
         frame: &'a wgpu::ExternalImageSource,
         id: u32,
+        sampling: ImageSampling,
+    },
+    GlyphMask {
+        blend: GlyphBlend,
+        revision: u64,
+        size: [u32; 2],
+        pixels: &'a [u8],
     },
     /// Repeated single-byte alpha coverage tinted by the geometry's normal brush.
     AlphaPattern {
@@ -350,14 +479,14 @@ pub struct Shader<'a> {
 }
 
 /// A WGSL surface function. See [`super::materials`] for its inputs and compositing rules.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Material<'a> {
     pub wgsl: &'a str,
     pub inputs: [[f32; 4]; 4],
     pub backdrop: Option<Backdrop>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Backdrop {
     Raw,
     /// Gaussian standard deviation and maximum sample displacement in device pixels.
@@ -388,9 +517,16 @@ impl LayerValues {
     pub fn new(samples: impl Into<std::sync::Arc<[f32]>>) -> Self {
         let samples = samples.into();
         let key = shrimply_resource_pipeline::fingerprint::digest(bytemuck::cast_slice(&samples));
+        Self::with_key(key, samples)
+    }
+
+    pub fn with_key(
+        key: impl Into<std::sync::Arc<str>>,
+        samples: impl Into<std::sync::Arc<[f32]>>,
+    ) -> Self {
         Self {
             key: key.into(),
-            samples,
+            samples: samples.into(),
         }
     }
 }
@@ -424,6 +560,7 @@ pub enum LayerEffect {
     #[default]
     Normal,
     Pixel(ika_compositing::PixelEffect),
+    Compute(Arc<ika_compositing::compute::Filter>),
     Blend(LayerBlendMode),
     BlendLinear(LayerBlendMode),
     Composite {
@@ -476,6 +613,7 @@ pub enum LayerEffect {
     /// Keep the destination through the resolved layer’s alpha or luminance.
     Mask {
         luminance: bool,
+        invert: bool,
     },
     /// Apply a four-row RGBA transform to the resolved straight color.
     ColorMatrix {
@@ -484,6 +622,13 @@ pub enum LayerEffect {
     },
     /// Move the resolved layer by a device-space vector, clearing newly exposed pixels.
     Offset(Vec2),
+    /// Signed normalized edge stretch, positive at the left and top.
+    /// Each axis stretches inside its own normalized interval, preserving frozen panes.
+    Stretch {
+        amount: Vec2,
+        origin: Vec2,
+        extent: Vec2,
+    },
     /// Gaussian sampling along the resolved layer's device-space direction.
     DirectionalBlur {
         sigma: Vec2,
@@ -507,13 +652,14 @@ pub enum LayerEffect {
 }
 
 impl LayerEffect {
+    pub(crate) fn is_filter(&self) -> bool {
+        matches!(self, Self::Pixel(_) | Self::Compute(_))
+    }
+
     pub(crate) fn is_normal(&self) -> bool {
         matches!(
             self,
-            Self::Normal
-                | Self::Blend(
-                    LayerBlendMode::PassThrough | LayerBlendMode::Normal | LayerBlendMode::Dissolve
-                )
+            Self::Normal | Self::Blend(LayerBlendMode::PassThrough | LayerBlendMode::Normal)
         )
     }
 
@@ -539,12 +685,13 @@ pub trait DrawCommand: Sized {
             Command::Layer {
                 commands, effect, ..
             } => {
-                (effect.is_normal() || matches!(effect, LayerEffect::Pixel(_)))
+                (effect.is_normal() || effect.is_filter())
                     && commands.iter().any(Self::reads_backdrop)
             }
             Command::Replay(commands) => commands.iter().any(Self::reads_backdrop),
-            Command::Canvas(list) => list.items().iter().any(DrawCommand::reads_backdrop),
+            Command::Canvas(list) => list.reads_backdrop(),
             Command::Draw { .. }
+            | Command::Discs { .. }
             | Command::Mesh { .. }
             | Command::Stroke { .. }
             | Command::Tile { .. } => false,
@@ -558,6 +705,11 @@ pub enum Command<'a, C> {
         geometry: &'a Geometry,
         projection: Option<Projection<'a>>,
         image: Option<Image<'a>>,
+    },
+    /// Flat, individually colored circles in painter order, sharing one transform and clip stack.
+    Discs {
+        geometry: &'a Geometry,
+        discs: &'a [ika_2d::Disc],
     },
     Mesh {
         geometry: &'a Geometry,
@@ -573,12 +725,15 @@ pub enum Command<'a, C> {
         commands: &'a [C],
         size: [u32; 2],
         identity: u64,
+        /// Earlier revision whose same-size backing can be repainted.
+        replaces: Option<u64>,
         uv: Option<Affine2>,
         sampling: TileSampling,
     },
     Material {
         geometry: &'a Geometry,
         material: Material<'a>,
+        values: Option<&'a LayerValues>,
     },
     Layer {
         depth: bool,

@@ -1,12 +1,12 @@
-use crate::{DecodeControl, DecodeControls, DecodeMode, DecodedVisual, NextFrame, VideoFrame};
-use ffmpeg_next::{self as ffmpeg, sys};
-use panko_core::{Fraction, Time, fraction_new, time_from_frame};
+use crate::{
+    DecodeControl, DecodeControls, DecodeMode, DecodedVisual, NextFrame,
+    session::{IndexedCursor, is_superseded, validate_frame_geometry, wrap_packed_frame},
+};
+use ffmpeg_next as ffmpeg;
+use panko_core::{Fraction, Time, fraction_new};
 use shrimply_asset::{AssetSnapshot, ReadSeek};
 use shrimply_braw::{ClipIndex, DecodeScale, DevelopOptions};
-use std::{
-    ffi::c_void,
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const FRAME_PADDING: usize = 64;
 const RGBA8_BYTES_PER_PIXEL: u32 = 4;
@@ -17,6 +17,14 @@ type BufferPool = Arc<Mutex<Vec<Vec<u8>>>>;
 struct PooledFrame {
     bytes: Vec<u8>,
     pool: BufferPool,
+}
+
+impl Drop for PooledFrame {
+    fn drop(&mut self) {
+        if !self.bytes.is_empty() {
+            recycle_buffer(&self.pool, std::mem::take(&mut self.bytes));
+        }
+    }
 }
 
 static HEADLESS_GPU: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
@@ -68,7 +76,7 @@ pub(crate) struct BrawSession {
     decoder: Option<shrimply_braw::Decoder>,
     packet_buf: Vec<u8>,
     frame_pool: BufferPool,
-    next: u64,
+    cursor: IndexedCursor,
 }
 
 impl BrawSession {
@@ -96,16 +104,16 @@ impl BrawSession {
             .open_reader()
             .map_err(|error| format!("Open BRAW file {}: {error}", source.path().display()))?;
         let index = ClipIndex::parse(&mut reader).map_err(|error| error.to_string())?;
-        let pixels = u64::from(index.width) * u64::from(index.height);
-        if pixels == 0
-            || index.width > i32::MAX as u32
-            || index.height > i32::MAX as u32
-            || pixel_limit.is_some_and(|limit| pixels > limit.max(0) as u64)
-            || index.frames.is_empty()
-        {
+        validate_frame_geometry(index.width, index.height, pixel_limit, "BRAW")?;
+        if index.frames.is_empty() {
             return Err("BRAW reported invalid video dimensions or timing".into());
         }
         let options = DevelopOptions::from_clip_metadata(&index.metadata);
+        let (num, den) = index.frame_rate();
+        let cursor = IndexedCursor::new(
+            index.frames.len() as u64,
+            fraction_new(i64::from(num), i64::from(den)),
+        );
         Ok(Some(Self {
             source: source.clone(),
             reader,
@@ -115,7 +123,7 @@ impl BrawSession {
             decoder: None,
             packet_buf: Vec::new(),
             frame_pool: Arc::new(Mutex::new(Vec::new())),
-            next: 0,
+            cursor,
         }))
     }
 
@@ -127,22 +135,20 @@ impl BrawSession {
     }
 
     pub(crate) fn frame_rate(&self) -> Fraction {
-        let (num, den) = self.index.frame_rate();
-        fraction_new(i64::from(num), i64::from(den))
+        self.cursor.frame_rate()
     }
 
     pub(crate) fn duration(&self) -> Option<Time> {
-        time_from_frame(self.index.frames.len() as u64, self.frame_rate())
+        self.cursor.duration()
     }
 
     pub(crate) fn next_frame_time(&self) -> Option<Time> {
-        (self.next < self.index.frames.len() as u64)
-            .then(|| time_from_frame(self.next, self.frame_rate()))
-            .flatten()
+        self.cursor.next_frame_time()
     }
 
-    pub(crate) fn seek(&mut self, time: Time) {
-        self.next = time.as_frame(self.frame_rate());
+    pub(crate) fn seek(&mut self, time: Time) -> Result<(), String> {
+        self.cursor.seek(time);
+        Ok(())
     }
 
     fn scale_for_mode(&self, mode: DecodeMode) -> DecodeScale {
@@ -169,24 +175,18 @@ impl BrawSession {
         controls: DecodeControls<'_>,
         scale: DecodeScale,
     ) -> Result<NextFrame, String> {
-        let superseded = || {
-            controls
-                .iter()
-                .flatten()
-                .any(|control| control.superseded())
-        };
-        if superseded() {
+        if is_superseded(controls) {
             return Ok(NextFrame::Superseded);
         }
         let Some(time) = self.next_frame_time() else {
             return Ok(NextFrame::EndOfStream);
         };
-        self.source.verify_current()?;
-        let frame_idx = usize::try_from(self.next).map_err(|_| "BRAW frame index overflow")?;
+        let frame_idx =
+            usize::try_from(self.cursor.next).map_err(|_| "BRAW frame index overflow")?;
         self.index
             .read_frame(&mut self.reader, frame_idx, &mut self.packet_buf)
             .map_err(|error| error.to_string())?;
-        if superseded() {
+        if is_superseded(controls) {
             return Ok(NextFrame::Superseded);
         }
 
@@ -200,28 +200,38 @@ impl BrawSession {
             }
         };
         self.options.scale = scale;
-        let mut rgba_bytes = self
-            .frame_pool
-            .lock()
-            .ok()
-            .and_then(|mut pool| pool.pop())
-            .unwrap_or_default();
+        let mut pooled = PooledFrame {
+            bytes: self
+                .frame_pool
+                .lock()
+                .ok()
+                .and_then(|mut pool| pool.pop())
+                .unwrap_or_default(),
+            pool: self.frame_pool.clone(),
+        };
         let decode_result = decoder.decode_rgba8_into(
             &self.packet_buf,
             &self.options,
             FRAME_PADDING,
-            &mut rgba_bytes,
+            &mut pooled.bytes,
         );
         self.options.scale = DecodeScale::Full;
         let (width, height) = decode_result.map_err(|error| error.to_string())?;
 
-        if superseded() {
-            recycle_buffer(&self.frame_pool, rgba_bytes);
+        if is_superseded(controls) {
             return Ok(NextFrame::Superseded);
         }
         self.source.verify_current()?;
-        let frame = frame_from_rgba8(width, height, rgba_bytes, self.frame_pool.clone())?;
-        self.next += 1;
+        let frame = wrap_packed_frame(
+            [width, height],
+            RGBA8_BYTES_PER_PIXEL,
+            FRAME_PADDING,
+            ffmpeg::format::Pixel::RGBA,
+            pooled,
+            |pooled| (pooled.bytes.as_mut_ptr(), pooled.bytes.len()),
+            "BRAW RGBA8 frame",
+        )?;
+        self.cursor.next += 1;
         Ok(NextFrame::Frame((time, Arc::new(frame))))
     }
 
@@ -235,22 +245,16 @@ impl BrawSession {
         let scale = self.scale_for_mode(mode);
         let (full_w, full_h) = self.dimensions();
         let factor = scale.factor();
-        let expected_w = (full_w / factor).max(1);
-        let expected_h = (full_h / factor).max(1);
-        if let Some(frame) = cached
-            && !controls
-                .iter()
-                .flatten()
-                .any(|control| control.superseded())
-            && time_from_frame(index, self.frame_rate()) == Some(frame.0)
-            && frame.1.native().width() == expected_w
-            && frame.1.native().height() == expected_h
+        let expected = ((full_w / factor).max(1), (full_h / factor).max(1));
+        if let Some(hit) =
+            self.cursor
+                .cached_hit(index, cached, controls, &self.source, |frame| {
+                    (frame.1.native().width(), frame.1.native().height()) == expected
+                })?
         {
-            self.source.verify_current()?;
-            self.next = index.saturating_add(1);
-            return Ok(NextFrame::Frame(frame));
+            return Ok(NextFrame::Frame(hit));
         }
-        self.next = index;
+        self.cursor.next = index;
         self.decode_next_frame(controls, scale)
     }
 }
@@ -261,53 +265,4 @@ fn recycle_buffer(pool: &BufferPool, bytes: Vec<u8>) {
     {
         guard.push(bytes);
     }
-}
-
-fn frame_from_rgba8(
-    width: u32,
-    height: u32,
-    bytes: Vec<u8>,
-    pool: BufferPool,
-) -> Result<VideoFrame, String> {
-    let stride = width
-        .checked_mul(RGBA8_BYTES_PER_PIXEL)
-        .filter(|value| *value <= i32::MAX as u32)
-        .ok_or("Invalid BRAW RGBA8 stride")?;
-    if u64::from(stride) * u64::from(height) + FRAME_PADDING as u64 != bytes.len() as u64 {
-        recycle_buffer(&pool, bytes);
-        return Err("Invalid BRAW RGBA8 frame layout".into());
-    }
-    let length = bytes.len();
-    let owner = Box::into_raw(Box::new(PooledFrame { bytes, pool }));
-    let data = unsafe { (*owner).bytes.as_mut_ptr() };
-    let buffer = unsafe {
-        sys::av_buffer_create(
-            data,
-            length,
-            Some(release_rgba8),
-            owner.cast::<c_void>(),
-            sys::AV_BUFFER_FLAG_READONLY,
-        )
-    };
-    if buffer.is_null() {
-        unsafe { release_rgba8(owner.cast::<c_void>(), data) };
-        return Err("Could not retain BRAW video frame".into());
-    }
-    let mut frame = ffmpeg::frame::Video::empty();
-    frame.set_format(ffmpeg::format::Pixel::RGBA);
-    frame.set_width(width);
-    frame.set_height(height);
-    frame.set_color_range(ffmpeg::color::Range::JPEG);
-    unsafe {
-        let raw = &mut *frame.as_mut_ptr();
-        raw.buf[0] = buffer;
-        raw.data[0] = data;
-        raw.linesize[0] = stride as i32;
-    }
-    VideoFrame::new(frame)
-}
-
-unsafe extern "C" fn release_rgba8(owner: *mut c_void, _: *mut u8) {
-    let pooled = unsafe { Box::from_raw(owner.cast::<PooledFrame>()) };
-    recycle_buffer(&pooled.pool, pooled.bytes);
 }

@@ -1,92 +1,57 @@
+#[cfg(not(target_arch = "wasm32"))]
 use hashbrown::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 mod av;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod interchange;
+#[cfg(not(target_arch = "wasm32"))]
 mod staging;
+#[cfg(not(target_arch = "wasm32"))]
 pub use staging::{StagedSource, stage_source, stage_source_in};
 #[cfg(test)]
 mod ebi_tests;
 #[cfg(test)]
 mod portable_tests;
+#[cfg(not(target_arch = "wasm32"))]
 pub use av::{remux_to_mp4, video_dimensions};
+#[cfg(not(target_arch = "wasm32"))]
 pub use interchange::{image_kind, image_reference, interchange_path, save_interchange_project};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use panko::UVec2;
 use panko_core::Fraction;
-use shrimply_resource_pipeline::{JobContext, Pipeline, Processor, Subscription};
+use shrimply_project_document::CanvasSize;
+#[cfg(not(target_arch = "wasm32"))]
+use shrimply_resource_pipeline::process::ProcessTask;
 
 use shrimply_project_document::project::{
-    Asset, AssetSnapshot, AudioItem, CanvasSize, CaptionItem, LayerVisibility, LayeredImageItem,
-    Project, RepeatStrategy, ResolvedTransform, Time, Transform, VideoItem, VideoItemContent,
-    VisualModifier, default_playback_speed,
+    Asset, AssetSnapshot, AudioItem, CaptionItem, KritaMode, LayerVisibility, LayeredImageItem,
+    Project, RepeatStrategy, ResolvedTransform, Time, VideoItem, VideoItemContent, VisualModifier,
 };
 use shrimply_project_document::timeline_search;
 use shrimply_property_model::timeline_value::*;
-use shrimply_visual_modifiers::{
-    ModifierEffect, RasterModifierEffect,
-    color_grading::{ColorGradingModifier, ColorGradingTransfer},
-    scene_3d::Scene3dModifierEffect,
-};
+use shrimply_visual_modifiers::{ModifierEffect, scene_3d::Scene3dModifierEffect};
+#[cfg(not(target_arch = "wasm32"))]
+use shrimply_visual_modifiers::{RasterModifierEffect, color_grading::ColorGradingTransfer};
 
 use shrimply_timeline_edit::{ItemKey, TrackKind, insert_sorted, next_group_id};
 
-static INSPECTION_CACHE: OnceLock<Mutex<HashMap<InspectionKey, MediaInfo>>> = OnceLock::new();
-static INSPECTIONS: OnceLock<Pipeline<InspectionKey, MediaInspector>> = OnceLock::new();
-static INSPECTION_WORKERS: OnceLock<std::sync::mpsc::Sender<shrimply_resource_pipeline::Job>> =
-    OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+type Inspection = ProcessTask<Arc<MediaInfo>>;
 
-const MEDIA_INSPECTION_THREADS: usize = 2;
-
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct InspectionKey {
+struct InspectionKey {
     path: PathBuf,
     canvas_width: u32,
     canvas_height: u32,
     default_visual_duration_nanos: i128,
-}
-
-struct MediaInspector;
-
-impl Processor<InspectionKey> for MediaInspector {
-    type Progress = ();
-    type Output = MediaInfo;
-
-    fn process(
-        &self,
-        key: InspectionKey,
-        _context: &JobContext<Self::Progress>,
-    ) -> Result<Self::Output, String> {
-        approve_inspection(&key.path)?;
-        if let Some(info) = INSPECTION_CACHE
-            .get_or_init(Mutex::default)
-            .lock()
-            .expect("media inspection cache lock poisoned")
-            .get(&key)
-            .filter(|info| {
-                file_kind(&key.path) != Some(FileKind::Visual(VisualMediaKind::Ebi))
-                    && info.snapshot.ensure_current().is_ok()
-            })
-            .cloned()
-        {
-            return Ok(info);
-        }
-        let info = inspect(
-            key.path.clone(),
-            CanvasSize {
-                width: key.canvas_width,
-                height: key.canvas_height,
-            },
-            Time::from_nanos_i128(key.default_visual_duration_nanos),
-        )?;
-        INSPECTION_CACHE
-            .get_or_init(Mutex::default)
-            .lock()
-            .expect("media inspection cache lock poisoned")
-            .insert(key, info.clone());
-        Ok(info)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,6 +69,7 @@ pub enum VisualMediaKind {
     AnimatedImage,
     Gif,
     Svg,
+    Asciinema,
     Pdf,
     Manim,
     Ebi,
@@ -128,6 +94,43 @@ pub struct MediaInfo {
     pub caption_cues: Vec<VttCue>,
 }
 
+impl MediaInfo {
+    fn new(source: Asset, snapshot: AssetSnapshot, duration: Time) -> Self {
+        Self {
+            source,
+            snapshot,
+            project_file: None,
+            duration,
+            video_streams: 0,
+            audio_streams: 0,
+            visual_kind: None,
+            video_sizes: Vec::new(),
+            video_fps: None,
+            layered_image_layers: Vec::new(),
+            caption_cues: Vec::new(),
+        }
+    }
+
+    fn single_visual(
+        source: Asset,
+        snapshot: AssetSnapshot,
+        duration: Time,
+        kind: VisualMediaKind,
+        size: UVec2,
+    ) -> Self {
+        Self {
+            visual_kind: Some(kind),
+            video_streams: 1,
+            video_sizes: vec![size],
+            ..Self::new(source, snapshot, duration)
+        }
+    }
+}
+
+fn clamped_canvas(canvas_size: CanvasSize) -> UVec2 {
+    UVec2::new(canvas_size.width.max(1), canvas_size.height.max(1))
+}
+
 #[derive(Default)]
 pub struct ImportResult {
     pub selection: Vec<ItemKey>,
@@ -145,6 +148,7 @@ impl ImportResult {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn approve_inspection(path: &Path) -> Result<(), String> {
     if matches!(
         file_kind(path),
@@ -157,49 +161,67 @@ pub fn approve_inspection(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn request_inspection(
     path: PathBuf,
     canvas_size: CanvasSize,
     default_visual_duration: Time,
-) -> Subscription<InspectionKey, (), MediaInfo> {
+) -> Arc<Inspection> {
+    static ACTIVE: OnceLock<Mutex<HashMap<InspectionKey, Weak<Inspection>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<InspectionKey, Arc<MediaInfo>>>> = OnceLock::new();
     let key = InspectionKey {
         path,
         canvas_width: canvas_size.width,
         canvas_height: canvas_size.height,
         default_visual_duration_nanos: default_visual_duration.as_nanos_i128(),
     };
-    INSPECTIONS
-        .get_or_init(|| {
-            Pipeline::new(MediaInspector, |job| {
-                let queued = INSPECTION_WORKERS
-                    .get_or_init(|| {
-                        let (sender, receiver) =
-                            std::sync::mpsc::channel::<shrimply_resource_pipeline::Job>();
-                        let receiver = std::sync::Arc::new(Mutex::new(receiver));
-                        for index in 0..MEDIA_INSPECTION_THREADS {
-                            let receiver = receiver.clone();
-                            std::thread::Builder::new()
-                                .name(format!("media-inspection-{index}"))
-                                .spawn(move || {
-                                    loop {
-                                        let job = receiver
-                                            .lock()
-                                            .expect("media inspection queue lock poisoned")
-                                            .recv();
-                                        let Ok(job) = job else { break };
-                                        job();
-                                    }
-                                })
-                                .expect("could not start media inspection worker");
-                        }
-                        sender
-                    })
-                    .send(job);
-                assert!(queued.is_ok(), "media inspection workers stopped");
-            })
-        })
-        .request(key)
-        .1
+    let mut active = ACTIVE
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("active inspections poisoned");
+    if let Some(job) = active.get(&key).and_then(Weak::upgrade)
+        && !job.has_result()
+    {
+        return job;
+    }
+    if active.len() == active.capacity() {
+        active.retain(|_, job| job.strong_count() != 0);
+    }
+    let request = key.clone();
+    let job = Arc::new(shrimply_dependency_queue::enqueue_setup(
+        "Inspect imported media",
+        move |_| {
+            approve_inspection(&request.path)?;
+            let cache = CACHE.get_or_init(Mutex::default);
+            let reusable = file_kind(&request.path) != Some(FileKind::Visual(VisualMediaKind::Ebi));
+            if reusable {
+                let cached = cache
+                    .lock()
+                    .expect("inspection cache poisoned")
+                    .get(&request)
+                    .cloned();
+                if let Some(info) = cached
+                    && info.snapshot.verify_current().is_ok()
+                {
+                    return Ok(info);
+                }
+            }
+            let info = Arc::new(inspect(
+                request.path.clone(),
+                canvas_size,
+                default_visual_duration,
+            )?);
+            if reusable && !shrimply_dependency_queue::pending() {
+                cache
+                    .lock()
+                    .expect("inspection cache poisoned")
+                    .insert(request.clone(), info.clone());
+            }
+            Ok(info)
+        },
+    ));
+    active.insert(key, Arc::downgrade(&job));
+    job
 }
 
 fn media_extension(path: &Path) -> Option<&str> {
@@ -211,11 +233,42 @@ fn media_extension(path: &Path) -> Option<&str> {
     }
 }
 
+pub fn bin_file_accepts_source(previous: &Path, source: &Path) -> bool {
+    let kind = |path: &Path| match file_kind(path) {
+        Some(FileKind::RemuxToMp4) => Some(FileKind::Visual(VisualMediaKind::Video)),
+        kind => kind,
+    };
+    match kind(previous) {
+        Some(previous) => Some(previous) == kind(source),
+        None => match (previous.extension(), source.extension()) {
+            (Some(previous), Some(source)) => previous.eq_ignore_ascii_case(source),
+            (None, None) => true,
+            _ => false,
+        },
+    }
+}
+
 pub fn file_kind(path: &Path) -> Option<FileKind> {
     use VisualMediaKind::*;
     let extension = media_extension(path)?;
     if ebi_lang::is_source_extension(extension) {
         return Some(FileKind::Visual(Ebi));
+    }
+    // .ts and .mts can also be TypeScript. Only offer binary streams as video.
+    #[cfg(not(target_arch = "wasm32"))]
+    if (extension.eq_ignore_ascii_case("ts") || extension.eq_ignore_ascii_case("mts"))
+        && path.is_file()
+    {
+        use std::io::Read;
+        let mut bytes = [0; 512];
+        if let Ok(n) = fs::File::open(path).and_then(|mut file| file.read(&mut bytes))
+            && !bytes[..n].contains(&0)
+            && std::str::from_utf8(&bytes[..n])
+                .err()
+                .is_none_or(|error| error.error_len().is_none())
+        {
+            return None;
+        }
     }
     Some(match extension.to_ascii_lowercase().as_str() {
         "mp4" | "m4v" | "mov" | "mkv" | "webm" | "mxf" | "avi" | "mpg" | "mpeg" | "ts" | "m2ts"
@@ -223,16 +276,16 @@ pub fn file_kind(path: &Path) -> Option<FileKind> {
         | "braw" | "r3d" => FileKind::Visual(Video),
         "gif" => FileKind::Visual(Gif),
         "svg" => FileKind::Visual(Svg),
+        "cast" => FileKind::Visual(Asciinema),
         "pdf" => FileKind::Visual(Pdf),
         "py" => FileKind::Visual(Manim),
+        #[cfg(not(target_arch = "wasm32"))]
         "blend" if shrimply_blender_core::SUPPORTED => FileKind::Visual(Blender),
         "psd" | "kra" => FileKind::Visual(LayeredImage),
         "obj" | "glb" => FileKind::Visual(Obj),
         "ply" => FileKind::Visual(Gaussian),
-        "vtt" => FileKind::Vtt,
-        extension if ika::image::codecs::RASTER_EXTENSIONS.contains(&extension) => {
-            FileKind::Visual(Image)
-        }
+        "vtt" | "srt" => FileKind::Vtt,
+        extension if ika::image::RASTER_EXTENSIONS.contains(&extension) => FileKind::Visual(Image),
         "aac" | "aiff" | "aif" | "alac" | "flac" | "m4a" | "mp3" | "ogg" | "opus" | "wav" => {
             FileKind::Audio
         }
@@ -240,11 +293,90 @@ pub fn file_kind(path: &Path) -> Option<FileKind> {
     })
 }
 
+#[cfg(target_arch = "wasm32")]
+pub struct BrowserSources(pub shrimply_project_document::ProjectSources);
+
+#[cfg(target_arch = "wasm32")]
+impl BrowserSources {
+    fn asset(&self, path: &str) -> Result<&Asset, String> {
+        if let Some(asset) = self.0.assets.get(path) {
+            return Ok(asset);
+        }
+        let name = path.strip_prefix("ebi/").unwrap_or(path);
+        self.0
+            .assets
+            .get(&format!("media/{name}"))
+            .ok_or_else(|| format!("Missing project resource {path:?}"))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl ebi_lang::Sources for BrowserSources {
+    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        if let Some(text) = self.0.text.get(path) {
+            return Ok(text.as_bytes().to_vec());
+        }
+        let asset = self.asset(path)?;
+        if let Some(bytes) = asset.browser_media::<Vec<u8>>() {
+            return Ok(bytes.clone());
+        }
+        if !asset.has_bound_reader() {
+            return Err(format!(
+                "Project resource {path:?} is not available as bytes"
+            ));
+        }
+        asset.snapshot()?.read_bounded(64 * 1024 * 1024)
+    }
+
+    fn open_video(&self, path: &str) -> Result<ika::video::Source, String> {
+        self.asset(path)?
+            .browser_media::<ika::video::Source>()
+            .cloned()
+            .ok_or_else(|| format!("Missing project video {path:?}"))
+    }
+}
+
 pub fn inspect_project_ebi(
     project: &shrimply_project_document::project::Project,
     entry: &str,
     default_visual_duration: Time,
 ) -> Result<MediaInfo, String> {
+    let (snapshot, sources) = project_ebi_source(project, entry)?;
+    let report = ebi_report(
+        entry,
+        &sources,
+        project.canvas_size,
+        default_visual_duration,
+        false,
+    )?;
+    ebi_info(
+        snapshot,
+        Some(entry),
+        project.canvas_size,
+        default_visual_duration,
+        report,
+    )
+}
+
+pub fn inspect_project_ebi_bundle(
+    project: &shrimply_project_document::project::Project,
+    entry: &str,
+    default_duration: Time,
+) -> Result<(MediaInfo, Vec<String>), String> {
+    let (snapshot, sources) = project_ebi_source(project, entry)?;
+    ebi_bundle(
+        snapshot,
+        entry,
+        &sources,
+        project.canvas_size,
+        default_duration,
+    )
+}
+
+fn project_ebi_source(
+    project: &shrimply_project_document::project::Project,
+    entry: &str,
+) -> Result<(AssetSnapshot, impl ebi_lang::Sources), String> {
     use shrimply_project_document::project::validate_text_path;
 
     validate_text_path(entry)?;
@@ -264,17 +396,14 @@ pub fn inspect_project_ebi(
     asset.bind_reader(bytes.len() as u64, move || {
         Ok(Box::new(std::io::Cursor::new(bytes.clone())))
     });
+    #[cfg(not(target_arch = "wasm32"))]
     let sources = project.project_sources();
-    inspect_ebi(
-        asset.snapshot()?,
-        entry,
-        &sources,
-        project.canvas_size,
-        default_visual_duration,
-        true,
-    )
+    #[cfg(target_arch = "wasm32")]
+    let sources = BrowserSources(project.project_sources());
+    Ok((asset.snapshot()?, sources))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn inspect_ebi_bundle(
     source: &Path,
     root: &Path,
@@ -291,82 +420,67 @@ pub fn inspect_ebi_bundle(
     let sources =
         ebi_lang::FileSources::new(root)?.with_project_http(project.project_http_assets.clone());
     let snapshot = Asset::new(source).snapshot()?;
-    let mut engine = ebi_engine(canvas_size);
-    let prepared = engine
-        .prepare(&entry, &sources, &Default::default())
-        .or_else(|error| {
-            if error.code != "S138" {
-                return Err(error);
-            }
-            engine.available_duration = Some(default_duration.seconds);
-            engine.prepare(&entry, &sources, &Default::default())
-        })
-        .map_err(|error| error.to_string())?;
-    let mut paths: Vec<_> = prepared
+    ebi_bundle(snapshot, &entry, &sources, canvas_size, default_duration)
+}
+
+fn ebi_bundle(
+    snapshot: AssetSnapshot,
+    entry: &str,
+    sources: &dyn ebi_lang::Sources,
+    canvas_size: CanvasSize,
+    default_duration: Time,
+) -> Result<(MediaInfo, Vec<String>), String> {
+    let report = ebi_report(entry, sources, canvas_size, default_duration, true)?;
+    let mut paths: Vec<_> = report
         .dependencies
         .keys()
         .map(|path| ebi_lang::source::dependency_path(path))
         .filter(|path| shrimply_project_document::project::validate_text_path(path).is_ok())
         .map(str::to_owned)
         .collect();
-    paths.push(entry.clone());
+    paths.push(entry.to_owned());
     paths.sort();
     paths.dedup();
-    let report =
-        ebi_lang::DurationReport::from_prepared(prepared).map_err(|error| error.to_string())?;
-    let info = ebi_info(
-        snapshot,
-        &entry,
-        canvas_size,
-        default_duration,
-        true,
-        report,
-    )?;
+    let info = ebi_info(snapshot, Some(entry), canvas_size, default_duration, report)?;
     Ok((info, paths))
 }
 
-fn inspect_ebi(
-    snapshot: AssetSnapshot,
+fn ebi_report(
     entry: &str,
     sources: &dyn ebi_lang::Sources,
     canvas_size: CanvasSize,
-    default_visual_duration: Time,
-    project_owned: bool,
-) -> Result<MediaInfo, String> {
-    let mut engine = ebi_engine(canvas_size);
-    let report = engine
-        .duration(entry, sources, &Default::default())
+    default_duration: Time,
+    bundle: bool,
+) -> Result<ebi_lang::DurationReport, String> {
+    let mut engine = ebi_lang::Engine::default();
+    engine.viewport.width = canvas_size.width.max(1);
+    engine.viewport.height = canvas_size.height.max(1);
+    // Duration-only evaluation can omit resources used purely for drawing.
+    let evaluate = |engine: &mut ebi_lang::Engine| {
+        if bundle {
+            engine
+                .prepare(entry, sources, &Default::default())
+                .and_then(ebi_lang::DurationReport::from_prepared)
+        } else {
+            engine.duration(entry, sources, &Default::default())
+        }
+    };
+    evaluate(&mut engine)
         .or_else(|error| {
             if error.code != "S138" {
                 return Err(error);
             }
-            engine.available_duration = Some(default_visual_duration.seconds);
-            engine.duration(entry, sources, &Default::default())
+            engine.available_duration = Some(default_duration.seconds);
+            evaluate(&mut engine)
         })
-        .map_err(|error| error.to_string())?;
-    ebi_info(
-        snapshot,
-        entry,
-        canvas_size,
-        default_visual_duration,
-        project_owned,
-        report,
-    )
-}
-
-fn ebi_engine(canvas_size: CanvasSize) -> ebi_lang::Engine {
-    let mut engine = ebi_lang::Engine::default();
-    engine.viewport.width = canvas_size.width.max(1);
-    engine.viewport.height = canvas_size.height.max(1);
-    engine
+        .map_err(|error| error.to_string())
 }
 
 fn ebi_info(
     snapshot: AssetSnapshot,
-    entry: &str,
+    project_file: Option<&str>,
     canvas_size: CanvasSize,
     default_visual_duration: Time,
-    project_owned: bool,
     report: ebi_lang::DurationReport,
 ) -> Result<MediaInfo, String> {
     snapshot.verify_current()?;
@@ -379,7 +493,7 @@ fn ebi_info(
             default_visual_duration.seconds
         },
     };
-    if !project_owned {
+    if project_file.is_none() {
         shrimply_project_document::source_events::publish_import(
             snapshot.path(),
             canvas_size,
@@ -390,28 +504,23 @@ fn ebi_info(
             },
         );
     }
-    Ok(MediaInfo {
-        source: if project_owned {
+    let mut info = MediaInfo::single_visual(
+        if project_file.is_some() {
             Asset::default()
         } else {
             snapshot.asset().clone()
         },
         snapshot,
-        project_file: project_owned.then(|| entry.to_owned()),
         duration,
-        visual_kind: Some(VisualMediaKind::Ebi),
-        video_streams: 1,
-        video_sizes: vec![UVec2::new(
-            canvas_size.width.max(1),
-            canvas_size.height.max(1),
-        )],
-        video_fps: Some(report.viewport.rate),
-        audio_streams: 0,
-        layered_image_layers: Vec::new(),
-        caption_cues: Vec::new(),
-    })
+        VisualMediaKind::Ebi,
+        clamped_canvas(canvas_size),
+    );
+    info.project_file = project_file.map(str::to_owned);
+    info.video_fps = Some(report.viewport.rate);
+    Ok(info)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn inspect(
     path: PathBuf,
     canvas_size: CanvasSize,
@@ -420,6 +529,7 @@ pub fn inspect(
     inspect_asset(Asset::new(path), canvas_size, default_visual_duration)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn pdf_page_sizes(snapshot: &AssetSnapshot) -> Result<Vec<UVec2>, String> {
     shrimply_pdf::page_sizes(snapshot.read()?).map(|pages| {
         pages
@@ -429,6 +539,7 @@ pub fn pdf_page_sizes(snapshot: &AssetSnapshot) -> Result<Vec<UVec2>, String> {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn inspect_asset(
     source: Asset,
     canvas_size: CanvasSize,
@@ -445,209 +556,191 @@ pub fn inspect_asset(
     } else {
         file_kind
     };
-    if file_kind == FileKind::Visual(VisualMediaKind::Ebi) {
-        let parent = path.parent().unwrap_or(Path::new("."));
-        let entry = path
-            .file_name()
-            .and_then(|v| v.to_str())
-            .ok_or("Ebi filename must be UTF-8")?;
-        let sources = ebi_lang::FileSources::new(parent)?;
-        return inspect_ebi(
-            snapshot.clone(),
-            entry,
-            &sources,
-            canvas_size,
-            default_visual_duration,
-            false,
-        );
-    }
-    if file_kind == FileKind::Vtt {
-        let caption_cues = parse_vtt_contents(&snapshot.read_to_string()?);
-        let duration = caption_cues
-            .iter()
-            .map(|cue| cue.end)
-            .max()
-            .ok_or_else(|| format!("{} has no VTT cues", path.display()))?;
-        snapshot.verify_current()?;
-        return Ok(MediaInfo {
-            source,
-            snapshot,
-            project_file: None,
-            duration,
-            video_streams: 0,
-            audio_streams: 0,
-            visual_kind: None,
-            video_sizes: Vec::new(),
-            video_fps: None,
-            layered_image_layers: Vec::new(),
-            caption_cues,
-        });
-    }
-    if let FileKind::Visual(kind @ (VisualMediaKind::Manim | VisualMediaKind::Blender)) = file_kind
-    {
-        shrimply_trust_core::require(path)?;
-        let duration = if kind == VisualMediaKind::Blender {
-            Time {
-                seconds: shrimply_blender_core::file_duration(path)?,
-            }
-        } else {
-            default_visual_duration
-        };
-        snapshot.verify_current()?;
-        return Ok(MediaInfo {
-            source,
-            snapshot,
-            project_file: None,
-            duration,
-            visual_kind: Some(kind),
-            video_streams: 1,
-            video_sizes: vec![UVec2::new(
-                canvas_size.width.max(1),
-                canvas_size.height.max(1),
-            )],
-            video_fps: None,
-            audio_streams: 0,
-            layered_image_layers: Vec::new(),
-            caption_cues: Vec::new(),
-        });
-    }
-    if let FileKind::Visual(
-        kind @ (VisualMediaKind::Image | VisualMediaKind::Svg | VisualMediaKind::Gif),
-    ) = file_kind
-    {
-        use ika::media::{self, animation::Animation};
-        let bytes = snapshot.read_bounded(media::MAX_SOURCE_BYTES)?;
-        let (visual_kind, [width, height], duration, video_fps) =
-            if let Some(mut animation) = Animation::probe(&bytes)? {
-                let actual = if animation.is_gif() {
-                    VisualMediaKind::Gif
-                } else {
-                    VisualMediaKind::AnimatedImage
-                };
-                if !matches!(
-                    (kind, actual),
-                    (VisualMediaKind::Gif, VisualMediaKind::Gif)
-                        | (VisualMediaKind::Image, VisualMediaKind::AnimatedImage)
-                ) {
-                    return Err(format!(
-                        "{} contents do not match its image type",
-                        path.display()
-                    ));
-                }
-                animation.frame_at(Time::ZERO)?;
-                (
-                    actual,
-                    animation.dimensions(),
-                    animation.duration,
-                    Some(animation.average_frame_rate()),
-                )
-            } else {
-                let prepared = media::prepare(&bytes)?;
-                if !matches!(
-                    (kind, prepared.kind()),
-                    (VisualMediaKind::Image, media::Kind::Bitmap)
-                        | (VisualMediaKind::Svg, media::Kind::Svg)
-                ) {
-                    return Err(format!(
-                        "{} contents do not match its image type",
-                        path.display()
-                    ));
-                }
-                (kind, prepared.dimensions(), default_visual_duration, None)
-            };
-        snapshot.verify_current()?;
-        return Ok(MediaInfo {
-            source,
-            snapshot,
-            project_file: None,
-            duration,
-            visual_kind: Some(visual_kind),
-            video_streams: 1,
-            video_sizes: vec![UVec2::new(width, height)],
-            video_fps,
-            audio_streams: 0,
-            layered_image_layers: Vec::new(),
-            caption_cues: Vec::new(),
-        });
-    }
-    if file_kind == FileKind::Visual(VisualMediaKind::Pdf) {
-        let pages = pdf_page_sizes(&snapshot)?;
-        let first = pages
-            .first()
-            .expect("PDF inspection requires at least one page");
-        snapshot.verify_current()?;
-        return Ok(MediaInfo {
-            source,
-            snapshot,
-            project_file: None,
-            duration: default_visual_duration,
-            visual_kind: Some(VisualMediaKind::Pdf),
-            video_streams: 1,
-            video_sizes: vec![*first],
-            video_fps: None,
-            audio_streams: 0,
-            layered_image_layers: Vec::new(),
-            caption_cues: Vec::new(),
-        });
-    }
-    if file_kind == FileKind::Visual(VisualMediaKind::LayeredImage) {
-        let image = shrimply_layered_image_loader::load(source.clone())?;
-        snapshot.ensure_current()?;
-        let layered_image_layers = image
-            .entries
-            .iter()
-            .map(|entry| LayerVisibility {
-                id: uuid::Uuid::new_v4(),
-                path: entry.path.clone(),
-                visibility: None,
-            })
-            .collect();
-        return Ok(MediaInfo {
-            source,
-            snapshot,
-            project_file: None,
-            duration: default_visual_duration,
-            visual_kind: Some(VisualMediaKind::LayeredImage),
-            video_streams: 1,
-            video_sizes: vec![UVec2::new(image.width, image.height)],
-            video_fps: None,
-            audio_streams: 0,
-            layered_image_layers,
-            caption_cues: Vec::new(),
-        });
-    }
-    if matches!(
-        file_kind,
-        FileKind::Visual(VisualMediaKind::Obj | VisualMediaKind::Gaussian)
-    ) {
-        let visual_kind = if file_kind == FileKind::Visual(VisualMediaKind::Gaussian) {
-            shrimply_3dgs_core::RenderSession::load(&source)
-                .map_err(|error| format!("could not parse {}: {error}", path.display()))?;
+    match file_kind {
+        FileKind::Visual(VisualMediaKind::Ebi) => {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            let entry = path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .ok_or("Ebi filename must be UTF-8")?;
+            let sources = ebi_lang::FileSources::new(parent)?;
+            let report = ebi_report(entry, &sources, canvas_size, default_visual_duration, false)?;
+            ebi_info(snapshot, None, canvas_size, default_visual_duration, report)
+        }
+        FileKind::Vtt => {
+            let caption_cues = parse_vtt_contents(&snapshot.read_to_string()?);
+            let duration = caption_cues
+                .iter()
+                .map(|cue| cue.end)
+                .max()
+                .ok_or_else(|| format!("{} has no VTT cues", path.display()))?;
             snapshot.verify_current()?;
-            VisualMediaKind::Gaussian
-        } else {
-            shrimply_scene_3d::load_model(&snapshot)?;
-            VisualMediaKind::Obj
-        };
-        return Ok(MediaInfo {
-            source,
-            snapshot,
-            project_file: None,
-            duration: default_visual_duration,
-            visual_kind: Some(visual_kind),
-            video_streams: 1,
-            video_sizes: vec![UVec2::new(
-                canvas_size.width.max(1),
-                canvas_size.height.max(1),
-            )],
-            video_fps: None,
-            audio_streams: 0,
-            layered_image_layers: Vec::new(),
-            caption_cues: Vec::new(),
-        });
+            let mut info = MediaInfo::new(source, snapshot, duration);
+            info.caption_cues = caption_cues;
+            Ok(info)
+        }
+        FileKind::Visual(kind @ (VisualMediaKind::Manim | VisualMediaKind::Blender)) => {
+            shrimply_trust_core::require(path)?;
+            let duration = match kind {
+                VisualMediaKind::Blender => Time {
+                    seconds: shrimply_blender_core::file_duration(path)?,
+                },
+                _ => default_visual_duration,
+            };
+            snapshot.verify_current()?;
+            Ok(MediaInfo::single_visual(
+                source,
+                snapshot,
+                duration,
+                kind,
+                clamped_canvas(canvas_size),
+            ))
+        }
+        FileKind::Visual(
+            kind @ (VisualMediaKind::Image | VisualMediaKind::Svg | VisualMediaKind::Gif),
+        ) => {
+            use ika::media::{self, animation::Animation};
+            let bytes = snapshot.read_bounded(media::MAX_SOURCE_BYTES)?;
+            let (visual_kind, [width, height], duration, video_fps) =
+                if let Some(mut animation) = Animation::probe(&bytes)? {
+                    let actual = if animation.is_gif() {
+                        VisualMediaKind::Gif
+                    } else {
+                        VisualMediaKind::AnimatedImage
+                    };
+                    if !matches!(
+                        (kind, actual),
+                        (VisualMediaKind::Gif, VisualMediaKind::Gif)
+                            | (VisualMediaKind::Image, VisualMediaKind::AnimatedImage)
+                    ) {
+                        return Err(format!(
+                            "{} contents do not match its image type",
+                            path.display()
+                        ));
+                    }
+                    animation.frame_at(Time::ZERO)?;
+                    (
+                        actual,
+                        animation.dimensions(),
+                        animation.duration,
+                        Some(animation.average_frame_rate()),
+                    )
+                } else {
+                    let prepared = media::prepare(&bytes)?;
+                    if !matches!(
+                        (kind, prepared.kind()),
+                        (VisualMediaKind::Image, media::Kind::Bitmap)
+                            | (VisualMediaKind::Svg, media::Kind::Svg)
+                    ) {
+                        return Err(format!(
+                            "{} contents do not match its image type",
+                            path.display()
+                        ));
+                    }
+                    (kind, prepared.dimensions(), default_visual_duration, None)
+                };
+            snapshot.verify_current()?;
+            let mut info = MediaInfo::single_visual(
+                source,
+                snapshot,
+                duration,
+                visual_kind,
+                UVec2::new(width, height),
+            );
+            info.video_fps = video_fps;
+            Ok(info)
+        }
+        FileKind::Visual(VisualMediaKind::Asciinema) => {
+            let bytes = snapshot.read_bounded(ika::media::MAX_SOURCE_BYTES)?;
+            let recording = ika::asciinema::Recording::parse(&bytes)?;
+            let [w, h] =
+                ika::asciinema::natural_size(&recording, &ika::asciinema::Style::default());
+            let duration = Time {
+                seconds: recording.duration_fraction(),
+            };
+            snapshot.verify_current()?;
+            Ok(MediaInfo::single_visual(
+                source,
+                snapshot,
+                duration,
+                VisualMediaKind::Asciinema,
+                UVec2::new(w.round().max(1.0) as u32, h.round().max(1.0) as u32),
+            ))
+        }
+        FileKind::Visual(VisualMediaKind::Pdf) => {
+            let pages = pdf_page_sizes(&snapshot)?;
+            let first = *pages
+                .first()
+                .expect("PDF inspection requires at least one page");
+            snapshot.verify_current()?;
+            Ok(MediaInfo::single_visual(
+                source,
+                snapshot,
+                default_visual_duration,
+                VisualMediaKind::Pdf,
+                first,
+            ))
+        }
+        FileKind::Visual(VisualMediaKind::LayeredImage) => {
+            let image = shrimply_layered_image_loader::load(&snapshot)?;
+            let mut info = MediaInfo::single_visual(
+                source,
+                snapshot,
+                default_visual_duration,
+                VisualMediaKind::LayeredImage,
+                UVec2::new(image.width, image.height),
+            );
+            if let Some(animation) = image.animation {
+                info.duration = animation.duration();
+                info.video_fps = Some(animation.fps);
+            }
+            info.layered_image_layers = image
+                .entries
+                .into_iter()
+                .map(|entry| LayerVisibility {
+                    id: uuid::Uuid::new_v4(),
+                    path: entry.path,
+                    visibility: None,
+                    transform: None,
+                })
+                .collect();
+            Ok(info)
+        }
+        FileKind::Visual(kind @ (VisualMediaKind::Obj | VisualMediaKind::Gaussian)) => {
+            if kind == VisualMediaKind::Gaussian {
+                shrimply_3dgs_core::RenderSession::load(&source)
+                    .map_err(|error| format!("could not parse {}: {error}", path.display()))?;
+                snapshot.verify_current()?;
+            } else {
+                shrimply_scene_3d::load_model(&snapshot)?;
+            }
+            Ok(MediaInfo::single_visual(
+                source,
+                snapshot,
+                default_visual_duration,
+                kind,
+                clamped_canvas(canvas_size),
+            ))
+        }
+        _ => {
+            let mut info = av::inspect(source, snapshot, file_kind)?;
+            // A valid stream can lack both container and stream timestamps.
+            if info.duration <= Time::ZERO {
+                info.duration = default_visual_duration;
+            }
+            Ok(info)
+        }
     }
+}
 
-    av::inspect(source, snapshot, file_kind)
+pub fn import_range(project: &Project, start: Time, duration: Time) -> (Time, Time) {
+    let step = project.frame_step();
+    let start = start.max(Time::ZERO).snapped(step);
+    let end = start
+        .saturating_add(duration)
+        .snapped(step)
+        .max(start.saturating_add(step));
+    (start, end)
 }
 
 pub fn apply_media_to_tracks(
@@ -657,12 +750,7 @@ pub fn apply_media_to_tracks(
     track_indices: &[usize],
     start: Time,
 ) -> Result<ImportResult, String> {
-    let step = project.frame_step();
-    let start = start.max(Time::ZERO).snapped(step);
-    let end = start
-        .saturating_add(info.duration)
-        .snapped(step)
-        .max(start.saturating_add(step));
+    let (start, end) = import_range(project, start, info.duration);
     match kind {
         TrackKind::Caption if !info.caption_cues.is_empty() => {
             apply_vtt_cues_to_tracks(project, &info.caption_cues, track_indices, start)
@@ -749,6 +837,94 @@ pub fn vtt_ranges(cues: &[VttCue]) -> Vec<(Time, Time)> {
     cues.iter().map(|cue| (cue.start, cue.end)).collect()
 }
 
+impl MediaInfo {
+    pub fn video_item(
+        &self,
+        canvas: CanvasSize,
+        stream: usize,
+        range: std::ops::Range<Time>,
+        group_id: Option<u64>,
+    ) -> VideoItem {
+        let mut item = VideoItem {
+            start: range.start,
+            end: range.end,
+            source_duration: self.duration,
+            repeat_strategy: repeat_strategy_for_import(self),
+            modifiers: modifiers_for_import(self),
+            content: video_content_for_import(self),
+            group_id,
+            track_id: stream as u32,
+            file: self.source.clone(),
+            ..Default::default()
+        };
+        configure_video_item(&mut item, canvas, self.video_sizes.get(stream).copied());
+        item
+    }
+
+    pub fn audio_item(
+        &self,
+        stream: usize,
+        range: std::ops::Range<Time>,
+        group_id: Option<u64>,
+    ) -> AudioItem {
+        AudioItem::builder(range.start, range.end)
+            .gain_db(0.0)
+            .source_duration(self.duration)
+            .repeat_strategy(repeat_strategy_for_import(self))
+            .group_id(group_id)
+            .track_id(stream as u32)
+            .file(self.source.clone())
+            .build()
+    }
+}
+
+fn configure_video_item(item: &mut VideoItem, canvas: CanvasSize, size: Option<UVec2>) {
+    let size = size.filter(|s| s.x > 0 && s.y > 0);
+    item.set_initial_transform(match (&item.content, size) {
+        (VideoItemContent::Obj(_) | VideoItemContent::Gaussian(_), _) => {
+            ResolvedTransform::IDENTITY
+        }
+        (_, Some(s)) => ResolvedTransform::natural_size(canvas, s.x, s.y),
+        (_, None) => ResolvedTransform::fill(canvas),
+    });
+    if matches!(item.content, VideoItemContent::LayeredImage(_)) {
+        item.sample_method =
+            TimelineValue::new_const(shrimply_property_model::VideoSampleMethod::Nearest);
+    }
+    let size = size.unwrap_or_default();
+    (item.source_width, item.source_height) = (size.x, size.y);
+}
+
+fn check_media_tracks<T, I: timeline_search::TimeSlice>(
+    tracks: &[T],
+    items: impl Fn(&T) -> &[I],
+    track_indices: &[usize],
+    streams: usize,
+    source: &Asset,
+    label: &str,
+    range: std::ops::Range<Time>,
+) -> Result<(), String> {
+    if streams < track_indices.len() {
+        return Err(format!(
+            "{} has {streams} {label} stream(s), but {} {label} track(s) are selected",
+            source.display(),
+            track_indices.len()
+        ));
+    }
+    for &i in track_indices {
+        let track = tracks
+            .get(i)
+            .ok_or_else(|| format!("{label} track {} does not exist", i + 1))?;
+        if timeline_search::collides(items(track), range.start, range.end) {
+            return Err(format!(
+                "media import collides with {label} track {}",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn apply_video_to_tracks(
     project: &mut Project,
     info: &MediaInfo,
@@ -756,113 +932,33 @@ fn apply_video_to_tracks(
     start: Time,
     end: Time,
 ) -> Result<ImportResult, String> {
-    if info.video_streams < track_indices.len() {
-        return Err(format!(
-            "{} has {} video stream(s), but {} video track(s) are selected",
-            info.source.display(),
-            info.video_streams,
-            track_indices.len()
-        ));
-    }
-    for &track_index in track_indices {
-        let Some(track) = project.video_tracks.get(track_index) else {
-            return Err(format!("video track {} does not exist", track_index + 1));
-        };
-        if timeline_search::collides(&track.items, start, end) {
-            return Err(format!(
-                "media import collides with video track {}",
-                track_index + 1
-            ));
-        }
-    }
-
-    let mut selection = Vec::new();
+    check_media_tracks(
+        &project.video_tracks,
+        |t| &t.items,
+        track_indices,
+        info.video_streams,
+        &info.source,
+        "video",
+        start..end,
+    )?;
     let group_id = (track_indices.len() > 1).then(|| next_group_id(project));
-    for (stream_index, &track_index) in track_indices.iter().enumerate() {
-        let source_size = info
-            .video_sizes
-            .get(stream_index)
-            .copied()
-            .filter(|size| size.x > 0 && size.y > 0);
-        let transform = if matches!(
-            info.visual_kind,
-            Some(VisualMediaKind::Obj | VisualMediaKind::Gaussian)
-        ) {
-            Transform::from_resolved(ResolvedTransform::IDENTITY)
-        } else {
-            source_size
-                .map(|size| Transform::natural_size(project.canvas_size, size.x, size.y))
-                .unwrap_or_else(|| Transform::fill(project.canvas_size))
-        };
-        let source_size = source_size.unwrap_or_default();
-        let item = VideoItem {
-            id: uuid::Uuid::new_v4(),
-            start,
-            end,
-            time_offset: Time::ZERO,
-            source_duration: info.duration,
-            playback_speed: default_playback_speed(),
-            playback_fps: shrimply_project_document::project::native_playback_fps(),
-            frame_rate_limit: None,
-            repeat_strategy: RepeatStrategy::Hold,
-            stabilize_video: false,
-            stabilization_method: Default::default(),
-            stabilization_crop_ratio:
-                shrimply_project_document::project::default_video_stabilization_crop_ratio(),
-            stabilization_first_derivative_weight:
-                shrimply_project_document::project::default_video_stabilization_first_derivative_weight(),
-            stabilization_second_derivative_weight:
-                shrimply_project_document::project::default_video_stabilization_second_derivative_weight(),
-            stabilization_third_derivative_weight:
-                shrimply_project_document::project::default_video_stabilization_third_derivative_weight(),
-            mesh_flow_rows: shrimply_project_document::project::default_mesh_flow_rows(),
-            mesh_flow_columns: shrimply_project_document::project::default_mesh_flow_columns(),
-            mesh_flow_smoothing_radius:
-                shrimply_project_document::project::default_mesh_flow_smoothing_radius(),
-            mesh_flow_iterations: shrimply_project_document::project::default_mesh_flow_iterations(),
-            mesh_flow_adaptive_weights: Default::default(),
-            animation_time_offset: Time::ZERO,
-            motion_blur: Default::default(),
-            transform: transform.clone(),
-            modifiers: modifiers_for_import(info),
-            sample_method: TimelineValue::new_const(
-                if matches!(info.visual_kind, Some(VisualMediaKind::LayeredImage)) {
-                    shrimply_property_model::VideoSampleMethod::Nearest
-                } else {
-                    Default::default()
-                },
-            ),
-            compositing: Default::default(),
-            visibility: TimelineValue::new_const(TimelineBool::True),
-            alpha_mask_video: None,
-            transitions: Default::default(),
-            svg_color_overrides: Vec::new(),
-            source_width: source_size.x,
-            source_height: source_size.y,
-            default_transform: Some(transform),
-            content: video_content_for_import(info),
-            video_generation: None,
-            group_id,
-            render_canvas_size: None,
-            track_id: stream_index as u32,
-            file: info.source.clone(),
-        };
-        let Some(track) = project.video_tracks.get_mut(track_index) else {
-            continue;
-        };
-        let item_index = insert_sorted(&mut track.items, item);
-        selection.push(ItemKey {
-            kind: TrackKind::Video,
-            track_index,
-            item_index,
-        });
-    }
-
+    let selection = track_indices
+        .iter()
+        .enumerate()
+        .map(|(stream, &track_index)| {
+            let item = info.video_item(project.canvas_size, stream, start..end, group_id);
+            let item_index = insert_sorted(&mut project.video_tracks[track_index].items, item);
+            ItemKey {
+                kind: TrackKind::Video,
+                track_index,
+                item_index,
+            }
+        })
+        .collect();
     Ok(ImportResult {
         selection,
         video: true,
-        audio: false,
-        captions: false,
+        ..Default::default()
     })
 }
 
@@ -873,51 +969,33 @@ fn apply_audio_to_tracks(
     start: Time,
     end: Time,
 ) -> Result<ImportResult, String> {
-    if info.audio_streams < track_indices.len() {
-        return Err(format!(
-            "{} has {} audio stream(s), but {} audio track(s) are selected",
-            info.source.display(),
-            info.audio_streams,
-            track_indices.len()
-        ));
-    }
-    for &track_index in track_indices {
-        let Some(track) = project.audio_tracks.get(track_index) else {
-            return Err(format!("audio track {} does not exist", track_index + 1));
-        };
-        if timeline_search::collides(&track.items, start, end) {
-            return Err(format!(
-                "media import collides with audio track {}",
-                track_index + 1
-            ));
-        }
-    }
-
-    let mut selection = Vec::new();
+    check_media_tracks(
+        &project.audio_tracks,
+        |t| &t.items,
+        track_indices,
+        info.audio_streams,
+        &info.source,
+        "audio",
+        start..end,
+    )?;
     let group_id = (track_indices.len() > 1).then(|| next_group_id(project));
-    for (stream_index, &track_index) in track_indices.iter().enumerate() {
-        let item = AudioItem::builder(start, end)
-            .source_duration(info.duration)
-            .group_id(group_id)
-            .track_id(stream_index as u32)
-            .file(info.source.clone())
-            .build();
-        let Some(track) = project.audio_tracks.get_mut(track_index) else {
-            continue;
-        };
-        let item_index = insert_sorted(&mut track.items, item);
-        selection.push(ItemKey {
-            kind: TrackKind::Audio,
-            track_index,
-            item_index,
-        });
-    }
-
+    let selection = track_indices
+        .iter()
+        .enumerate()
+        .map(|(stream, &track_index)| {
+            let item = info.audio_item(stream, start..end, group_id);
+            let item_index = insert_sorted(&mut project.audio_tracks[track_index].items, item);
+            ItemKey {
+                kind: TrackKind::Audio,
+                track_index,
+                item_index,
+            }
+        })
+        .collect();
     Ok(ImportResult {
         selection,
-        video: false,
         audio: true,
-        captions: false,
+        ..Default::default()
     })
 }
 
@@ -927,9 +1005,16 @@ pub fn video_content_for_import(info: &MediaInfo) -> VideoItemContent {
         settings.project_file = Some(path.clone());
         return VideoItemContent::Ebi(Box::new(settings));
     }
-    info.visual_kind
+    let mut content = info
+        .visual_kind
         .unwrap_or(VisualMediaKind::Video)
-        .content(&info.layered_image_layers)
+        .content(&info.layered_image_layers);
+    if let VideoItemContent::LayeredImage(image) = &mut content
+        && info.video_fps.is_some()
+    {
+        image.krita_mode = KritaMode::Video;
+    }
+    content
 }
 
 impl VisualMediaKind {
@@ -940,6 +1025,7 @@ impl VisualMediaKind {
             VisualMediaKind::Gif => VideoItemContent::Gif,
             VisualMediaKind::AnimatedImage => VideoItemContent::AnimatedImage,
             VisualMediaKind::Svg => VideoItemContent::Svg,
+            VisualMediaKind::Asciinema => VideoItemContent::Asciinema(Box::default()),
             VisualMediaKind::Pdf => VideoItemContent::Pdf(Box::default()),
             VisualMediaKind::Manim => VideoItemContent::Manim(Box::default()),
             VisualMediaKind::Ebi => VideoItemContent::Ebi(Box::default()),
@@ -947,6 +1033,7 @@ impl VisualMediaKind {
             VisualMediaKind::LayeredImage => {
                 VideoItemContent::LayeredImage(Box::new(LayeredImageItem {
                     layers: layers.to_vec(),
+                    ..Default::default()
                 }))
             }
             VisualMediaKind::Obj => VideoItemContent::Obj(Box::default()),
@@ -955,7 +1042,8 @@ impl VisualMediaKind {
     }
 }
 
-pub fn modifiers_for_import(info: &MediaInfo) -> Vec<VisualModifier> {
+fn modifiers_for_import(info: &MediaInfo) -> Vec<VisualModifier> {
+    #[cfg(not(target_arch = "wasm32"))]
     if info.visual_kind == Some(VisualMediaKind::Video)
         && let Some(extension) = media_extension(info.source.path())
     {
@@ -963,30 +1051,46 @@ pub fn modifiers_for_import(info: &MediaInfo) -> Vec<VisualModifier> {
         if !braw && !extension.eq_ignore_ascii_case("r3d") {
             return Vec::new();
         }
-        let mut grade = ColorGradingModifier::default();
+        let mut modifiers = Vec::new();
         // RED and Blackmagic sidecars are developed by their SDKs.
         if braw
             && !ika::video::braw_uses_sdk_sidecar(&info.snapshot)
             && let Ok(mut reader) = info.snapshot.open_reader()
         {
             use ika::compositing::grading::{BrawInputTransform, read_braw_input_transform};
+            use shrimply_visual_modifiers::color_grading::{
+                ColorSpaceTransformModifier, LutModifier,
+            };
 
             match read_braw_input_transform(&mut reader) {
-                Ok(BrawInputTransform::Embedded) => grade.use_embedded_braw_lut = true,
+                Ok(BrawInputTransform::Embedded) => {
+                    modifiers.push(VisualModifier::new(ModifierEffect::raster(
+                        RasterModifierEffect::Lut(LutModifier {
+                            use_embedded_braw_lut: true,
+                            ..Default::default()
+                        }),
+                    )));
+                }
                 Ok(BrawInputTransform::Convert { transfer, gamut }) => {
-                    grade.input_transfer = transfer;
-                    grade.input_gamut = gamut;
-                    grade.output_transfer = match transfer {
-                        ColorGradingTransfer::Rec709 => transfer,
-                        _ => ColorGradingTransfer::BmdExtendedVideo,
-                    };
+                    modifiers.push(VisualModifier::new(ModifierEffect::raster(
+                        RasterModifierEffect::ColorSpaceTransform(ColorSpaceTransformModifier {
+                            input_transfer: transfer,
+                            input_gamut: gamut,
+                            output_transfer: match transfer {
+                                ColorGradingTransfer::Rec709 => transfer,
+                                _ => ColorGradingTransfer::BmdExtendedVideo,
+                            },
+                            ..Default::default()
+                        }),
+                    )));
                 }
                 _ => {}
             }
         }
-        return vec![VisualModifier::new(ModifierEffect::raster(
-            RasterModifierEffect::ColorGrading(Box::new(grade)),
-        ))];
+        modifiers.push(VisualModifier::new(ModifierEffect::raster(
+            RasterModifierEffect::ColorGrading(Box::default()),
+        )));
+        return modifiers;
     }
     if info.visual_kind != Some(VisualMediaKind::Obj) {
         return Vec::new();
@@ -1001,7 +1105,7 @@ pub fn modifiers_for_import(info: &MediaInfo) -> Vec<VisualModifier> {
     .into()
 }
 
-pub fn repeat_strategy_for_import(info: &MediaInfo) -> RepeatStrategy {
+fn repeat_strategy_for_import(info: &MediaInfo) -> RepeatStrategy {
     if matches!(
         info.visual_kind,
         Some(VisualMediaKind::Gif | VisualMediaKind::AnimatedImage)
@@ -1019,11 +1123,8 @@ pub struct VttCue {
     text: String,
 }
 
-fn parse_vtt_contents(contents: &str) -> Vec<VttCue> {
-    let contents = contents
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n");
-    let mut lines = contents.lines().peekable();
+pub fn parse_vtt_contents(contents: &str) -> Vec<VttCue> {
+    let mut lines = contents.trim_start_matches('\u{feff}').lines().peekable();
     if lines
         .peek()
         .is_some_and(|line| line.trim_start().starts_with("WEBVTT"))
@@ -1058,29 +1159,37 @@ fn parse_vtt_contents(contents: &str) -> Vec<VttCue> {
             continue;
         };
 
-        let mut text = Vec::new();
-        while let Some(next) = lines.peek() {
+        let mut text = String::new();
+        for next in lines.by_ref() {
             if next.trim().is_empty() {
-                lines.next();
                 break;
             }
-            text.push(lines.next().unwrap_or_default());
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(next);
         }
-        let text = text.join("\n").trim().to_string();
-        if start < end && !text.is_empty() {
-            cues.push(VttCue { start, end, text });
+        let trimmed = text.trim();
+        if start < end && !trimmed.is_empty() {
+            cues.push(VttCue {
+                start,
+                end,
+                text: if trimmed.len() == text.len() {
+                    text
+                } else {
+                    trimmed.to_owned()
+                },
+            });
         }
     }
     cues
 }
 
-fn skip_vtt_block<'a>(lines: &mut std::iter::Peekable<std::str::Lines<'a>>) {
-    while let Some(line) = lines.peek() {
-        if line.trim().is_empty() {
-            lines.next();
+fn skip_vtt_block(lines: &mut impl Iterator<Item = impl AsRef<str>>) {
+    for line in lines {
+        if line.as_ref().trim().is_empty() {
             break;
         }
-        lines.next();
     }
 }
 
@@ -1098,14 +1207,12 @@ fn parse_vtt_timestamp(value: &str) -> Option<Time> {
         .split_once('.')
         .or_else(|| value.split_once(','))
         .unwrap_or((value, ""));
-    let parts = whole.split(':').collect::<Vec<_>>();
-    let (hours, minutes, seconds): (u64, u64, u64) = match parts.as_slice() {
-        [minutes, seconds] => (0_u64, minutes.parse().ok()?, seconds.parse().ok()?),
-        [hours, minutes, seconds] => (
-            hours.parse().ok()?,
-            minutes.parse().ok()?,
-            seconds.parse().ok()?,
-        ),
+    let mut parts = whole.split(':');
+    let first: u64 = parts.next()?.parse().ok()?;
+    let second: u64 = parts.next()?.parse().ok()?;
+    let (hours, minutes, seconds) = match (parts.next(), parts.next()) {
+        (None, _) => (0, first, second),
+        (Some(third), None) => (first, second, third.parse().ok()?),
         _ => return None,
     };
     if minutes >= 60 || seconds >= 60 {
@@ -1128,11 +1235,13 @@ fn parse_vtt_timestamp(value: &str) -> Option<Time> {
     ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct OwnedFile {
     path: PathBuf,
     keep: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl OwnedFile {
     pub fn new(path: PathBuf) -> Self {
         Self { path, keep: false }
@@ -1147,6 +1256,7 @@ impl OwnedFile {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for OwnedFile {
     fn drop(&mut self) {
         if !self.keep

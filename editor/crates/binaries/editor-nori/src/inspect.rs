@@ -21,8 +21,7 @@ pub enum Command {
     Snapshot,
     WaitFor {
         selector: String,
-        #[serde(default = "wait_timeout")]
-        timeout_ms: u64,
+        timeout_ms: Option<u64>,
     },
     Move {
         target: Target,
@@ -32,39 +31,65 @@ pub enum Command {
         #[serde(default)]
         secondary: bool,
         #[serde(default)]
+        middle: bool,
+        #[serde(default)]
         clicks: u8,
     },
     Drag {
         target: Target,
+        #[serde(deserialize_with = "delta")]
         delta: [f32; 2],
         #[serde(default)]
         touch: bool,
+        #[serde(default)]
+        middle: bool,
     },
     Scroll {
         target: Target,
+        #[serde(deserialize_with = "delta")]
         delta: [f32; 2],
     },
     Press {
         key: String,
+    },
+    Preedit {
+        text: String,
+        cursor: Option<(usize, usize)>,
     },
     Type {
         text: String,
     },
     Screenshot {
         path: PathBuf,
+        crop: Option<Target<[f32; 4]>>,
     },
     Close,
 }
 
-fn wait_timeout() -> u64 {
-    5_000
+// With arbitrary-precision JSON, flattened commands buffer decimal numbers
+// as maps. Decode through Value just like absolute pointer coordinates.
+fn delta<'de, D: serde::Deserializer<'de>>(input: D) -> Result<[f32; 2], D::Error> {
+    serde_json::from_value(Value::deserialize(input)?).map_err(serde::de::Error::custom)
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-pub enum Target {
+#[serde(
+    try_from = "Value",
+    bound(deserialize = "T: serde::de::DeserializeOwned")
+)]
+pub enum Target<T = [f32; 2]> {
     Selector(String),
-    Point([f32; 2]),
+    Coordinates(T),
+}
+
+impl<T: serde::de::DeserializeOwned> TryFrom<Value> for Target<T> {
+    type Error = serde_json::Error;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::String(id) => Ok(Self::Selector(id)),
+            coordinates => serde_json::from_value(coordinates).map(Self::Coordinates),
+        }
+    }
 }
 
 pub fn listen(proxy: EventLoopProxy<Event>) {

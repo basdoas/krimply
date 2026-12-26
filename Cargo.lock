@@ -19,6 +19,114 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
+name = "accesskit"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e883d1d28c5fd5568c79ed2d2bd48d9f2fd3945c8974ed0f53690ceddb051be"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
+name = "accesskit_atspi_common"
+version = "0.21.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49d8189d4f4ea662799d2ecfc5274643d6c00ae0537f3b117e59cb71674ebb0a"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "atspi-common",
+ "phf 0.14.0",
+ "serde",
+ "zvariant",
+]
+
+[[package]]
+name = "accesskit_consumer"
+version = "0.39.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3c24cf7f7bebc256ccf27aa3a1e41a3bac8c3ceb8f6a6a61ec987f9f0fca43d"
+dependencies = [
+ "accesskit",
+ "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "accesskit_ios"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "148b2c5cfd95dda1e5206d1b992125edfbb2a22e01d760ef82ff27a0271e718f"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "hashbrown 0.17.2",
+ "objc2 0.5.3",
+ "objc2-foundation 0.2.2",
+ "objc2-ui-kit",
+]
+
+[[package]]
+name = "accesskit_macos"
+version = "0.27.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b39619ee890fc2143aea1eb3463c27a7bbf345c8d26d3e95ccb7493f1fa70e8"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "hashbrown 0.17.2",
+ "objc2 0.5.3",
+ "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "accesskit_unix"
+version = "0.24.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3306042385f495780540ed0689c8caf3b976b13a6caccda93be9b745417060e"
+dependencies = [
+ "accesskit",
+ "accesskit_atspi_common",
+ "async-channel",
+ "async-executor",
+ "async-task",
+ "atspi",
+ "futures-lite",
+ "futures-util",
+ "serde",
+ "zbus",
+]
+
+[[package]]
+name = "accesskit_windows"
+version = "0.35.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cf48dbd04039df6029473f97881c7302010896ff48fa1d967422f312f44a12c"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "hashbrown 0.17.2",
+ "static_assertions",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "accesskit_winit"
+version = "0.34.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f40e0334712f85951a788509caa660b37a55fe92fd497efc5ce246174d74964"
+dependencies = [
+ "accesskit",
+ "accesskit_ios",
+ "accesskit_macos",
+ "accesskit_unix",
+ "accesskit_windows",
+ "raw-window-handle",
+ "winit",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -326,6 +434,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 
 [[package]]
+name = "async-broadcast"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "435a87a52755b8f27fcf321ac4f04b2802e337c8c4872923137471ec39c37532"
+dependencies = [
+ "event-listener",
+ "event-listener-strategy",
+ "futures-core",
+ "pin-project-lite",
+]
+
+[[package]]
 name = "async-channel"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -336,6 +456,102 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "async-executor"
+version = "1.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f426a31126c735126297bc5ea7a521263c9faff4f63ca415267ee625651c4f37"
+dependencies = [
+ "async-task",
+ "concurrent-queue",
+ "fastrand",
+ "futures-lite",
+ "pin-project-lite",
+ "slab",
+]
+
+[[package]]
+name = "async-io"
+version = "2.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "456b8a8feb6f42d237746d4b3e9a178494627745c3c56c6ea55d92ba50d026fc"
+dependencies = [
+ "autocfg",
+ "cfg-if",
+ "concurrent-queue",
+ "futures-io",
+ "futures-lite",
+ "parking",
+ "polling",
+ "rustix 1.1.6",
+ "slab",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "async-lock"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0876700b0d007ad25d5508865a4259c3af9af6d296bf663a0d586d0bc3369f6f"
+dependencies = [
+ "event-listener",
+ "event-listener-strategy",
+ "pin-project-lite",
+]
+
+[[package]]
+name = "async-process"
+version = "2.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d70bec07044e0c42fcd4189783da1f378c3664e63145570fe43599b76a7dfba"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "async-lock",
+ "async-signal",
+ "async-task",
+ "blocking",
+ "cfg-if",
+ "event-listener",
+ "futures-lite",
+ "rustix 1.1.6",
+]
+
+[[package]]
+name = "async-recursion"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f8abc12baad266b1c8cec146854c195b5864b4221d4b2ca7296a7ae82d9e451"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "async-signal"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "779776577c3b472c39320a898d999b19e3d31f416bfb5818df71c2f50dc5b17b"
+dependencies = [
+ "async-io",
+ "async-lock",
+ "atomic-waker",
+ "cfg-if",
+ "futures-core",
+ "futures-io",
+ "rustix 1.1.6",
+ "signal-hook-registry",
+ "slab",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "async-task"
+version = "4.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
 
 [[package]]
 name = "async-trait"
@@ -375,6 +591,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "atspi"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c77886257be21c9cd89a4ae7e64860c6f0eefca799bb79127913052bd0eefb3d"
+dependencies = [
+ "atspi-common",
+ "atspi-proxies",
+]
+
+[[package]]
+name = "atspi-common"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20c5617155740c98003016429ad13fe43ce7a77b007479350a9f8bf95a29f63d"
+dependencies = [
+ "enumflags2",
+ "serde",
+ "static_assertions",
+ "zbus",
+ "zbus-lockstep",
+ "zbus-lockstep-macros",
+ "zbus_names",
+ "zvariant",
+]
+
+[[package]]
+name = "atspi-proxies"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2230e48787ed3eb4088996eab66a32ca20c0b67bbd4fd6cdfe79f04f1f04c9fc"
+dependencies = [
+ "atspi-common",
+ "serde",
+ "zbus",
+]
+
+[[package]]
 name = "atty"
 version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -392,12 +645,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "autodiff"
-version = "0.7.0"
+name = "avt"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "599c1cad7c79089d8f05db145c7207ad0e99a512244ac4b1db3aeb00f2d4c1e1"
+checksum = "7179c44abe2ac36173d4713bfed24136e5988f005c7fe2c4fcde621d3d4d29b9"
 dependencies = [
- "num-traits",
+ "rgb",
+ "unicode-width 0.1.14",
 ]
 
 [[package]]
@@ -501,6 +755,29 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "num-traits",
+]
+
+[[package]]
+name = "bindgen"
+version = "0.69.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "271383c67ccabffb7381723dea0672a673f292304fcb45c01cc648c7a8d58088"
+dependencies = [
+ "bitflags 2.13.2",
+ "cexpr",
+ "clang-sys",
+ "itertools 0.11.0",
+ "lazy_static",
+ "lazycell",
+ "log",
+ "prettyplease 0.2.37",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash 1.1.0",
+ "shlex 1.3.0",
+ "syn 2.0.119",
+ "which",
 ]
 
 [[package]]
@@ -639,6 +916,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blocking"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a70e4329df6cb94385eed412ec92375c3cdd8a6e502493d1229b6414e4036dfa"
+dependencies = [
+ "async-channel",
+ "async-task",
+ "futures-io",
+ "futures-lite",
+ "piper",
+]
+
+[[package]]
 name = "borsh"
 version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -672,6 +962,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "brotli"
+version = "8.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+ "brotli-decompressor",
+]
+
+[[package]]
 name = "brotli-decompressor"
 version = "5.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -688,7 +989,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
 dependencies = [
  "memchr",
- "regex-automata",
  "serde_core",
 ]
 
@@ -769,30 +1069,6 @@ name = "cached_proc_macro_types"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57cfe7199ce8ae32d990141e29f68d2507ee8dfcfab58c442a0112b398e46f66"
-
-[[package]]
-name = "cairo-rs"
-version = "0.22.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62bf7f026ae17fe688938438ec1da2b69f69832f1428a17258f6ee9a7f6e1815"
-dependencies = [
- "bitflags 2.13.2",
- "cairo-sys-rs",
- "freetype-rs",
- "glib",
- "libc",
-]
-
-[[package]]
-name = "cairo-sys-rs"
-version = "0.22.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee548131103ad8f698c6725669647b9c757b3b66992dd6a026037596417bee21"
-dependencies = [
- "glib-sys",
- "libc",
- "system-deps 9.0.1",
-]
 
 [[package]]
 name = "calloop"
@@ -992,6 +1268,15 @@ dependencies = [
  "serde",
  "termcolor",
  "unicode-width 0.2.3",
+]
+
+[[package]]
+name = "color"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ec7c5eb7a16992b1904d76c517d170ab353b0e0b3d5a0c81a8a0cd1037893cf"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]
@@ -1200,6 +1485,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "crossbeam-channel"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
 ]
 
 [[package]]
@@ -1453,6 +1747,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "deranged"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+
+[[package]]
 name = "derive-new"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1461,17 +1761,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "dictgen"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a714f0de926b09893d4c5fbb8481beab6971be4251b25375ddec110fcce312c5"
-dependencies = [
- "phf 0.14.0",
- "phf_shared 0.14.0",
- "unicase",
 ]
 
 [[package]]
@@ -1610,6 +1899,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde_json",
  "tempfile",
+ "tokio",
  "unicode-segmentation",
  "unicode-width 0.2.3",
  "windows-sys 0.61.2",
@@ -1619,6 +1909,7 @@ dependencies = [
 name = "ebi-core"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "fraction",
  "half",
  "ika",
@@ -1678,19 +1969,21 @@ name = "ebi-editor"
 version = "0.1.0"
 dependencies = [
  "ebi-core",
+ "ebi-data",
  "ebi-lang",
  "ika",
  "ika-fonts",
  "nori",
+ "nori-input",
+ "nori-theme",
  "panko",
  "panko-geometry",
  "parley",
  "regex",
  "serde",
  "serde_json",
- "shrimply-cross-ui-theme",
- "shrimply-resource-pipeline",
  "unicode-segmentation",
+ "web-time",
 ]
 
 [[package]]
@@ -1706,6 +1999,8 @@ dependencies = [
  "serde",
  "serde_json",
  "shrimply-asset",
+ "shrimply-dependency-queue",
+ "unicode-width 0.2.3",
  "url",
  "web-time",
 ]
@@ -1715,6 +2010,7 @@ name = "ebi-lsp"
 version = "0.1.0"
 dependencies = [
  "ebi-lang",
+ "serde",
  "serde_json",
 ]
 
@@ -1745,6 +2041,7 @@ dependencies = [
  "notify",
  "serde_json",
  "shrimply-asset",
+ "shrimply-dependency-queue",
 ]
 
 [[package]]
@@ -1789,6 +2086,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "endi"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
+
+[[package]]
 name = "enum-iterator"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1817,6 +2120,47 @@ dependencies = [
  "num-traits",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "enumflags2"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
+dependencies = [
+ "enumflags2_derive",
+ "serde",
+]
+
+[[package]]
+name = "enumflags2_derive"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "env_filter"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "288efae2d67fb0418d01f837feb55c7a9cdc4c5db38d3dee91324a1c7ec6fd31"
+dependencies = [
+ "log",
+ "regex",
+]
+
+[[package]]
+name = "env_logger"
+version = "0.11.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75847ee931171ade8f5ed56a733d210d192a925283b9f32a7cff9d50cd82fe47"
+dependencies = [
+ "env_filter",
+ "log",
 ]
 
 [[package]]
@@ -1897,12 +2241,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
 
 [[package]]
-name = "fallible-streaming-iterator"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
-
-[[package]]
 name = "fancy-regex"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1952,6 +2290,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "fearless_simd"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
+
+[[package]]
+name = "fearless_simd_macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "ffmpeg-next"
 version = "9.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1974,16 +2329,6 @@ dependencies = [
  "num_cpus",
  "pkg-config",
  "vcpkg",
-]
-
-[[package]]
-name = "field-offset"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f"
-dependencies = [
- "memoffset",
- "rustc_version",
 ]
 
 [[package]]
@@ -2143,7 +2488,7 @@ dependencies = [
  "objc2-core-text",
  "objc2-foundation 0.3.2",
  "parlance",
- "read-fonts",
+ "read-fonts 0.47.0",
  "roxmltree 0.21.2",
  "smallvec",
  "windows 0.62.2",
@@ -2197,28 +2542,6 @@ dependencies = [
  "num-bigint",
  "serde",
  "serde_derive",
-]
-
-[[package]]
-name = "freetype-rs"
-version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d228d6de56c90dd7585341f341849441b3490180c62d27133e525eb726809b4"
-dependencies = [
- "bitflags 2.13.2",
- "freetype-sys",
- "libc",
-]
-
-[[package]]
-name = "freetype-sys"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eab537ce43cab850c64b4cdc390ce7e4f47f877485ddc323208e268280c308ae"
-dependencies = [
- "cc",
- "libz-sys",
- "pkg-config",
 ]
 
 [[package]]
@@ -2282,6 +2605,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
+name = "futures-lite"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28aadd44bf60a243dd4f49b467a5ff30fee9e4dbaed326795d433ffa8a561730"
+dependencies = [
+ "fastrand",
+ "futures-core",
+ "futures-io",
+ "parking",
+ "pin-project-lite",
+]
+
+[[package]]
 name = "futures-macro"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2322,61 +2658,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "gdk-pixbuf"
-version = "0.22.11"
+name = "genawaiter"
+version = "0.99.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aabb44971913eb9f7bf6747f6e88889386007d8ce8cfd1ca2735751b664e7079"
+checksum = "c86bd0361bcbde39b13475e6e36cb24c329964aa2611be285289d1e4b751c1a0"
 dependencies = [
- "gdk-pixbuf-sys",
- "gio",
- "glib",
- "libc",
+ "genawaiter-macro",
 ]
 
 [[package]]
-name = "gdk-pixbuf-sys"
-version = "0.22.9"
+name = "genawaiter-macro"
+version = "0.99.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d5209294ba3775f9b650bf78bfadeba4332089f2329b3e2f6ce0a4957a45bff"
-dependencies = [
- "gio-sys",
- "glib-sys",
- "gobject-sys",
- "libc",
- "system-deps 9.0.1",
-]
-
-[[package]]
-name = "gdk4"
-version = "0.11.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e77c579bac9eff8b84c0625d5f533da6d69988c063062fe92c2e955ede8f28eb"
-dependencies = [
- "cairo-rs",
- "gdk-pixbuf",
- "gdk4-sys",
- "gio",
- "glib",
- "libc",
- "pango",
-]
-
-[[package]]
-name = "gdk4-sys"
-version = "0.11.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eff6238a30c1f198fb3c8d3d445fa7faf211d11d9075af0772e6e0ca32ae001"
-dependencies = [
- "cairo-sys-rs",
- "gdk-pixbuf-sys",
- "gio-sys",
- "glib-sys",
- "gobject-sys",
- "libc",
- "pango-sys",
- "pkg-config",
- "system-deps 9.0.1",
-]
+checksum = "0b32dfe1fdfc0bbde1f22a5da25355514b5e450c33a6af6770884c8750aedfbc"
 
 [[package]]
 name = "generator"
@@ -2472,77 +2766,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "gio"
-version = "0.22.11"
+name = "glifo"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "536990682bab3b8bf68a78d298ccae69702a114290b096edf2bec6eb2e4013b3"
+checksum = "9ae2e3b09ea1cc45c994a405e4d4154901d4caa867d3e1be3a02be641f62fefa"
 dependencies = [
- "futures-channel",
- "futures-core",
- "futures-io",
- "futures-util",
- "gio-sys",
- "glib",
- "libc",
- "pin-project-lite",
- "smallvec",
-]
-
-[[package]]
-name = "gio-sys"
-version = "0.22.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9c253490f9a475047f109bf6ccb68c407e9d186b7bfab01849188f4e669e669"
-dependencies = [
- "glib-sys",
- "gobject-sys",
- "libc",
- "system-deps 9.0.1",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "glib"
-version = "0.22.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9c4cbf1972a07741ae5ce9b23a582a90efc69745fc713f8b037b8d962f604da"
-dependencies = [
- "bitflags 2.13.2",
- "futures-channel",
- "futures-core",
- "futures-executor",
- "futures-task",
- "futures-util",
- "gio-sys",
- "glib-macros",
- "glib-sys",
- "gobject-sys",
- "libc",
+ "bytemuck",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.2",
  "log",
- "memchr",
+ "peniko",
+ "png",
+ "skrifa 0.49.0",
  "smallvec",
-]
-
-[[package]]
-name = "glib-macros"
-version = "0.22.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4014e54e2049108c93cf278b64e89f490849402e09b455a25dfa2098cc35093"
-dependencies = [
- "heck 0.5.0",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "glib-sys"
-version = "0.22.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b01e8b94529c2698b98f765b887f1e001b76195c1e25d1139aa9336019e745d"
-dependencies = [
- "libc",
- "system-deps 9.0.1",
+ "vello_common",
 ]
 
 [[package]]
@@ -2573,18 +2810,6 @@ dependencies = [
  "bitflags 1.3.2",
  "ignore",
  "walkdir",
-]
-
-[[package]]
-name = "glow"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "263218b0ba2b0715c3370fb04674f5f8aa331594b521c94ff0a8e4a8472d1386"
-dependencies = [
- "js-sys",
- "slotmap",
- "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]
@@ -2627,17 +2852,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gobject-sys"
-version = "0.22.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07595c9ba696bd9819cb6a8df39f08078f3dd679508fe052dd558492c2053834"
-dependencies = [
- "glib-sys",
- "libc",
- "system-deps 9.0.1",
-]
-
-[[package]]
 name = "good_lp"
 version = "1.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2672,107 +2886,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "graphene-rs"
-version = "0.22.8"
+name = "guillotiere"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb856b9c558971c3f13ab692358926da710b046932a4e087aedcc35b040d7dff"
+checksum = "6b17e70c989c36bad147b27a58d148c0741c51448aa5653436547323e524d0ab"
 dependencies = [
- "glib",
- "graphene-sys",
-]
-
-[[package]]
-name = "graphene-sys"
-version = "0.22.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97842c7543828f98aa5583aa54fcda28aa84fa2b0f8c556142177f7bbb638057"
-dependencies = [
- "glib-sys",
- "libc",
- "system-deps 9.0.1",
-]
-
-[[package]]
-name = "gsk4"
-version = "0.11.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eee23d7425c5281ec5a2f40f7b69384aac66c15861d990d248e9d9c9368be464"
-dependencies = [
- "cairo-rs",
- "gdk4",
- "glib",
- "graphene-rs",
- "gsk4-sys",
- "libc",
- "pango",
-]
-
-[[package]]
-name = "gsk4-sys"
-version = "0.11.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27900c92e47df410bbe43b51818104051e3409da43fb88547a41c0bafddfd39c"
-dependencies = [
- "cairo-sys-rs",
- "gdk4-sys",
- "glib-sys",
- "gobject-sys",
- "graphene-sys",
- "libc",
- "pango-sys",
- "system-deps 9.0.1",
-]
-
-[[package]]
-name = "gtk4"
-version = "0.11.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0f8226c94dd0b65ba2e8fcd8ff402d380e890f6e5a6488e652a0158e827b9bf"
-dependencies = [
- "cairo-rs",
- "field-offset",
- "futures-channel",
- "gdk-pixbuf",
- "gdk4",
- "gio",
- "glib",
- "graphene-rs",
- "gsk4",
- "gtk4-macros",
- "gtk4-sys",
- "libc",
- "pango",
-]
-
-[[package]]
-name = "gtk4-macros"
-version = "0.11.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb906c98f0b4cc9002594e337e83f40492aa6dca22c97242f13be5b046c5f338"
-dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "gtk4-sys"
-version = "0.11.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd14af0137f269bdecee73404157d2a852f9651af7d68bd1023d3b8b914a14c3"
-dependencies = [
- "cairo-sys-rs",
- "gdk-pixbuf-sys",
- "gdk4-sys",
- "gio-sys",
- "glib-sys",
- "gobject-sys",
- "graphene-sys",
- "gsk4-sys",
- "libc",
- "pango-sys",
- "system-deps 9.0.1",
+ "euclid",
 ]
 
 [[package]]
@@ -2814,7 +2933,7 @@ checksum = "d29463af2039b1bd7ccf60cb9f11fafbfe14b18ab6fb1790dab57aba456e155f"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
- "read-fonts",
+ "read-fonts 0.47.0",
  "smallvec",
  "yoke",
 ]
@@ -2865,12 +2984,111 @@ dependencies = [
 ]
 
 [[package]]
-name = "hashlink"
-version = "0.12.2"
+name = "hayro"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
+checksum = "6bedb47ffdb2c83fcd15defb207cec51560fdc3bb00a69b971d367bb0756a4c5"
 dependencies = [
- "hashbrown 0.17.2",
+ "ab_glyph_rasterizer",
+ "bytemuck",
+ "fearless_simd",
+ "hayro-interpret",
+ "kurbo",
+ "pic-scale",
+ "rustc-hash 2.1.4",
+ "vello_cpu",
+]
+
+[[package]]
+name = "hayro-ccitt"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833"
+
+[[package]]
+name = "hayro-cmap"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06be914cba56425c59b792fcfbb8af6ffa1e9c75c8bdb0fbca56037459c182e3"
+dependencies = [
+ "brotli",
+ "hayro-postscript",
+]
+
+[[package]]
+name = "hayro-font"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7280853684e279fa21a972f6d7da39df7a4833a055c27fa5af95412b721a6c08"
+dependencies = [
+ "bitflags 2.13.2",
+ "hayro-cmap",
+ "hayro-syntax",
+ "kurbo",
+ "phf 0.13.1",
+ "rustc-hash 2.1.4",
+ "siphasher",
+ "skrifa 0.50.0",
+]
+
+[[package]]
+name = "hayro-interpret"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dfbe7770c59913e595be4ac3b3b05b1330d3dd9a36506f79aa38f6d42bf87d5b"
+dependencies = [
+ "bitflags 2.13.2",
+ "hayro-cmap",
+ "hayro-font",
+ "hayro-postscript",
+ "hayro-syntax",
+ "kurbo",
+ "moxcms 0.8.1",
+ "rustc-hash 2.1.4",
+ "siphasher",
+ "smallvec",
+]
+
+[[package]]
+name = "hayro-jbig2"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6401fb0161ebf988b07b23e5b65589f130b3aa4cc812d474af5792729f468af6"
+dependencies = [
+ "fearless_simd",
+ "hayro-ccitt",
+]
+
+[[package]]
+name = "hayro-jpeg2000"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776"
+dependencies = [
+ "fearless_simd",
+]
+
+[[package]]
+name = "hayro-postscript"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc2d80da85f31c3fdc0366431f44cfd645a9da1e242ed1f4a61f213d9765660f"
+
+[[package]]
+name = "hayro-syntax"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c55fe29b7de834c2dd0f248c06ac6f2d67e6943ddfecfc409bdba7d58fdc4f9e"
+dependencies = [
+ "hayro-ccitt",
+ "hayro-jbig2",
+ "hayro-jpeg2000",
+ "memchr",
+ "miniz_oxide 0.8.9",
+ "rustc-hash 2.1.4",
+ "smallvec",
+ "zlib-rs",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2925,6 +3143,15 @@ dependencies = [
  "bindgen 0.72.1",
  "cmake",
  "pkg-config",
+]
+
+[[package]]
+name = "home"
+version = "0.5.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc627f471c528ff0c4a49e1d5e60450c8f6461dd6d10ba9dcd3a61d3dff7728d"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3605,6 +3832,8 @@ dependencies = [
 name = "ika"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph_rasterizer",
+ "avt",
  "ika-2d",
  "ika-animation",
  "ika-compositing",
@@ -3615,10 +3844,16 @@ dependencies = [
  "ika-video",
  "ika-wgpu",
  "lyon_path",
- "pango",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
  "panko",
+ "panko-core",
  "panko-geometry",
  "quick-xml 0.42.0",
+ "serde",
+ "serde_json",
  "shrimply-resource-pipeline",
  "svgtypes",
  "usvg",
@@ -3639,6 +3874,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ika-3d"
+version = "0.1.0"
+dependencies = [
+ "ika",
+ "panko",
+ "shrimply-asset",
+ "shrimply-scene-3d",
+ "shrimply-slang-build",
+ "shrimply-transform-3d",
+]
+
+[[package]]
 name = "ika-animation"
 version = "0.1.0"
 dependencies = [
@@ -3654,6 +3901,7 @@ dependencies = [
 name = "ika-compositing"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "panko",
  "serde",
  "serde_json",
@@ -3668,16 +3916,13 @@ dependencies = [
 name = "ika-fonts"
 version = "0.1.0"
 dependencies = [
- "cairo-rs",
- "pango",
- "pangocairo",
+ "flate2",
+ "fontconfig-parser",
+ "harfrust",
  "parley",
- "quick-xml 0.42.0",
  "serde",
  "shrimply-resource-pipeline",
- "skrifa",
- "tempfile",
- "ttf-parser",
+ "skrifa 0.50.0",
 ]
 
 [[package]]
@@ -3720,6 +3965,7 @@ dependencies = [
 name = "ika-video"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "ffmpeg-next",
  "futures-channel",
  "ika-wgpu",
@@ -3732,6 +3978,7 @@ dependencies = [
  "shrimply-asset",
  "shrimply-braw",
  "shrimply-codec-ipc",
+ "shrimply-dependency-queue",
  "shrimply-media-info",
  "shrimply-profiling",
  "shrimply-prores",
@@ -3749,30 +3996,33 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "ffmpeg-next",
- "glow",
+ "half",
+ "ika",
+ "ika-3d",
+ "ika-compositing",
  "ika-video",
- "ika-wgpu",
  "libc",
+ "libloading 0.9.1",
  "ndk",
+ "objc2 0.6.5",
+ "objc2-core-video",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
  "panko",
  "panko-geometry",
- "pkg-config",
- "serde_json",
+ "pollster",
+ "rayon",
  "shrimply-3dgs-core",
- "shrimply-3dgs-vulkan",
+ "shrimply-3dgs-shaders",
  "shrimply-asset",
- "shrimply-denoise-oidn",
- "shrimply-gpu-vulkan",
  "shrimply-profiling",
- "shrimply-render-3d-core",
  "shrimply-render-core",
  "shrimply-scene-3d",
  "shrimply-slang-build",
- "shrimply-video-decoder",
  "shrimply-visual-frame",
  "tracing",
- "uuid",
  "wgpu",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -3788,6 +4038,7 @@ dependencies = [
  "pollster",
  "shrimply-resource-pipeline",
  "shrimply-slang-build",
+ "tracing",
  "wgpu",
 ]
 
@@ -3942,6 +4193,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
 dependencies = [
  "rustversion",
+]
+
+[[package]]
+name = "io-uring"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "libc",
 ]
 
 [[package]]
@@ -4307,40 +4569,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "lazycell"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
+
+[[package]]
 name = "lebe"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
-
-[[package]]
-name = "libadwaita"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85b9900e67182a4b5b1f157b448d94f0715c8b9770cce21cf000801917f53bfa"
-dependencies = [
- "gdk4",
- "gio",
- "glib",
- "gtk4",
- "libadwaita-sys",
- "pango",
-]
-
-[[package]]
-name = "libadwaita-sys"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28d3c27642b389852aa99341bd4a4c19ec6f8a2b63ebdd7f5ba1952198079ccd"
-dependencies = [
- "gdk4-sys",
- "gio-sys",
- "glib-sys",
- "gobject-sys",
- "gtk4-sys",
- "libc",
- "pango-sys",
- "system-deps 7.0.8",
-]
 
 [[package]]
 name = "libc"
@@ -4399,7 +4637,7 @@ dependencies = [
  "libspa-sys",
  "nom 8.0.0",
  "rustix 1.1.6",
- "system-deps 7.0.8",
+ "system-deps",
 ]
 
 [[package]]
@@ -4410,30 +4648,7 @@ checksum = "3b6e17bdaf63ed0d5e4144022624032b41fd9733112e8c74ac26fc9bf1291924"
 dependencies = [
  "bindgen 0.72.1",
  "cc",
- "system-deps 7.0.8",
-]
-
-[[package]]
-name = "libsqlite3-sys"
-version = "0.40.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
-dependencies = [
- "cc",
- "pkg-config",
- "vcpkg",
-]
-
-[[package]]
-name = "libz-sys"
-version = "1.1.33"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
-dependencies = [
- "cc",
- "libc",
- "pkg-config",
- "vcpkg",
+ "system-deps",
 ]
 
 [[package]]
@@ -4776,7 +4991,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
 dependencies = [
  "num-traits",
- "pxfm",
+ "pxfm 0.1.30",
 ]
 
 [[package]]
@@ -4786,7 +5001,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "561875e11b3d8618524f974f85e4bbd05a64a112b8f7541ffcc236b5166c0564"
 dependencies = [
  "num-traits",
- "pxfm",
+ "pxfm 0.1.30",
 ]
 
 [[package]]
@@ -4832,8 +5047,6 @@ checksum = "13d2233c9842d08cfe13f9eac96e207ca6a2ea10b80259ebe8ad0268be27d2af"
 [[package]]
 name = "naga"
 version = "31.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa4d35b47f75bd73acdbb3e40206440eed51735fd239734e11fae6e39fd9f55c"
 dependencies = [
  "arrayvec",
  "bit-set 0.11.1",
@@ -4858,8 +5071,6 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "31.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0553906d2e008909f26cd17041424d00202a39e8d4a7110881503d7db5a9d32f"
 dependencies = [
  "bytemuck",
  "hashbrown 0.17.2",
@@ -4979,6 +5190,7 @@ name = "nori"
 version = "0.1.0"
 dependencies = [
  "ika",
+ "nori-input",
  "nori-theme",
  "panko",
  "panko-geometry",
@@ -4991,23 +5203,25 @@ name = "nori-components"
 version = "0.1.0"
 dependencies = [
  "cached",
+ "ebi-editor",
+ "ebi-lsp",
  "ika",
  "ika-fonts",
  "lyon_path",
  "nori",
  "nori-frame",
  "nori-input",
+ "nori-signals",
+ "nori-sys",
  "nori-theme",
+ "nori-winit",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "panko",
  "panko-geometry",
-]
-
-[[package]]
-name = "nori-desktop"
-version = "0.1.0"
-dependencies = [
- "objc2-app-kit 0.3.2",
- "panko-geometry",
+ "pollster",
+ "serde_json",
+ "unicode-segmentation",
  "winit",
 ]
 
@@ -5022,12 +5236,39 @@ dependencies = [
 name = "nori-input"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
+ "nori-sys",
  "panko-geometry",
+ "serde",
+ "web-time",
 ]
 
 [[package]]
 name = "nori-signals"
 version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "shrimply-rpc",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "nori-sys"
+version = "0.1.0"
+dependencies = [
+ "jni",
+ "nori-signals",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "panko",
+ "raw-window-handle",
+ "rfd",
+ "rustix 1.1.6",
+ "serde_json",
+ "wayland-client",
+ "winit",
+ "x11rb",
+]
 
 [[package]]
 name = "nori-theme"
@@ -5044,6 +5285,25 @@ version = "0.1.0"
 dependencies = [
  "nori-components",
  "nori-signals",
+]
+
+[[package]]
+name = "nori-winit"
+version = "0.1.0"
+dependencies = [
+ "accesskit",
+ "accesskit_winit",
+ "nori-input",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "panko-geometry",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-plasma",
+ "web-sys",
+ "winit",
+ "x11rb",
 ]
 
 [[package]]
@@ -5127,6 +5387,12 @@ dependencies = [
  "num-traits",
  "serde",
 ]
+
+[[package]]
+name = "num-conv"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
 name = "num-derive"
@@ -5477,22 +5743,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-core-ml"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "201b055e6acfa0f9f15568255d3f03ce2b54bc86d1814442dc69138e36813e18"
-dependencies = [
- "bitflags 2.13.2",
- "block2 0.6.2",
- "objc2 0.6.5",
- "objc2-core-graphics",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-image-io",
- "objc2-metal 0.3.2",
-]
-
-[[package]]
 name = "objc2-core-services"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5562,17 +5812,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-image-io"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32b0446e98cf4a784cc7a0177715ff317eeaa8463841c616cfc78aa4f953c4ea"
-dependencies = [
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-core-graphics",
-]
-
-[[package]]
 name = "objc2-io-surface"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5615,22 +5854,9 @@ checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
- "dispatch2",
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
-name = "objc2-metal-performance-shaders"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46a10f15ff4e2045f947ffca8a17fc351b155c321de16f04278a008a1f446784"
-dependencies = [
- "bitflags 2.13.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]
@@ -5653,12 +5879,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96c1358452b371bf9f104e21ec536d37a650eb10f7ee379fff67d2e08d537f1f"
 dependencies = [
  "bitflags 2.13.2",
- "block2 0.6.2",
- "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
- "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
 ]
@@ -5726,7 +5949,6 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7902ac02859fc1f7045f8b598c63f1ae0cc7efeaa06a9bc9f3d9a3c955974fa4"
 dependencies = [
- "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
 ]
@@ -5742,25 +5964,6 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
-]
-
-[[package]]
-name = "objc2-vision"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfc194758a2d5d7540b1ad283bfb9ca318ec608991892326e95b428230b2689b"
-dependencies = [
- "block2 0.6.2",
- "objc2 0.6.5",
- "objc2-av-foundation",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-image 0.3.2",
- "objc2-core-media",
- "objc2-core-ml",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-image-io",
 ]
 
 [[package]]
@@ -5848,6 +6051,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ordered-stream"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
+]
+
+[[package]]
 name = "os_str_bytes"
 version = "6.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5902,62 +6115,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "pango"
-version = "0.22.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b2022dbbd82e1c42bd950a6f1df9b98c796e725dce5ec275e03cbf9772e4efa"
-dependencies = [
- "gio",
- "glib",
- "pango-sys",
-]
-
-[[package]]
-name = "pango-sys"
-version = "0.22.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd6be7bdb6cde4c49703315c1818a14382ce500dce57179a8d05f1c5efe4955f"
-dependencies = [
- "glib-sys",
- "gobject-sys",
- "libc",
- "system-deps 9.0.1",
-]
-
-[[package]]
-name = "pangocairo"
-version = "0.22.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd199a0fef965b3ebda91a929a1ab5e7729538882c68e8de38e1904d2e094757"
-dependencies = [
- "cairo-rs",
- "glib",
- "pango",
- "pangocairo-sys",
-]
-
-[[package]]
-name = "pangocairo-sys"
-version = "0.22.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a649a616d67ae68539bc85f00fb45d36fba742ed20fc20e6712a15d8ee52bd3f"
-dependencies = [
- "cairo-sys-rs",
- "glib-sys",
- "libc",
- "pango-sys",
- "system-deps 9.0.1",
-]
-
-[[package]]
 name = "panko"
 version = "0.1.0"
 dependencies = [
- "gdk4",
  "num-traits",
  "oklab",
  "rayon",
  "serde",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -5994,7 +6159,6 @@ dependencies = [
 name = "panko-media"
 version = "0.1.0"
 dependencies = [
- "autodiff",
  "hashbrown 0.17.2",
  "libm",
  "num-traits",
@@ -6122,6 +6286,19 @@ name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
+name = "peniko"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "839c8299360d2e998bdb106dc0a6cd71dcc5f4df51df1b620361bf50e283cca6"
+dependencies = [
+ "bytemuck",
+ "color",
+ "kurbo",
+ "linebender_resource_handle",
+ "smallvec",
+]
 
 [[package]]
 name = "percent-encoding"
@@ -6259,7 +6436,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
- "unicase",
 ]
 
 [[package]]
@@ -6278,7 +6454,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89"
 dependencies = [
  "siphasher",
- "unicase",
+]
+
+[[package]]
+name = "pic-scale"
+version = "0.7.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6be16df0714c597074c31b3af11047bda1e9ec51a561af389317e05f3f79dd16"
+dependencies = [
+ "num-traits",
+ "pxfm 0.2.1",
 ]
 
 [[package]]
@@ -6314,6 +6499,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "piper"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c835479a4443ded371d6c535cbfd8d31ad92c5d23ae9770a61bc155e4992a3c1"
+dependencies = [
+ "atomic-waker",
+ "fastrand",
+ "futures-io",
+]
+
+[[package]]
 name = "pipewire"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6335,7 +6531,7 @@ checksum = "9ce653f53e63e5b93853218092ee9a8906a5d082c92f3f1db26316955dd63ce0"
 dependencies = [
  "bindgen 0.72.1",
  "libspa-sys",
- "system-deps 7.0.8",
+ "system-deps",
 ]
 
 [[package]]
@@ -6405,33 +6601,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "poppler-rs"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d93d32751326b83aeba757236c7fd2f14ca65309e7b295ba54973fbba338bc43"
-dependencies = [
- "cairo-rs",
- "gio",
- "glib",
- "libc",
- "poppler-sys-rs",
-]
-
-[[package]]
-name = "poppler-sys-rs"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdab38777c8ba413671b744fdc4a9239d440ff301ddd1d54abb550a4364d6a2e"
-dependencies = [
- "cairo-sys-rs",
- "gio-sys",
- "glib-sys",
- "gobject-sys",
- "libc",
- "system-deps 7.0.8",
-]
-
-[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6468,6 +6637,12 @@ dependencies = [
  "writeable",
  "zerovec",
 ]
+
+[[package]]
+name = "powerfmt"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "ppv-lite86"
@@ -6727,6 +6902,12 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "pxfm"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5688da11ccf90d77535f99e6ea6db13c1c8930cfd0f48a28e00127750724006d"
 
 [[package]]
 name = "quick-error"
@@ -7123,6 +7304,20 @@ dependencies = [
 
 [[package]]
 name = "read-fonts"
+version = "0.46.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdaa4fffe9ff3ca2c353fa9729792805b9b3e324695ff5a081f860612e81b330"
+dependencies = [
+ "bytemuck",
+ "foldhash 0.2.0",
+ "font-types",
+ "once_cell",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
+name = "read-fonts"
 version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
@@ -7266,13 +7461,43 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
+]
+
+[[package]]
+name = "rfd"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4b9d4857b10297ffb0f64cae711e983a7aeaee561848d56d429d3858bd8ed93"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "js-sys",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-uniform-type-identifiers 0.3.2",
+ "percent-encoding",
+ "pollster",
+ "raw-window-handle",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "web-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7280,6 +7505,9 @@ name = "rgb"
 version = "0.8.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "ring"
@@ -7349,30 +7577,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "rsqlite-vfs"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rusqlite"
-version = "0.43.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
-dependencies = [
- "bitflags 2.13.2",
- "fallible-iterator",
- "fallible-streaming-iterator",
- "hashlink",
- "libsqlite3-sys",
- "smallvec",
- "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -7780,6 +7984,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_repr"
+version = "0.1.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "serde_spanned"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7883,40 +8098,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "shrimply-3dgs-metal"
-version = "0.1.0"
-dependencies = [
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "shrimply-3dgs-core",
- "shrimply-3dgs-shaders",
- "shrimply-asset",
- "shrimply-render-metal",
- "shrimply-slang-build",
-]
-
-[[package]]
 name = "shrimply-3dgs-shaders"
 version = "0.1.0"
 dependencies = [
  "panko",
- "serde",
- "serde_json",
  "shrimply-3dgs-core",
  "shrimply-slang-build",
-]
-
-[[package]]
-name = "shrimply-3dgs-vulkan"
-version = "0.1.0"
-dependencies = [
- "ash",
- "rayon",
- "shrimply-3dgs-core",
- "shrimply-3dgs-shaders",
- "shrimply-asset",
- "tracing",
 ]
 
 [[package]]
@@ -7934,16 +8121,10 @@ dependencies = [
  "good_lp",
  "highs-sys",
  "ika-video-render",
- "objc2 0.6.5",
- "objc2-core-ml",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-vision",
  "panko",
  "panko-core",
  "panko-geometry",
  "shrimply-asset",
- "shrimply-render-metal",
  "shrimply-video-decoder",
  "shrimply-vision",
  "tracing",
@@ -7957,35 +8138,47 @@ dependencies = [
  "notify",
  "reqwest",
  "serde",
+ "shrimply-dependency-queue",
  "shrimply-resource-pipeline",
  "tempfile",
+ "tokio",
  "tracing",
+]
+
+[[package]]
+name = "shrimply-audio"
+version = "0.1.0"
+dependencies = [
+ "ffmpeg-next",
+ "num-complex",
+ "num-traits",
+ "rustfft",
 ]
 
 [[package]]
 name = "shrimply-audio-engine"
 version = "0.1.0"
 dependencies = [
- "cached",
  "cpal",
  "deep_filter",
  "easyfft",
  "ffmpeg-next",
  "hashbrown 0.17.2",
+ "hound",
  "libc",
  "ndarray",
  "ndk-context",
  "nnnoiseless",
- "panko",
  "panko-core",
  "panko-media",
  "rayon",
- "rusqlite",
  "serde",
  "serde_json",
  "shrimply-asset",
+ "shrimply-audio",
  "shrimply-audio-modifiers",
  "shrimply-compute-client",
+ "shrimply-dependency-queue",
  "shrimply-lip-sync",
  "shrimply-media-info",
  "shrimply-path-core",
@@ -7997,6 +8190,7 @@ dependencies = [
  "shrimply-rpc",
  "shrimply-rubberband",
  "tempfile",
+ "tokio",
  "tracing",
  "uuid",
 ]
@@ -8006,6 +8200,8 @@ name = "shrimply-audio-modifiers"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.2",
+ "panko",
+ "panko-media",
  "serde",
  "shrimply-property-model",
  "strum 0.28.0",
@@ -8028,7 +8224,6 @@ dependencies = [
 name = "shrimply-blender-core"
 version = "0.1.0"
 dependencies = [
- "libc",
  "panko-core",
  "serde",
  "serde_json",
@@ -8047,50 +8242,48 @@ dependencies = [
 ]
 
 [[package]]
-name = "shrimply-caption-export-core"
-version = "0.1.0"
+name = "shrimply-browser-core"
+version = "0.3.3"
 dependencies = [
+ "base64 0.23.1",
  "panko-core",
- "shrimply-project-document",
+ "serde",
+ "serde_json",
+ "shrimply-i18n",
+ "shrimply-trust-core",
+ "tempfile",
+ "windows 0.101.0",
 ]
 
 [[package]]
 name = "shrimply-cli"
-version = "0.2.1"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "clap 4.6.10",
  "ebi-cli",
  "ebi-lsp",
+ "ika-fonts",
+ "panko",
  "panko-core",
+ "parley",
  "schemars",
  "serde",
  "serde_json",
  "shrimply-audio-engine",
  "shrimply-blender-core",
+ "shrimply-browser-core",
  "shrimply-editing-api",
  "shrimply-editing-runtime",
  "shrimply-export-core",
- "shrimply-export-metal",
  "shrimply-preferences-core",
  "shrimply-preview-render-core",
- "shrimply-preview-render-metal",
  "shrimply-preview-render-vulkan",
  "shrimply-process-reporting",
  "shrimply-project-document",
  "shrimply-project-service",
  "shrimply-trust-core",
  "uuid",
-]
-
-[[package]]
-name = "shrimply-code-editor-ffi"
-version = "0.2.1"
-dependencies = [
- "ebi-editor",
- "serde_json",
- "shrimply-components-core",
- "shrimply-project-evaluation",
 ]
 
 [[package]]
@@ -8101,147 +8294,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "shrimply-components-appkit"
-version = "0.1.0"
-dependencies = [
- "block2 0.6.2",
- "ika",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
- "panko",
- "panko-core",
- "panko-interpolation",
- "shrimply-code-editor-ffi",
- "shrimply-components-core",
- "shrimply-components-nori",
- "shrimply-cross-ui-theme",
- "shrimply-editor-state",
- "shrimply-framegraph-appkit",
- "shrimply-framegraph-nori",
- "shrimply-i18n",
- "shrimply-keyframe-graph-nori",
- "shrimply-preview-render-core",
- "shrimply-project-document",
- "shrimply-project-evaluation",
- "shrimply-surface-metal",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "shrimply-components-core"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "ebi-lsp",
- "panko",
- "panko-core",
- "serde",
- "serde_json",
- "shrimply-i18n",
- "shrimply-profiling",
- "shrimply-project-types",
- "tempfile",
- "typos",
- "typos-dict",
- "unicase",
- "windows 0.101.0",
-]
-
-[[package]]
-name = "shrimply-components-demo-appkit"
-version = "0.1.0"
-dependencies = [
- "ika-fonts",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "panko",
- "shrimply-components-appkit",
- "shrimply-components-core",
- "shrimply-components-demo-core",
- "shrimply-cross-ui-theme",
- "shrimply-keyframe-graph-nori",
- "shrimply-process-reporting",
- "shrimply-profiling",
-]
-
-[[package]]
-name = "shrimply-components-demo-core"
-version = "0.1.0"
-dependencies = [
- "ebi-lang",
- "panko-core",
- "panko-interpolation",
- "shrimply-keyframe-graph-nori",
- "shrimply-property-model",
- "shrimply-visual-modifiers",
- "uuid",
-]
-
-[[package]]
-name = "shrimply-components-demo-gtk"
-version = "0.1.0"
-dependencies = [
- "gtk4",
- "libadwaita",
- "panko",
- "shrimply-code-editor-ffi",
- "shrimply-components-core",
- "shrimply-components-demo-core",
- "shrimply-components-gtk",
- "shrimply-components-nori",
- "shrimply-cross-ui-theme",
- "shrimply-keyframe-graph-nori",
- "shrimply-profiling",
-]
-
-[[package]]
-name = "shrimply-components-gtk"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "cached",
- "glow",
- "gtk4",
- "hashbrown 0.17.2",
- "ika",
- "libadwaita",
- "num-traits",
- "panko",
- "panko-core",
- "panko-interpolation",
- "serde_json",
- "shrimply-code-editor-ffi",
- "shrimply-components-core",
- "shrimply-components-nori",
- "shrimply-cross-ui-core",
- "shrimply-cross-ui-theme",
- "shrimply-framegraph-nori",
- "shrimply-i18n",
- "shrimply-keyframe-graph-nori",
- "shrimply-pointer-lock-wayland",
- "shrimply-preferences-core",
- "shrimply-project-types",
- "shrimply-resource-pipeline",
- "shrimply-surface-gl",
- "shrimply-trust-core",
- "sourceview5",
- "strum 0.28.0",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "shrimply-components-nori"
 version = "0.1.0"
 dependencies = [
  "async-channel",
  "cached",
+ "ebi-lsp",
  "hashbrown 0.17.2",
  "ika",
  "ika-fonts",
@@ -8249,8 +8307,18 @@ dependencies = [
  "nori-theme",
  "nori-ui",
  "panko",
+ "panko-core",
  "panko-geometry",
- "shrimply-cross-ui-theme",
+ "serde",
+ "serde_json",
+ "shrimply-i18n",
+ "shrimply-profiling",
+ "shrimply-project-types",
+ "shrimply-rpc",
+ "tempfile",
+ "wasm-bindgen-futures",
+ "web-time",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -8263,101 +8331,31 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_bytes",
+ "shrimply-rpc",
  "tokio",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "shrimply-cross-ui-core"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "gio",
- "glib",
- "libloading 0.9.1",
- "panko-core",
- "roxmltree 0.21.2",
- "shrimply-asset",
- "shrimply-audio-engine",
- "shrimply-blender-core",
- "shrimply-editing-runtime",
- "shrimply-editor-state",
- "shrimply-fcpxml-parser",
- "shrimply-i18n",
- "shrimply-kdenlive-parser",
- "shrimply-launcher-ffi",
- "shrimply-media-import",
- "shrimply-otio-parser",
- "shrimply-path-core",
- "shrimply-playback-performance",
- "shrimply-premiere-parser",
- "shrimply-project-document",
- "shrimply-project-service",
- "shrimply-project-types",
- "shrimply-property-transfer",
- "shrimply-resolve-parser",
- "shrimply-resource-pipeline",
- "shrimply-timeline-edit",
- "shrimply-trust-core",
- "tempfile",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "shrimply-cross-ui-theme"
-version = "0.1.0"
-dependencies = [
- "nori-theme",
- "panko",
-]
-
-[[package]]
-name = "shrimply-decoder-pool"
-version = "0.1.0"
-dependencies = [
- "hashbrown 0.17.2",
- "panko-core",
-]
-
-[[package]]
-name = "shrimply-denoise-metal"
-version = "0.1.0"
-dependencies = [
- "objc2 0.6.5",
- "objc2-metal 0.3.2",
- "objc2-metal-performance-shaders",
-]
-
-[[package]]
-name = "shrimply-denoise-oidn"
-version = "0.1.0"
-dependencies = [
- "libloading 0.9.1",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
 name = "shrimply-dependency-queue"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "futures-util",
  "serde",
-]
-
-[[package]]
-name = "shrimply-discrete-keyframe-graph-nori"
-version = "0.1.0"
-dependencies = [
- "panko",
- "panko-core",
- "shrimply-components-nori",
+ "shrimply-resource-pipeline",
+ "shrimply-rpc",
+ "tokio",
 ]
 
 [[package]]
 name = "shrimply-editing-api"
-version = "0.2.1"
+version = "0.3.3"
 dependencies = [
- "gio",
  "panko",
  "panko-core",
  "regex",
@@ -8383,6 +8381,7 @@ dependencies = [
  "tonic",
  "uuid",
  "windows 0.101.0",
+ "zbus",
 ]
 
 [[package]]
@@ -8392,20 +8391,22 @@ dependencies = [
  "async-channel",
  "base64 0.23.1",
  "ffmpeg-next",
- "glib",
  "ika",
+ "nori-sys",
  "panko-core",
+ "serde",
  "serde_json",
  "shrimply-asset",
  "shrimply-audio-engine",
  "shrimply-blender-core",
+ "shrimply-browser-core",
  "shrimply-compute-client",
+ "shrimply-dependency-queue",
  "shrimply-editing-api",
  "shrimply-editor-state",
  "shrimply-local-ipc",
  "shrimply-manim-bridge",
  "shrimply-path-core",
- "shrimply-preview-render-metal",
  "shrimply-preview-render-vulkan",
  "shrimply-profiling",
  "shrimply-project-document",
@@ -8413,7 +8414,6 @@ dependencies = [
  "shrimply-project-protocol",
  "shrimply-project-service",
  "shrimply-project-types",
- "shrimply-property-model",
  "shrimply-resource-pipeline",
  "shrimply-rpc",
  "shrimply-timeline-edit",
@@ -8432,208 +8432,111 @@ dependencies = [
 
 [[package]]
 name = "shrimply-editor-android"
-version = "0.2.1"
+version = "0.3.3"
 dependencies = [
- "ash",
- "hashbrown 0.17.2",
- "ika",
  "ika-fonts",
  "ika-video-render",
  "jni",
- "ndk",
- "notify",
- "panko",
- "panko-core",
  "rustls-platform-verifier",
  "serde_json",
  "shrimply-asset",
- "shrimply-audio-engine",
- "shrimply-caption-export-core",
- "shrimply-code-editor-ffi",
- "shrimply-components-core",
- "shrimply-components-nori",
- "shrimply-cross-ui-theme",
- "shrimply-editing-api",
- "shrimply-editing-runtime",
- "shrimply-editor-state",
+ "shrimply-editor-nori",
  "shrimply-export-core",
- "shrimply-framegraph-nori",
- "shrimply-gpu-vulkan",
- "shrimply-i18n",
- "shrimply-inspector-core",
- "shrimply-inspector-ffi",
- "shrimply-launcher-ffi",
- "shrimply-media-import",
  "shrimply-path-core",
- "shrimply-playback-performance",
- "shrimply-player-core",
- "shrimply-preferences-core",
- "shrimply-preview-interaction-nori",
- "shrimply-preview-provider-nori",
- "shrimply-preview-render-core",
- "shrimply-preview-render-vulkan",
- "shrimply-profiling",
- "shrimply-project-document",
- "shrimply-project-service",
- "shrimply-project-types",
- "shrimply-property-transfer",
- "shrimply-recent-projects",
- "shrimply-resource-pipeline",
- "shrimply-settings-ffi",
- "shrimply-timeline-edit",
- "shrimply-timeline-nori",
  "shrimply-video-decoder",
- "shrimply-video-recording",
- "shrimply-visual-frame",
- "tempfile",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "shrimply-editor-appkit"
-version = "0.2.1"
-dependencies = [
- "block2 0.6.2",
- "ika",
- "ika-image",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-graphics",
- "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
- "objc2-uniform-type-identifiers 0.3.2",
- "panko",
- "panko-core",
- "serde_json",
- "shrimply-asset",
- "shrimply-caption-export-core",
- "shrimply-components-appkit",
- "shrimply-components-core",
- "shrimply-components-nori",
- "shrimply-cross-ui-core",
- "shrimply-cross-ui-theme",
- "shrimply-editor-state",
- "shrimply-export-appkit",
- "shrimply-export-core",
- "shrimply-export-metal",
- "shrimply-i18n",
- "shrimply-inspector-appkit",
- "shrimply-media-info",
- "shrimply-paint-edit-nori",
- "shrimply-playback-performance",
- "shrimply-preview-interaction-nori",
- "shrimply-preview-provider-nori",
- "shrimply-preview-render-core",
- "shrimply-preview-render-metal",
- "shrimply-process-reporting",
- "shrimply-project-document",
- "shrimply-project-evaluation",
- "shrimply-settings-ffi",
- "shrimply-surface-metal",
- "shrimply-timeline-nori",
- "shrimply-trust-core",
- "shrimply-tts",
- "shrimply-video-recording",
- "shrimply-visual-core",
- "tempfile",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "shrimply-editor-gtk"
-version = "0.2.1"
-dependencies = [
- "async-channel",
- "ffmpeg-next",
- "gdk-pixbuf",
- "glib",
- "glow",
- "gtk4",
- "ika-video-render",
- "libadwaita",
- "libc",
- "num-traits",
- "pango",
- "panko",
- "panko-core",
- "serde_json",
- "shrimply-asset",
- "shrimply-audio-engine",
- "shrimply-blender-core",
- "shrimply-components-core",
- "shrimply-components-gtk",
- "shrimply-compute-client",
- "shrimply-cross-ui-core",
- "shrimply-cross-ui-theme",
- "shrimply-editor-state",
- "shrimply-export-gtk",
- "shrimply-inspector-gtk",
- "shrimply-kdenlive-parser",
- "shrimply-manim-bridge",
- "shrimply-otio-parser",
- "shrimply-playback-performance",
- "shrimply-preferences-core",
- "shrimply-preferences-gtk",
- "shrimply-preview-gtk",
- "shrimply-preview-render-core",
- "shrimply-preview-runtime",
- "shrimply-process-reporting",
- "shrimply-project-document",
- "shrimply-project-service",
- "shrimply-property-transfer",
- "shrimply-timeline-edit",
- "shrimply-timeline-gtk",
- "shrimply-transcription",
- "shrimply-trust-core",
- "shrimply-tts",
- "shrimply-visual-modifiers",
- "tracing",
- "uuid",
 ]
 
 [[package]]
 name = "shrimply-editor-nori"
-version = "0.2.1"
+version = "0.3.3"
 dependencies = [
+ "async-channel",
+ "block2 0.6.2",
+ "chrono",
+ "ebi-core",
+ "ebi-editor",
  "ffmpeg-next",
+ "futures-util",
+ "getrandom 0.4.3",
  "ika",
  "ika-video-render",
+ "inventory",
+ "js-sys",
  "nori",
- "nori-desktop",
+ "nori-input",
  "nori-signals",
+ "nori-sys",
  "nori-ui",
+ "nori-winit",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "panko",
  "panko-core",
+ "panko-interpolation",
+ "panko-media",
  "pollster",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
+ "shrimply-asset",
+ "shrimply-audio-engine",
+ "shrimply-background",
+ "shrimply-blender-core",
+ "shrimply-browser-core",
  "shrimply-cli",
- "shrimply-components-core",
  "shrimply-components-nori",
- "shrimply-cross-ui-core",
+ "shrimply-editing-api",
+ "shrimply-editing-runtime",
  "shrimply-editor-state",
  "shrimply-export-core",
- "shrimply-export-metal",
- "shrimply-gpu-vulkan",
+ "shrimply-fcpxml-parser",
  "shrimply-i18n",
  "shrimply-inspector-core",
- "shrimply-inspector-ffi",
+ "shrimply-kdenlive-parser",
+ "shrimply-keyframe-graph-nori",
+ "shrimply-local-ipc",
+ "shrimply-media-import",
+ "shrimply-otio-parser",
+ "shrimply-path-core",
+ "shrimply-playback-performance",
+ "shrimply-player-core",
+ "shrimply-preferences-core",
+ "shrimply-premiere-parser",
  "shrimply-preview-interaction-nori",
  "shrimply-preview-provider-nori",
  "shrimply-preview-render-core",
- "shrimply-preview-render-metal",
  "shrimply-preview-render-vulkan",
  "shrimply-process-reporting",
  "shrimply-project-document",
+ "shrimply-project-evaluation",
+ "shrimply-project-service",
  "shrimply-project-types",
- "shrimply-settings-ffi",
- "shrimply-surface-metal",
+ "shrimply-property-transfer",
+ "shrimply-resolve-parser",
+ "shrimply-resource-pipeline",
+ "shrimply-rpc",
+ "shrimply-timeline-edit",
  "shrimply-timeline-nori",
  "shrimply-trust-core",
+ "shrimply-tts",
+ "shrimply-vegas-parser",
+ "shrimply-visual-core",
+ "shrimply-visual-modifiers",
+ "tempfile",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
+ "url",
+ "uuid",
+ "walkdir",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+ "windows 0.101.0",
  "winit",
+ "zbus",
 ]
 
 [[package]]
@@ -8650,22 +8553,9 @@ dependencies = [
  "shrimply-profiling",
  "shrimply-project-document",
  "shrimply-project-types",
+ "shrimply-timeline-edit",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "shrimply-export-appkit"
-version = "0.1.0"
-dependencies = [
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "serde_json",
- "shrimply-components-appkit",
- "shrimply-export-core",
- "shrimply-export-metal",
- "shrimply-project-document",
 ]
 
 [[package]]
@@ -8682,50 +8572,24 @@ dependencies = [
  "panko",
  "panko-core",
  "panko-media",
+ "quick-xml 0.42.0",
  "serde",
  "serde_json",
  "shrimply-aac",
  "shrimply-audio-engine",
- "shrimply-caption-export-core",
  "shrimply-dependency-queue",
  "shrimply-i18n",
  "shrimply-preview-render-core",
  "shrimply-preview-render-vulkan",
  "shrimply-project-document",
+ "shrimply-rpc",
  "shrimply-visual-core",
  "shrimply-visual-frame",
  "strum 0.28.0",
  "tempfile",
+ "tokio",
  "tracing",
-]
-
-[[package]]
-name = "shrimply-export-gtk"
-version = "0.1.0"
-dependencies = [
- "gtk4",
- "libadwaita",
- "panko",
- "panko-core",
- "serde_json",
- "shrimply-components-gtk",
- "shrimply-editor-state",
- "shrimply-export-core",
- "shrimply-project-document",
- "tracing",
-]
-
-[[package]]
-name = "shrimply-export-metal"
-version = "0.1.0"
-dependencies = [
- "ffmpeg-next",
- "panko-core",
- "shrimply-export-core",
- "shrimply-preview-render-metal",
- "shrimply-project-document",
- "shrimply-render-metal",
- "tracing",
+ "url",
 ]
 
 [[package]]
@@ -8741,66 +8605,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shrimply-font-picker-ffi"
-version = "0.2.1"
-dependencies = [
- "serde_json",
- "shrimply-i18n",
- "shrimply-inspector-core",
- "shrimply-project-document",
-]
-
-[[package]]
-name = "shrimply-framegraph-appkit"
-version = "0.1.0"
-dependencies = [
- "ika",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
- "panko",
- "panko-core",
- "shrimply-components-nori",
- "shrimply-cross-ui-theme",
- "shrimply-framegraph-nori",
- "shrimply-keyframe-graph-nori",
- "shrimply-surface-metal",
-]
-
-[[package]]
-name = "shrimply-framegraph-nori"
-version = "0.1.0"
-dependencies = [
- "panko-core",
- "panko-interpolation",
- "shrimply-components-nori",
- "shrimply-keyframe-graph-nori",
- "uuid",
-]
-
-[[package]]
-name = "shrimply-gpu-metal"
-version = "0.1.0"
-dependencies = [
- "objc2 0.6.5",
- "objc2-metal 0.3.2",
- "pollster",
- "wgpu",
-]
-
-[[package]]
-name = "shrimply-gpu-vulkan"
-version = "0.1.0"
-dependencies = [
- "ash",
- "ndk",
- "pollster",
- "tracing",
- "wgpu",
-]
-
-[[package]]
 name = "shrimply-i18n"
 version = "0.1.0"
 dependencies = [
@@ -8808,46 +8612,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "shrimply-inspector-appkit"
-version = "0.1.0"
-dependencies = [
- "block2 0.6.2",
- "ika",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "objc2-uniform-type-identifiers 0.3.2",
- "panko",
- "panko-core",
- "serde_json",
- "shrimply-components-appkit",
- "shrimply-editor-state",
- "shrimply-i18n",
- "shrimply-inspector-core",
- "shrimply-inspector-ffi",
- "shrimply-preview-interaction-nori",
- "shrimply-preview-render-core",
- "shrimply-preview-render-metal",
- "shrimply-project-document",
- "shrimply-property-transfer",
- "shrimply-surface-metal",
- "shrimply-timeline-edit",
- "shrimply-tts",
-]
-
-[[package]]
 name = "shrimply-inspector-core"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "ebi-lang",
  "hashbrown 0.17.2",
  "ika",
+ "ika-3d",
  "ika-fonts",
+ "js-sys",
  "panko",
  "panko-core",
  "panko-geometry",
+ "panko-media",
  "reqwest",
- "rusqlite",
  "serde",
  "serde_json",
  "shrimply-3dgs-core",
@@ -8855,8 +8634,10 @@ dependencies = [
  "shrimply-audio-engine",
  "shrimply-audio-modifiers",
  "shrimply-blender-core",
- "shrimply-components-core",
+ "shrimply-browser-core",
+ "shrimply-components-nori",
  "shrimply-compute-client",
+ "shrimply-dependency-queue",
  "shrimply-editing-api",
  "shrimply-editor-state",
  "shrimply-i18n",
@@ -8868,7 +8649,6 @@ dependencies = [
  "shrimply-pdf",
  "shrimply-preview-provider-nori",
  "shrimply-preview-render-core",
- "shrimply-preview-render-metal",
  "shrimply-preview-render-vulkan",
  "shrimply-project-document",
  "shrimply-project-evaluation",
@@ -8876,7 +8656,8 @@ dependencies = [
  "shrimply-project-types",
  "shrimply-property-model",
  "shrimply-property-transfer",
- "shrimply-render-3d-core",
+ "shrimply-resource-pipeline",
+ "shrimply-rpc",
  "shrimply-scene-3d",
  "shrimply-shape-3d",
  "shrimply-text-3d",
@@ -8888,67 +8669,13 @@ dependencies = [
  "shrimply-visual-modifiers",
  "strum 0.28.0",
  "tempfile",
+ "tokio",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "shrimply-inspector-ffi"
-version = "0.2.1"
-dependencies = [
- "panko-core",
- "serde_json",
- "shrimply-asset",
- "shrimply-audio-modifiers",
- "shrimply-components-core",
- "shrimply-components-nori",
- "shrimply-export-core",
- "shrimply-font-picker-ffi",
- "shrimply-framegraph-nori",
- "shrimply-i18n",
- "shrimply-inspector-core",
- "shrimply-path-core",
- "shrimply-preferences-core",
- "shrimply-preview-provider-nori",
- "shrimply-project-document",
- "shrimply-property-model",
- "shrimply-timeline-nori",
- "shrimply-tts",
- "shrimply-visual-modifiers",
- "uuid",
-]
-
-[[package]]
-name = "shrimply-inspector-gtk"
-version = "0.1.0"
-dependencies = [
- "gtk4",
- "hashbrown 0.17.2",
- "libadwaita",
- "nori",
- "pango",
- "panko",
- "panko-core",
- "serde_json",
- "shrimply-code-editor-ffi",
- "shrimply-components-core",
- "shrimply-components-gtk",
- "shrimply-components-nori",
- "shrimply-editor-state",
- "shrimply-inspector-core",
- "shrimply-inspector-ffi",
- "shrimply-preview-gtk",
- "shrimply-preview-render-vulkan",
- "shrimply-project-document",
- "shrimply-project-evaluation",
- "shrimply-property-transfer",
- "shrimply-render-core",
- "shrimply-settings-ffi",
- "shrimply-timeline-edit",
- "shrimply-tts",
- "shrimply-tts-gtk",
- "tracing",
- "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
@@ -8961,7 +8688,7 @@ dependencies = [
  "panko-core",
  "panko-geometry",
  "panko-interpolation",
- "quick-xml 0.42.0",
+ "roxmltree 0.21.2",
  "serde_json",
  "shrimply-audio-modifiers",
  "shrimply-media-import",
@@ -8979,15 +8706,16 @@ dependencies = [
  "ika",
  "lyon_path",
  "nori",
+ "nori-signals",
+ "nori-theme",
  "panko",
  "panko-core",
  "panko-geometry",
  "panko-interpolation",
  "shrimply-components-nori",
- "shrimply-cross-ui-theme",
- "shrimply-discrete-keyframe-graph-nori",
  "shrimply-i18n",
  "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -8996,63 +8724,14 @@ version = "0.1.0"
 dependencies = [
  "half",
  "ika",
+ "ika-compositing",
  "lzf",
  "moxcms 0.9.2",
  "panko",
- "quick-xml 0.42.0",
- "rayon",
+ "panko-core",
+ "roxmltree 0.21.2",
+ "shrimply-asset",
  "zip",
-]
-
-[[package]]
-name = "shrimply-launcher-appkit"
-version = "0.2.1"
-dependencies = [
- "block2 0.6.2",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "panko-core",
- "shrimply-cli",
- "shrimply-components-appkit",
- "shrimply-components-core",
- "shrimply-cross-ui-core",
- "shrimply-editor-appkit",
- "shrimply-i18n",
- "shrimply-launcher-ffi",
- "shrimply-process-reporting",
- "shrimply-project-types",
- "tracing",
-]
-
-[[package]]
-name = "shrimply-launcher-ffi"
-version = "0.2.1"
-dependencies = [
- "panko-core",
- "serde",
- "serde_json",
- "shrimply-components-core",
- "shrimply-i18n",
- "shrimply-project-document",
- "shrimply-project-service",
- "shrimply-project-types",
-]
-
-[[package]]
-name = "shrimply-launcher-gtk"
-version = "0.2.1"
-dependencies = [
- "gtk4",
- "libadwaita",
- "shrimply-cli",
- "shrimply-components-gtk",
- "shrimply-cross-ui-core",
- "shrimply-editor-gtk",
- "shrimply-preferences-gtk",
- "shrimply-process-reporting",
- "shrimply-project-document",
- "tracing",
 ]
 
 [[package]]
@@ -9060,6 +8739,7 @@ name = "shrimply-layered-image-loader"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.2",
+ "ika",
  "shrimply-asset",
  "shrimply-kra-parser",
  "shrimply-psd-parser",
@@ -9080,14 +8760,21 @@ dependencies = [
 name = "shrimply-local-ipc"
 version = "0.1.0"
 dependencies = [
+ "futures-channel",
  "futures-util",
  "http",
  "hyper-util",
  "libc",
+ "serde",
+ "serde_json",
  "tokio",
  "tonic",
  "tower",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "windows 0.101.0",
+ "zbus",
 ]
 
 [[package]]
@@ -9096,18 +8783,21 @@ version = "0.1.0"
 dependencies = [
  "cached",
  "hashbrown 0.17.2",
- "libc",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "panko-core",
  "rmp-serde",
  "shrimply-asset",
+ "shrimply-dependency-queue",
  "shrimply-local-ipc",
  "shrimply-manim-ir",
  "shrimply-path-core",
  "shrimply-project-document",
+ "shrimply-resource-pipeline",
  "shrimply-trust-core",
+ "tempfile",
  "tracing",
+ "zip",
 ]
 
 [[package]]
@@ -9120,16 +8810,6 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_bytes",
-]
-
-[[package]]
-name = "shrimply-manim-metal"
-version = "0.1.0"
-dependencies = [
- "shrimply-gpu-metal",
- "shrimply-manim-wgpu",
- "shrimply-render-metal",
- "wgpu",
 ]
 
 [[package]]
@@ -9149,16 +8829,15 @@ dependencies = [
  "ffmpeg-next",
  "hashbrown 0.17.2",
  "ika",
- "panko",
  "panko-core",
  "pollster",
  "shrimply-asset",
- "shrimply-gpu-vulkan",
- "shrimply-i18n",
+ "shrimply-dependency-queue",
  "shrimply-manim-bridge",
  "shrimply-manim-ir",
  "shrimply-manim-state",
  "shrimply-project-document",
+ "shrimply-resource-pipeline",
  "tempfile",
  "tracing",
  "uuid",
@@ -9176,9 +8855,11 @@ dependencies = [
  "panko",
  "panko-core",
  "percent-encoding",
+ "roxmltree 0.21.2",
  "serde_json",
  "shrimply-3dgs-core",
  "shrimply-blender-core",
+ "shrimply-dependency-queue",
  "shrimply-layered-image-loader",
  "shrimply-media-info",
  "shrimply-pdf",
@@ -9205,6 +8886,7 @@ dependencies = [
  "kamadak-exif",
  "lofty",
  "panko-core",
+ "rayon",
  "rmp-serde",
  "schemars",
  "serde",
@@ -9219,7 +8901,26 @@ dependencies = [
  "panko-geometry",
  "shrimply-affine-l1-stabilization",
  "shrimply-vision",
- "tracing",
+]
+
+[[package]]
+name = "shrimply-model-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "shrimply-npm"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "reqwest",
+ "shrimply-resource-pipeline",
+ "tar",
+ "tempfile",
 ]
 
 [[package]]
@@ -9238,6 +8939,7 @@ dependencies = [
 name = "shrimply-paint-edit-nori"
 version = "0.1.0"
 dependencies = [
+ "nori-signals",
  "panko",
  "panko-geometry",
  "shrimply-i18n",
@@ -9282,6 +8984,7 @@ dependencies = [
  "panko-geometry",
  "serde",
  "shrimply-asset",
+ "shrimply-model-macros",
  "shrimply-paint-interpolation",
  "shrimply-timeline-value",
  "uuid",
@@ -9322,9 +9025,7 @@ dependencies = [
 name = "shrimply-pdf"
 version = "0.1.0"
 dependencies = [
- "cairo-rs",
- "glib",
- "poppler-rs",
+ "hayro",
 ]
 
 [[package]]
@@ -9343,7 +9044,6 @@ dependencies = [
  "panko-media",
  "rangemap",
  "serde",
- "serde_json",
  "shrimply-profiling",
  "shrimply-project-document",
  "tracing",
@@ -9360,6 +9060,7 @@ dependencies = [
  "shrimply-profiling",
  "shrimply-project-document",
  "tracing",
+ "web-time",
 ]
 
 [[package]]
@@ -9372,45 +9073,38 @@ dependencies = [
 ]
 
 [[package]]
-name = "shrimply-pointer-lock-wayland"
-version = "0.1.0"
-dependencies = [
- "tracing",
- "wayland-client",
- "wayland-protocols",
-]
-
-[[package]]
 name = "shrimply-preferences-core"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "libc",
  "panko",
  "panko-core",
- "rusqlite",
+ "reqwest",
+ "serde",
  "serde_json",
+ "sha2",
+ "shrimply-asset",
  "shrimply-blender-core",
- "shrimply-components-core",
+ "shrimply-browser-core",
+ "shrimply-codec-ipc",
+ "shrimply-components-nori",
  "shrimply-compute-client",
  "shrimply-i18n",
+ "shrimply-npm",
+ "shrimply-path-core",
  "shrimply-project-document",
  "shrimply-recent-projects",
+ "shrimply-rpc",
+ "shrimply-trust-core",
+ "tempfile",
+ "tokio",
  "tracing",
+ "uuid",
+ "wasm-bindgen-futures",
+ "web-sys",
  "windows 0.101.0",
-]
-
-[[package]]
-name = "shrimply-preferences-gtk"
-version = "0.1.0"
-dependencies = [
- "gtk4",
- "ika-video-render",
- "libadwaita",
- "serde_json",
- "shrimply-components-gtk",
- "shrimply-inspector-gtk",
- "shrimply-preferences-core",
- "shrimply-settings-ffi",
+ "zip",
 ]
 
 [[package]]
@@ -9422,40 +9116,6 @@ dependencies = [
  "roxmltree 0.21.2",
  "shrimply-media-import",
  "shrimply-project-document",
- "shrimply-property-model",
-]
-
-[[package]]
-name = "shrimply-preview-gtk"
-version = "0.1.0"
-dependencies = [
- "glow",
- "gtk4",
- "libadwaita",
- "libc",
- "panko",
- "panko-core",
- "shrimply-audio-engine",
- "shrimply-components-gtk",
- "shrimply-components-nori",
- "shrimply-cross-ui-theme",
- "shrimply-editor-state",
- "shrimply-paint-edit-nori",
- "shrimply-playback-performance",
- "shrimply-preview-interaction-nori",
- "shrimply-preview-provider-nori",
- "shrimply-preview-render-core",
- "shrimply-preview-runtime",
- "shrimply-profiling",
- "shrimply-project-document",
- "shrimply-project-evaluation",
- "shrimply-property-model",
- "shrimply-render-core",
- "shrimply-timeline-edit",
- "shrimply-visual-core",
- "shrimply-visual-modifiers",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -9464,13 +9124,14 @@ version = "0.1.0"
 dependencies = [
  "ika",
  "ika-fonts",
+ "nori-theme",
+ "nori-ui",
  "panko",
  "panko-geometry",
  "parley",
  "shrimply-3dgs-core",
  "shrimply-components-nori",
  "shrimply-compute-client",
- "shrimply-cross-ui-theme",
  "shrimply-paint-edit-nori",
  "shrimply-preferences-core",
  "shrimply-preview-provider-nori",
@@ -9481,7 +9142,6 @@ dependencies = [
  "shrimply-timeline-edit",
  "shrimply-video-recording",
  "shrimply-visual-core",
- "unicode-segmentation",
  "uuid",
 ]
 
@@ -9490,13 +9150,15 @@ name = "shrimply-preview-provider-nori"
 version = "0.1.0"
 dependencies = [
  "ika",
+ "nori",
+ "nori-theme",
  "panko",
  "panko-core",
  "panko-geometry",
- "shrimply-cross-ui-theme",
  "shrimply-profiling",
  "shrimply-timeline-value",
  "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -9512,6 +9174,7 @@ dependencies = [
  "panko-media",
  "serde",
  "serde_json",
+ "shrimply-asset",
  "shrimply-audio-engine",
  "shrimply-background",
  "shrimply-components-nori",
@@ -9533,6 +9196,8 @@ dependencies = [
  "shrimply-project-evaluation",
  "shrimply-property-model",
  "shrimply-render-core",
+ "shrimply-resource-pipeline",
+ "shrimply-rpc",
  "shrimply-scene-3d",
  "shrimply-timeline-edit",
  "shrimply-video-decoder",
@@ -9540,36 +9205,7 @@ dependencies = [
  "shrimply-visual-core",
  "shrimply-visual-frame",
  "shrimply-visual-modifiers",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "shrimply-preview-render-metal"
-version = "0.1.0"
-dependencies = [
- "ffmpeg-next",
- "objc2 0.6.5",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "panko-core",
- "panko-geometry",
- "panko-media",
- "shrimply-3dgs-core",
- "shrimply-3dgs-metal",
- "shrimply-affine-l1-stabilization",
- "shrimply-manim-metal",
- "shrimply-manim-state",
- "shrimply-preview-provider-nori",
- "shrimply-preview-render-core",
- "shrimply-project-document",
- "shrimply-render-3d-metal",
- "shrimply-render-core",
- "shrimply-render-metal",
- "shrimply-resource-pipeline",
- "shrimply-visual-core",
- "shrimply-visual-frame",
+ "tokio",
  "tracing",
  "uuid",
 ]
@@ -9578,11 +9214,13 @@ dependencies = [
 name = "shrimply-preview-render-vulkan"
 version = "0.1.0"
 dependencies = [
+ "ika",
  "ika-video-render",
  "panko-core",
  "panko-geometry",
  "panko-media",
  "shrimply-3dgs-core",
+ "shrimply-dependency-queue",
  "shrimply-manim-state",
  "shrimply-manim-wgpu",
  "shrimply-preview-render-core",
@@ -9595,31 +9233,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "shrimply-preview-runtime"
-version = "0.1.0"
-dependencies = [
- "glow",
- "ika",
- "ika-video-render",
- "panko",
- "shrimply-audio-engine",
- "shrimply-components-nori",
- "shrimply-editor-state",
- "shrimply-preview-interaction-nori",
- "shrimply-preview-provider-nori",
- "shrimply-preview-render-core",
- "shrimply-preview-render-vulkan",
- "shrimply-project-document",
- "shrimply-surface-gl",
-]
-
-[[package]]
 name = "shrimply-process-reporting"
 version = "0.1.0"
 dependencies = [
  "libc",
  "tracing",
  "tracing-subscriber",
+ "web-time",
 ]
 
 [[package]]
@@ -9630,14 +9250,17 @@ dependencies = [
  "panko-core",
  "serde",
  "serde_json",
+ "web-time",
 ]
 
 [[package]]
 name = "shrimply-project-document"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "hashbrown 0.17.2",
  "icu_locale",
+ "js-sys",
  "libc",
  "panko",
  "panko-core",
@@ -9671,7 +9294,12 @@ dependencies = [
  "shrimply-visual-modifiers",
  "strum 0.28.0",
  "tracing",
+ "url",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
  "windows 0.101.0",
 ]
 
@@ -9683,8 +9311,10 @@ dependencies = [
  "panko",
  "panko-core",
  "panko-media",
+ "serde_json",
  "shrimply-3dgs-core",
  "shrimply-lip-sync",
+ "shrimply-media-import",
  "shrimply-paint-geometry",
  "shrimply-profiling",
  "shrimply-project-document",
@@ -9693,6 +9323,7 @@ dependencies = [
  "shrimply-visual-modifiers",
  "tracing",
  "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -9700,15 +9331,17 @@ name = "shrimply-project-protocol"
 version = "0.2.1"
 dependencies = [
  "serde",
+ "serde-value",
  "shrimply-project-types",
  "shrimply-resource-pipeline",
  "shrimply-rpc",
+ "tonic",
  "uuid",
 ]
 
 [[package]]
 name = "shrimply-project-service"
-version = "0.2.1"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -9721,6 +9354,7 @@ dependencies = [
  "serde-value",
  "serde_json",
  "shrimply-asset",
+ "shrimply-dependency-queue",
  "shrimply-editing-api",
  "shrimply-media-info",
  "shrimply-path-core",
@@ -9747,6 +9381,7 @@ dependencies = [
  "panko-geometry",
  "schemars",
  "serde",
+ "shrimply-model-macros",
 ]
 
 [[package]]
@@ -9768,6 +9403,9 @@ name = "shrimply-property-transfer"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.2",
+ "panko-core",
+ "serde",
+ "serde_json",
  "shrimply-audio-modifiers",
  "shrimply-project-document",
  "shrimply-visual-modifiers",
@@ -9786,49 +9424,19 @@ dependencies = [
 name = "shrimply-psd-parser"
 version = "0.1.0"
 dependencies = [
+ "ika-compositing",
  "psd",
- "rayon",
 ]
 
 [[package]]
 name = "shrimply-recent-projects"
 version = "0.1.0"
 dependencies = [
- "rusqlite",
  "serde",
  "serde_json",
  "shrimply-path-core",
+ "shrimply-rpc",
  "tracing",
-]
-
-[[package]]
-name = "shrimply-render-3d-core"
-version = "0.1.0"
-dependencies = [
- "ika",
- "panko",
- "serde",
- "serde_json",
- "shrimply-asset",
- "shrimply-render-core",
- "shrimply-scene-3d",
- "shrimply-slang-build",
- "shrimply-transform-3d",
-]
-
-[[package]]
-name = "shrimply-render-3d-metal"
-version = "0.1.0"
-dependencies = [
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "shrimply-asset",
- "shrimply-denoise-metal",
- "shrimply-render-3d-core",
- "shrimply-render-metal",
- "shrimply-scene-3d",
- "shrimply-slang-build",
 ]
 
 [[package]]
@@ -9841,27 +9449,7 @@ dependencies = [
  "panko-geometry",
  "panko-media",
  "serde",
- "serde_json",
  "shrimply-slang-build",
-]
-
-[[package]]
-name = "shrimply-render-metal"
-version = "0.1.0"
-dependencies = [
- "ffmpeg-next",
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "serde_json",
- "shrimply-gpu-metal",
- "shrimply-render-core",
- "shrimply-slang-build",
- "shrimply-visual-frame",
- "tracing",
- "wgpu",
 ]
 
 [[package]]
@@ -9880,7 +9468,9 @@ dependencies = [
 name = "shrimply-resource-pipeline"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "sha2",
+ "shrimply-rpc",
 ]
 
 [[package]]
@@ -9895,6 +9485,7 @@ dependencies = [
 name = "shrimply-rpc"
 version = "0.2.1"
 dependencies = [
+ "branches",
  "prost",
  "protoc-bin-vendored",
  "rmp-serde",
@@ -9903,6 +9494,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "turso",
 ]
 
 [[package]]
@@ -9944,28 +9536,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shrimply-settings-ffi"
-version = "0.2.1"
-dependencies = [
- "async-channel",
- "reqwest",
- "serde_json",
- "sha2",
- "shrimply-asset",
- "shrimply-codec-ipc",
- "shrimply-components-core",
- "shrimply-font-picker-ffi",
- "shrimply-i18n",
- "shrimply-path-core",
- "shrimply-preferences-core",
- "shrimply-project-service",
- "shrimply-trust-core",
- "tempfile",
- "uuid",
- "zip",
-]
-
-[[package]]
 name = "shrimply-shape-3d"
 version = "0.1.0"
 dependencies = [
@@ -9991,48 +9561,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "shrimply-surface-gl"
-version = "0.1.0"
-dependencies = [
- "glow",
- "ika",
- "ika-video-render",
- "libc",
- "panko",
- "shrimply-components-nori",
- "shrimply-cross-ui-theme",
- "tracing",
- "windows 0.101.0",
-]
-
-[[package]]
-name = "shrimply-surface-metal"
-version = "0.1.0"
-dependencies = [
- "ika",
- "objc2 0.6.5",
- "objc2-metal 0.3.2",
- "objc2-quartz-core 0.3.2",
- "panko",
- "pollster",
-]
-
-[[package]]
 name = "shrimply-text-3d"
 version = "0.1.0"
 dependencies = [
- "cairo-rs",
- "glib",
  "hashbrown 0.17.2",
  "ika-fonts",
  "lyon_tessellation",
- "pango",
- "pangocairo",
  "panko",
  "serde",
  "shrimply-property-model",
  "shrimply-scene-3d",
- "tracing",
  "uuid",
 ]
 
@@ -10052,50 +9590,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shrimply-timeline-gtk"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "ffmpeg-next",
- "gtk4",
- "hashbrown 0.17.2",
- "libadwaita",
- "panko",
- "panko-core",
- "panko-media",
- "shrimply-audio-engine",
- "shrimply-components-gtk",
- "shrimply-components-nori",
- "shrimply-compute-client",
- "shrimply-cross-ui-theme",
- "shrimply-editor-state",
- "shrimply-export-core",
- "shrimply-export-gtk",
- "shrimply-inspector-core",
- "shrimply-playback-performance",
- "shrimply-pointer-lock-wayland",
- "shrimply-preview-render-core",
- "shrimply-preview-render-vulkan",
- "shrimply-process-reporting",
- "shrimply-project-document",
- "shrimply-property-model",
- "shrimply-property-transfer",
- "shrimply-resource-pipeline",
- "shrimply-surface-gl",
- "shrimply-timeline-edit",
- "shrimply-timeline-nori",
- "shrimply-timeline-snap",
- "shrimply-transcription",
- "shrimply-tts",
- "shrimply-tts-gtk",
- "shrimply-video-recording",
- "shrimply-visual-core",
- "shrimply-visual-modifiers",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "shrimply-timeline-nori"
 version = "0.1.0"
 dependencies = [
@@ -10104,16 +9598,18 @@ dependencies = [
  "ika",
  "lyon_path",
  "nori",
+ "nori-signals",
+ "nori-theme",
+ "nori-ui",
  "panko",
  "panko-core",
  "panko-media",
  "serde_json",
  "shrimply-asset",
  "shrimply-audio-engine",
- "shrimply-components-core",
  "shrimply-components-nori",
  "shrimply-compute-client",
- "shrimply-cross-ui-theme",
+ "shrimply-dependency-queue",
  "shrimply-editing-api",
  "shrimply-editor-state",
  "shrimply-i18n",
@@ -10127,15 +9623,19 @@ dependencies = [
  "shrimply-property-model",
  "shrimply-property-transfer",
  "shrimply-resource-pipeline",
+ "shrimply-rpc",
  "shrimply-timeline-edit",
  "shrimply-timeline-snap",
  "shrimply-transcription",
  "shrimply-tts",
  "shrimply-video-recording",
  "shrimply-visual-modifiers",
+ "tokio",
  "tokio-util",
  "tracing",
+ "url",
  "uuid",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -10150,12 +9650,14 @@ name = "shrimply-timeline-value"
 version = "0.1.0"
 dependencies = [
  "ebi-core",
+ "hashbrown 0.17.2",
  "num-traits",
  "panko",
  "panko-core",
  "panko-geometry",
  "panko-interpolation",
  "serde",
+ "serde_json",
  "shrimply-project-types",
  "shrimply-transform-3d",
  "unicode-segmentation",
@@ -10179,6 +9681,7 @@ version = "0.1.0"
 dependencies = [
  "panko",
  "serde",
+ "shrimply-model-macros",
  "strum 0.28.0",
  "uuid",
 ]
@@ -10188,9 +9691,10 @@ name = "shrimply-trust-core"
 version = "0.1.0"
 dependencies = [
  "libc",
- "rusqlite",
  "shrimply-i18n",
  "shrimply-path-core",
+ "shrimply-rpc",
+ "tokio",
  "windows 0.101.0",
 ]
 
@@ -10205,21 +9709,17 @@ dependencies = [
  "serde_bytes",
  "shrimply-asset",
  "shrimply-compute-client",
- "tokio",
  "tracing",
 ]
 
 [[package]]
-name = "shrimply-tts-gtk"
+name = "shrimply-vegas-parser"
 version = "0.1.0"
 dependencies = [
- "gtk4",
  "panko-core",
- "shrimply-components-gtk",
- "shrimply-editor-state",
- "shrimply-inspector-core",
- "shrimply-tts",
- "tracing",
+ "shrimply-media-import",
+ "shrimply-project-document",
+ "uuid",
 ]
 
 [[package]]
@@ -10234,11 +9734,6 @@ name = "shrimply-video-decoder"
 version = "0.1.0"
 dependencies = [
  "ika-video",
- "panko-core",
- "shrimply-asset",
- "shrimply-profiling",
- "shrimply-visual-frame",
- "tracing",
 ]
 
 [[package]]
@@ -10252,7 +9747,9 @@ dependencies = [
  "serde_bytes",
  "shrimply-asset",
  "shrimply-compute-client",
+ "shrimply-model-macros",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 
@@ -10265,11 +9762,7 @@ dependencies = [
  "dispatch2",
  "ffmpeg-next",
  "flate2",
- "gio",
- "glib",
- "glow",
- "hashbrown 0.17.2",
- "ika-video-render",
+ "futures-util",
  "libc",
  "objc2 0.6.5",
  "objc2-av-foundation",
@@ -10284,16 +9777,18 @@ dependencies = [
  "panko-geometry",
  "pipewire",
  "rayon",
- "serde",
  "shrimply-asset",
+ "shrimply-local-ipc",
  "shrimply-media-info",
  "shrimply-path-core",
  "shrimply-project-types",
- "shrimply-visual-frame",
+ "shrimply-rpc",
+ "tokio",
  "tracing",
  "uuid",
  "windows 0.101.0",
  "windows-future 0.101.0",
+ "zbus",
 ]
 
 [[package]]
@@ -10308,19 +9803,16 @@ dependencies = [
  "ebi-core",
  "ebi-data",
  "ebi-runtime",
- "ffmpeg-next",
  "hashbrown 0.17.2",
  "ika",
+ "ika-3d",
  "ika-fonts",
- "libc",
  "num-traits",
- "pango",
  "panko",
  "panko-core",
  "panko-geometry",
  "panko-media",
  "png",
- "rusqlite",
  "serde",
  "serde_json",
  "shrimply-3dgs-core",
@@ -10328,31 +9820,31 @@ dependencies = [
  "shrimply-asset",
  "shrimply-background",
  "shrimply-blender-core",
+ "shrimply-browser-core",
  "shrimply-compute-client",
- "shrimply-gpu-metal",
- "shrimply-gpu-vulkan",
+ "shrimply-dependency-queue",
  "shrimply-i18n",
  "shrimply-layered-image-loader",
+ "shrimply-media-import",
  "shrimply-mesh-flow-stabilization",
  "shrimply-paint-render",
  "shrimply-path-core",
  "shrimply-project-document",
  "shrimply-project-evaluation",
  "shrimply-property-model",
- "shrimply-render-3d-core",
  "shrimply-render-core",
- "shrimply-render-metal",
  "shrimply-resource-pipeline",
+ "shrimply-rpc",
  "shrimply-scene-3d",
  "shrimply-shape-3d",
  "shrimply-text-3d",
  "shrimply-transform-3d",
- "shrimply-visual-frame",
  "shrimply-visual-modifiers",
  "tempfile",
  "tracing",
  "uuid",
  "vtracer",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -10360,6 +9852,7 @@ name = "shrimply-visual-frame"
 version = "0.1.0"
 dependencies = [
  "ffmpeg-next",
+ "libc",
  "ndk",
 ]
 
@@ -10401,6 +9894,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10432,10 +9935,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "simsimd"
+version = "6.5.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4fb3bc3cdce07a7d7d4caa4c54f8aa967f6be41690482b54b24100a2253fa70"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "siphasher"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
+
+[[package]]
+name = "skrifa"
+version = "0.49.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7459fb60888ad9a5f367dd293fa2fb9df142cb451aa6bfd6cd66a7d6a9b739d"
+dependencies = [
+ "bytemuck",
+ "once_cell",
+ "read-fonts 0.46.0",
+ "smallvec",
+ "yoke",
+]
 
 [[package]]
 name = "skrifa"
@@ -10445,7 +9970,7 @@ checksum = "e85ba678a6023a063d0a78c8770f1c166674ef46af13523d05eff67430f79dfe"
 dependencies = [
  "bytemuck",
  "once_cell",
- "read-fonts",
+ "read-fonts 0.47.0",
  "smallvec",
  "yoke",
 ]
@@ -10533,41 +10058,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c63890bd112432d974bab5e562a256e2ea23c6b690c02f0e2210d774e6ead2b"
 
 [[package]]
-name = "sourceview5"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44f7611f8df7133b9cec702bf3fdb392125cc4eb1260c26185d08afcec852017"
-dependencies = [
- "futures-channel",
- "futures-core",
- "gdk-pixbuf",
- "gdk4",
- "gio",
- "glib",
- "gtk4",
- "libc",
- "pango",
- "sourceview5-sys",
-]
-
-[[package]]
-name = "sourceview5-sys"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22aec61f6a3df59c2a54a4cfbc08baa884078704e56ebe50189b871ec056c1d3"
-dependencies = [
- "gdk-pixbuf-sys",
- "gdk4-sys",
- "gio-sys",
- "glib-sys",
- "gobject-sys",
- "gtk4-sys",
- "libc",
- "pango-sys",
- "system-deps 7.0.8",
-]
-
-[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10583,16 +10073,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
  "bitflags 2.13.2",
-]
-
-[[package]]
-name = "sqlite-wasm-rs"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
-dependencies = [
- "cc",
- "rsqlite-vfs",
 ]
 
 [[package]]
@@ -10744,6 +10224,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "symlink"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7973cce6668464ea31f176d85b13c7ab3bba2cb3b77a2ed26abd7801688010a"
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10820,19 +10306,6 @@ name = "system-deps"
 version = "7.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "396a35feb67335377e0251fcbc1092fc85c484bd4e3a7a54319399da127796e7"
-dependencies = [
- "cfg-expr",
- "heck 0.5.0",
- "pkg-config",
- "toml 1.2.3+spec-1.1.0",
- "version-compare",
-]
-
-[[package]]
-name = "system-deps"
-version = "9.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db551ad38aac61d5e0343e0eeeb0163be3115c4e23b6a025959570ee0c03c67d"
 dependencies = [
  "cfg-expr",
  "heck 0.5.0",
@@ -10984,6 +10457,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "time"
+version = "0.3.55"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
+dependencies = [
+ "deranged",
+ "num-conv",
+ "powerfmt",
+ "serde_core",
+ "time-core",
+ "time-macros",
+]
+
+[[package]]
+name = "time-core"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "time-macros"
+version = "0.2.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
+dependencies = [
+ "num-conv",
+ "time-core",
+]
+
+[[package]]
 name = "tiny-fn"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11042,8 +10545,10 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -11337,6 +10842,19 @@ dependencies = [
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-appender"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "050686193eb999b4bb3bc2acfa891a13da00f79734704c4b8b4ef1a10b368a3c"
+dependencies = [
+ "crossbeam-channel",
+ "symlink",
+ "thiserror 2.0.21",
+ "time",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -11750,6 +11268,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "turso"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2132e5db79a10266c0f9d76ca89433c4b417848c7a0935ae50c613f68118c85"
+dependencies = [
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+ "turso_core",
+ "turso_sdk_kit",
+ "turso_sync_sdk_kit",
+]
+
+[[package]]
 name = "turso_core"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11782,6 +11314,7 @@ dependencies = [
  "icu_collator",
  "icu_locale",
  "intrusive-collections",
+ "io-uring",
  "libc",
  "libloading 0.8.9",
  "libm",
@@ -11804,6 +11337,7 @@ dependencies = [
  "serde_json",
  "shuttle",
  "simdutf8",
+ "simsimd",
  "smallvec",
  "strum 0.26.3",
  "strum_macros 0.26.4",
@@ -11858,6 +11392,76 @@ dependencies = [
 ]
 
 [[package]]
+name = "turso_sdk_kit"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e700f313160eca7ef55dc4e5170c1cf6103c1ec8f2644e2e6c8fe2a0157f68b6"
+dependencies = [
+ "bindgen 0.69.5",
+ "env_logger",
+ "parking_lot 0.12.5",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "turso_core",
+ "turso_ext",
+ "turso_sdk_kit_macros",
+]
+
+[[package]]
+name = "turso_sdk_kit_macros"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "573463dc41251ac587bf1f54eb927df1460a96f13deede059dc3741766223873"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "turso_sync_engine"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ed815a3d4033669144913ec71761ec1999301f1c137c30a7673ba813914b12c"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "crc32c",
+ "genawaiter",
+ "http",
+ "libc",
+ "prost",
+ "roaring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "turso_core",
+ "turso_parser",
+ "uuid",
+]
+
+[[package]]
+name = "turso_sync_sdk_kit"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14dd072a4d3dd5355413a225aa2a55f9d6588aecf63b0193a628ed004f92228a"
+dependencies = [
+ "bindgen 0.69.5",
+ "env_logger",
+ "genawaiter",
+ "parking_lot 0.12.5",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "turso_core",
+ "turso_sdk_kit",
+ "turso_sdk_kit_macros",
+ "turso_sync_engine",
+]
+
+[[package]]
 name = "twox-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11885,34 +11489,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
-name = "typos"
-version = "0.10.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "815daf005852ad55cd98fbf5b316805e1885d15169ac2f3c85b63581468b6e27"
-dependencies = [
- "bstr",
- "itertools 0.15.0",
- "serde",
- "simdutf8",
- "unicode-ident",
- "winnow 1.0.5",
-]
-
-[[package]]
-name = "typos-dict"
-version = "0.14.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92e4c0659afaf85bde017684291c168770bc4bef0d16415f9170b618e4b83091"
-dependencies = [
- "dictgen",
- "phf 0.14.0",
-]
-
-[[package]]
 name = "ucd-trie"
 version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
+
+[[package]]
+name = "uds_windows"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
+dependencies = [
+ "memoffset",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "uncased"
@@ -12071,6 +11662,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
+name = "vello_common"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d9447018538224861c1bd825471dcc67ffa973c97de666bf6296b72dbb2f166"
+dependencies = [
+ "bytemuck",
+ "fearless_simd",
+ "fearless_simd_macros",
+ "guillotiere",
+ "log",
+ "peniko",
+ "png",
+ "smallvec",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vello_cpu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf"
+dependencies = [
+ "bytemuck",
+ "fearless_simd",
+ "fearless_simd_macros",
+ "glifo",
+ "hashbrown 0.17.2",
+ "png",
+ "vello_common",
+]
+
+[[package]]
 name = "version-compare"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12188,6 +11811,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -12343,8 +11979,6 @@ checksum = "d4ca08e5ef825b65b056d9efbd95c8750683f0a6d0466d02e96dc2e4e360f3d2"
 [[package]]
 name = "wgpu"
 version = "31.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58932c617aef83594ccdcb5ae9622432eba7b75b56bdedec92fc37e81658c49f"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -12373,8 +12007,6 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "31.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "502330fc91aff41014db77e2250fb43fb683d09e825a1eef099707b82236aeb4"
 dependencies = [
  "arrayvec",
  "bit-set 0.11.1",
@@ -12407,8 +12039,6 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "31.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "094fcee968ba427464996da0f216cec6b4f7d9a50df309c9db3674b50c287cad"
 dependencies = [
  "wgpu-hal",
 ]
@@ -12416,8 +12046,6 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-linux-android-bsd"
 version = "31.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2026601d6a2570a43269e33f0aad6009b949c92e1e9d98b5fc570b7cf78fbf6c"
 dependencies = [
  "wgpu-hal",
 ]
@@ -12425,8 +12053,6 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows"
 version = "31.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9f97cf75bcd8197a4c237a8661a37799ae19bc90660d7504cdbd0fdb8163385"
 dependencies = [
  "wgpu-hal",
 ]
@@ -12434,8 +12060,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "31.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6e783dcf9c85f07151b45c037edbff03f9e99496b61c297d20d5ab4b496225e"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -12479,8 +12103,6 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "31.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371f44fb95e21569ed874fd148e304855eab7b95417567d6f8530774ef6d5591"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -12489,8 +12111,6 @@ dependencies = [
 [[package]]
 name = "wgpu-sync"
 version = "31.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a881a0f9badf3255e78aee9fb9b09e3122f6d0c6dbdc268e7add769b86c6528"
 dependencies = [
  "cfg-if",
  "lock_api 0.4.14",
@@ -12503,8 +12123,6 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "31.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8855d0503592183ae5e3acd83ffddc3624e42ac8323a514a135a9dc428db4cba"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -12515,6 +12133,18 @@ dependencies = [
  "raw-window-handle",
  "static_assertions",
  "web-sys",
+]
+
+[[package]]
+name = "which"
+version = "4.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87ba24419a2078cd2b0f2ede2691b6c66d8e47836da3b6db8265ebad47afbfc7"
+dependencies = [
+ "either",
+ "home",
+ "once_cell",
+ "rustix 0.38.44",
 ]
 
 [[package]]
@@ -13028,8 +12658,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
 dependencies = [
  "ahash",
  "android-activity",
@@ -13235,6 +12863,113 @@ dependencies = [
 ]
 
 [[package]]
+name = "zbus"
+version = "5.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+dependencies = [
+ "async-broadcast",
+ "async-executor",
+ "async-io",
+ "async-lock",
+ "async-process",
+ "async-recursion",
+ "async-task",
+ "async-trait",
+ "blocking",
+ "enumflags2",
+ "event-listener",
+ "futures-core",
+ "futures-lite",
+ "hex",
+ "libc",
+ "ordered-stream",
+ "rustix 1.1.6",
+ "serde",
+ "serde_repr",
+ "tokio",
+ "tracing",
+ "uds_windows",
+ "uuid",
+ "windows-sys 0.61.2",
+ "winnow 1.0.5",
+ "zbus_macros",
+ "zbus_names",
+ "zvariant",
+]
+
+[[package]]
+name = "zbus-lockstep"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6998de05217a084b7578728a9443d04ea4cd80f2a0839b8d78770b76ccd45863"
+dependencies = [
+ "zbus_xml",
+ "zvariant",
+]
+
+[[package]]
+name = "zbus-lockstep-macros"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10da05367f3a7b7553c8cdf8fa91aee6b64afebe32b51c95177957efc47ca3a0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "zbus-lockstep",
+ "zbus_xml",
+ "zvariant",
+]
+
+[[package]]
+name = "zbus_macros"
+version = "5.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+ "zbus_names",
+ "zvariant",
+ "zvariant_utils",
+]
+
+[[package]]
+name = "zbus_names"
+version = "4.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "812a12be4ead7a59e18ea8f047d08add0066b73bc62fc1467066a2472ae088dd"
+dependencies = [
+ "serde",
+ "winnow 1.0.5",
+ "zvariant",
+]
+
+[[package]]
+name = "zbus_xml"
+version = "5.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1586c021a01ca0a9216dcd874e546382e156a5cbab5fab6cb5f10087e22682a"
+dependencies = [
+ "serde",
+ "winnow 1.0.5",
+ "zbus_names",
+ "zvariant",
+]
+
+[[package]]
+name = "zcheapstr"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.7.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13417,4 +13152,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
+]
+
+[[package]]
+name = "zvariant"
+version = "5.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80bf6d6cd6a4b601acb64cfb8284cdc643fcfa75ef26ae3c46ec8aa4e8a1fbb7"
+dependencies = [
+ "endi",
+ "enumflags2",
+ "serde",
+ "winnow 1.0.5",
+ "zcheapstr",
+ "zvariant_derive",
+ "zvariant_utils",
+]
+
+[[package]]
+name = "zvariant_derive"
+version = "5.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef2672456ba1cb54b5eaec136e63135b3c7495fb938e53b28a62e633496d486d"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+ "zvariant_utils",
+]
+
+[[package]]
+name = "zvariant_utils"
+version = "4.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "syn 3.0.10",
+ "winnow 1.0.5",
 ]

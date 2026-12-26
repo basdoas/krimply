@@ -26,6 +26,8 @@ mod braw;
 pub use backend::{DecoderBackend, HardwareDevice};
 #[cfg(not(target_arch = "wasm32"))]
 pub use shrimply_video_codec::{RgbFrameConverter, VideoEncoder, open_video_encoder};
+#[cfg(any(target_os = "linux", windows))]
+pub mod cuda;
 #[cfg(not(target_arch = "wasm32"))]
 mod math;
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,8 +42,7 @@ pub use session::{
     VideoDecoderSession, braw_uses_sdk_sidecar,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
-const LOCAL_FORWARD_DECODE_SECONDS: i64 = 1;
+pub const LOCAL_FORWARD_DECODE_SECONDS: i64 = 1;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_NONADVANCING_FRAMES: usize = 32;
 
@@ -81,5 +82,6 @@ pub use shrimply_visual_frame::VideoFrame;
 mod browser;
 #[cfg(target_arch = "wasm32")]
 pub use browser::{
-    BrowserDecoder, BrowserFrame, BrowserSample, BrowserVideo, Source, configure_worker,
+    BrowserDecoder, BrowserFrame, BrowserSample, BrowserVideo, Source, WORKER_LANES, Wake,
+    configure_worker, set_decoder_limit,
 };

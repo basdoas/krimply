@@ -1,12 +1,13 @@
 # Ebi
 
-Initialize the bundled icon catalogs before building Ebi.
+Initialize the icon submodules before building:
 
 ```sh
 git submodule update --init --depth 1 external/adwaita-icon-theme external/icon-development-kit
 ```
 
-Build the HTML player with `make -C editor/crates/ebi web`. See the [browser build](ARCHITECTURE.md#browser-build) for prerequisites and usage.
+Run `make -C editor/crates/ebi check` to lint and test, or `make -C editor/crates/ebi web` to build the browser player (requires `wasm32-unknown-unknown`, `wasm-bindgen` matching `Cargo.lock`, Clang, and Bun).
 
-Start with the [Ebi Quickstart](../../../docs/source/ebi/quickstart.md) and see
-[Editor Setup](../../../docs/source/ebi/editor-setup.md) for editor integrations.
+The web preview automatically opens finite [presentations](../../../docs/source/ebi/presenter.md) with outer `page()` stops. In a WASM host, call `player.show(evaluation)` and check `player.page_count`. Zero means ordinary playback. For a deck, await `player.prepare_playback(0)`, then await `player.draw_page(index, elapsedMs)` on each animation frame until it returns true. Start each transition at zero elapsed milliseconds. Page indices start at zero. Omit elapsed time to jump to a stop. Hosts that need ordinary timeline rendering can use `player.show(evaluation, false)`.
+
+See the [Ebi Quickstart](../../../docs/source/ebi/quickstart.md) and [Editor Setup](../../../docs/source/ebi/editor-setup.md).

@@ -1,21 +1,11 @@
 use std::sync::{Arc, Mutex, mpsc};
 
-pub type Wake = Arc<dyn Fn() + Send + Sync>;
+pub use shrimply_resource_pipeline::process::Wake;
 
 pub struct EventSender<T> {
     sender: mpsc::SyncSender<Option<T>>,
     latest: Arc<Mutex<Option<T>>>,
     wake: Option<Wake>,
-}
-
-impl<T> Clone for EventSender<T> {
-    fn clone(&self) -> Self {
-        Self {
-            sender: self.sender.clone(),
-            latest: self.latest.clone(),
-            wake: self.wake.clone(),
-        }
-    }
 }
 
 impl<T> EventSender<T> {

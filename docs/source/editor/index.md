@@ -1,159 +1,88 @@
-# Editing
+# Workspace
 
-Create a project, set its canvas size and frame rate, then add media onto the
-timeline.
+Create a project, set its canvas dimensions and frame rate, and work across four
+panes: the Inspector on the left, the Preview in the center, Scopes on the
+right, and the Timeline along the bottom.
 
-## Workspace
+![Shrimply workspace with the Timeline menu to the left of the time ruler and the Audio Monitor on the right](../img/editor-workspace-scopes.svg)
 
-The **preview** shows the edit. The **timeline** arranges clips. Select a clip
-to change its settings in the **inspector**.
 
-## Tracks
+On desktop, choose a new `.shrimplydb` file for each project. This database
+holds the timeline, project files, media references, edits, branches and checkpoints.
+Keep the original media. Close all sessions before copying the database so
+pending writes in its journal have reached the project file.
 
-| Track | Holds |
-| --- | --- |
-| Video | Footage, images, text, and generated visuals. Upper tracks draw over lower ones. |
-| Audio | Sound, recordings, and generated speech. |
-| Captions | Timed subtitles you can render or [export separately](#captions-and-plain-text). |
-| Comments | Timeline notes excluded from preview and export. |
+Open **Project Settings → History** to see the [branch graph](../servers/project-server.md#shared-projects-and-version-history).
+**Check Out** starts at any revision. The first edit creates a branch.
+**Make Default** changes which branch opens next time. Choose **Create Checkpoint…**
+on any revision to group the edits since the previous checkpoint. Adding an
+earlier checkpoint splits the group automatically. Project **Tags** organize
+projects in the launcher.
 
-## Timeline editing
+Use **Save As…** to choose a format. A new `.shrimplydb` opens a copy
+with all local branches, revisions and checkpoints. Choose a new filename and keep
+the original media available. A `.shrimp` snapshot contains only the current
+revision and leaves you on the open branch. Opening a snapshot imports a
+fresh database and leaves the original file alone.
 
-- Drag a clip to move it. Drag an edge to trim it.
-- Press <kbd>S</kbd> to split at the playhead or <kbd>Q</kbd> to ripple-trim.
-- Use **Group** to move related clips together or **Fold Sequence** to nest
-  them on the timeline.
+## Header controls
 
-## Media and supported formats
+- Toggle the left Inspector (<kbd>Ctrl+1</kbd> / <kbd>⌘1</kbd>), the bottom
+  Timeline (<kbd>Ctrl+2</kbd> / <kbd>⌘2</kbd>), and the right Scopes pane from
+  the three pane buttons in the header bar.
+- Click the project name to rename it, the sliders icon for Project Settings
+  (Settings, Info, and History), **Export** (<kbd>Ctrl+E</kbd> / <kbd>⌘E</kbd>)
+  to render, or the menu icon for application **Settings** (<kbd>Ctrl+,</kbd> /
+  <kbd>⌘,</kbd>) and **Shortcuts** (<kbd>Ctrl+?</kbd> / <kbd>⌘?</kbd>).
 
-On macOS, see [Files pane controls](macos.md#files-pane) for searching and adding
-files in the media bin.
+## Inspector, Media Bin, and Source
 
-Move the playhead to the desired start time, select the destination track, and
-click <img class="action-icon" src="../../../external/adwaita-icon-theme/Adwaita/symbolic/actions/value-increase-symbolic.svg" alt="Add"> **Add**
-in that track's controls to choose
-<img class="action-icon" src="../../../external/adwaita-icon-theme/Adwaita/symbolic/actions/document-open-symbolic.svg" alt="Import"> **Import Media…**
-or **Import Captions…**, or drag files directly onto the timeline. If several
-tracks of that type are selected, the file goes on all of them.
+The left pane changes its tabs to match your current selection:
 
-Video and audio files can only be imported to video or audio tracks. WebVTT
-files can only be imported to caption tracks. MKV and WebM imports ask for
-confirmation before losslessly remuxing to MP4 in the source file's directory.
-An existing MP4 is never overwritten. The timeline uses the new MP4, and after
-a successful import a dialog offers to keep or delete the original (keeping is
-the default; cancelling or failing never deletes it).
-
-### Supported formats
-
-| Type | Formats |
-| --- | --- |
-| Timeline video containers | MP4 and MOV |
-| Video inputs that require remuxing | MKV and WebM. Shrimply copies compressed streams into an MP4 and inserts that file. Import fails for incompatible codecs, attachments, or supplemental packet data such as VP9 WebM transparency. |
-| Video codecs | H.264/AVC, H.265/HEVC, AV1, VP8, VP9, and other codecs supported by the active GPU backend's FFmpeg hardware decoder |
-| Camera RAW (optional add-on) | Blackmagic RAW (`.braw`) and RED (`.r3d`) via [Nonfree Codecs](integrations/nonfree-codecs.md) |
-| Images and documents | JPEG, JPEG XL, PNG, WebP, HEIC/HEIF, AVIF, TIFF, BMP, GIF, SVG, and PDF |
-| Audio | AAC, AIFF, ALAC, FLAC, M4A, MP3, Ogg, Opus, and WAV |
-| Captions | WebVTT |
-| Layered images | PSD and Krita |
-| 3D content | OBJ, GLB, and PLY |
-| External and procedural scenes | [Blender](integrations/blender.md), [Manim](integrations/manim.md), and [Ebi](#ebi-clips) |
-
-Video playback and decoding require a supported GPU. See the
-[platform requirements](install.md). To convert existing timelines from other
-editors, see [Import](import.md).
-
-### Ebi clips
-
-Drag a `.ebi` file onto a video track (the older `.sanim` extension is also
-accepted). Saving the script, an imported module, or a data file refreshes the
-clip. Extend the clip if the animation gets longer. Values exposed with
-[`reflect(...)`](../ebi/variables.md#reflected-inputs) appear in the inspector.
-
-In GTK, pause playback, select the Ebi clip, and click a rendered element to
-inspect its source location. In the CLI, use `shrimply ebi get --help` and
-`shrimply ebi set --help` to inspect or change reflected parameters.
-
-### Create and record media
-
-- **Create media:** Use **Add** at an empty point on a track. New items stop
-  before the next clip. Speech synthesis and video generation require a
-  [compute server](../compute-server/install.md).
-- **Screen Recording:** On a video track, opens the system capture picker and
-  stops before the next clip on that track.
-- **Microphone:** On an audio track, records from the default input.
-
-Playback advances while recording, and the recorded clip starts at the original
-playhead position.
-
-## Modifiers, keyframes, and transitions
-
-Modifiers run from top to bottom. Select a clip to see its available modifiers
-in the inspector. Use **Paste Modifiers** to reuse a copied stack on another
-clip.
-
-- **Keyframes and animation:** Add a keyframe at the playhead, then use the
-  keyframe graph to adjust timing and easing. Use
-  [property expressions](../ebi/expressions.md) for procedural animation.
-- **Playback:** Use **Options → Playback → Frame rate** to limit how often a
-  visual clip and its keyframed properties update. Choose **Native** for the
-  source's usual cadence. The limit applies in preview and export, and the
-  keyframe graph keeps its timeline timing. The Playback panel also offers
-  speed and repeat where supported.
-- **Video modifiers:** Vector modifiers work on paths and raster modifiers work
-  on pixels. A modifier that converts between the two changes which modifiers
-  can follow it.
-- **Transitions:** Drag inward from the **top-left** or **top-right** corner of
-  a video or audio clip to add an intro or outro fade, and drag the inner
-  handle to resize it. To add a transition between clips, click the **top of
-  the cut** where two clips touch on the same track (clear separate edge fades
-  first), drag either outside handle to resize, or click it to edit settings in
-  the inspector.
-
-## Export
-
-<span id="export-types"></span>
-
-### Video and animation
-
-| Video codec | File types | Hardware encoders | Transparency |
-| --- | --- | --- | --- |
-| H.264, H.265 | MP4, MOV, MKV, AVI | NVIDIA NVENC (Linux and Windows), VA-API (AMD and Intel on Linux), VideoToolbox (macOS), MediaCodec (Android) | No |
-| AV1 | MP4, MKV, WebM, AVI | NVIDIA NVENC (Linux and Windows) | No |
-| VP8 | MKV, WebM, AVI | CPU only | MKV and WebM |
-| VP9 | MP4, MKV, WebM, AVI | CPU only | MKV and WebM |
-| ProRes | MOV, MKV, AVI | CPU only | 4444 and 4444 XQ profiles |
-| PNG | MOV, MKV, AVI | CPU only | Yes |
-| QuickTime Animation | MOV | CPU only | Yes |
-| FFV1 | MP4, MOV, MKV, AVI | CPU only | Yes |
-| Animated PNG | APNG | CPU only | Yes |
-| GIF | GIF | CPU only | Background Alpha below 128 |
-
-Encoder availability depends on your build and device. H.264, H.265, and AV1
-also have software encoders. Android can use software MediaCodec encoders for
-H.264 and H.265 when the device provides them.
-
-### Audio
-
-| Audio codec | Standalone audio files | Video containers |
+| Selection | Tabs shown | Purpose |
 | --- | --- | --- |
-| Shrimply AAC, AAC (FFmpeg) | None | MP4, MOV, MKV, AVI |
-| AudioToolbox AAC (macOS) | None | MP4, MOV, MKV |
-| Opus | Opus, Ogg | MP4, MKV, WebM |
-| PCM (16-bit) | WAV | MP4, MOV, MKV, AVI |
-| FLAC | FLAC, Ogg | MKV, AVI |
-| MP3 | MP3 | MKV, AVI |
-| Vorbis | Ogg | MKV, WebM |
+| Nothing selected | Media Bin | Search project files, click **+** (Import File… or New Ebi File), drag assets onto tracks, and manage [Project Server](../servers/project-server.md) sync. |
+| Video or audio clip | Effect, Source | Adjust playback, transforms, and [modifiers](effects.md) in Effect, or scrub the untrimmed source media on its own clock in Source without moving the timeline playhead. Click Info (ⓘ) for stream details. |
+| [Ebi clip](media.md#ebi-clips) | Effect, Source (Code / Preview) | Effect shows [`reflect(...)`](../ebi/variables.md#reflected-inputs) inputs and Signals connections; Source toggles between the built-in Ebi code editor and an isolated scene preview. |
+| [Caption clip](media.md#captions) | Text, Effect, Source | Edit text and writing direction in Text, or enable Layout and Appearance overrides in Effect. |
+| [Transition](transitions.md) | Effect, Source | Pick the transition kind and curve in Effect, or play an A/B demonstration in Source. |
+| Track or Comment | Track / Inspect, or Comment | Toggle tracks on or off, set caption track language, or edit timeline notes. |
 
-### Captions and plain text
+## Preview tool rail
 
-| Format or option | Output |
-| --- | --- |
-| **YTT** | YouTube styling, placement, ruby, and timed spans. |
-| **ASS** | Styling, placement, rotation, and timed reveals. Vertical text becomes horizontal. |
-| **WebVTT** | Emphasis, ruby, in-cue timing, supported CSS, and placement. Rotated text becomes horizontal. |
-| **SRT** | Text and emphasis. Ruby becomes `base (annotation)`. |
-| **TXT** | Caption text with line breaks and blank lines between captions. |
-| **Tracks** | Merge enabled tracks or export one file per track as `name-track-N.extension`. Blank captions are skipped. |
+Along the left edge of the Preview canvas:
 
-<span id="command-line-rendering"></span>
-For headless terminal rendering, see [CLI](cli.md#render-a-project).
+- Click the live FPS number to open the Performance inspector (frame timings,
+  Clear, and Copy JSON).
+- Toggle safe-area and alignment guides (scroll to zoom the canvas, middle-drag
+  to pan, middle-click to fit).
+- When an [Inference Server](../servers/compute-server.md) provides OCR, pause
+  playback and click Text Selection to highlight and copy text directly from the
+  rendered video frame.
+- Selecting a [Paint clip](effects.md#paint-clips-and-tools) appends the vector
+  drawing and onion-skin tools to the same rail.
+
+## Scopes and Audio Monitor
+
+The **Scopes** pane sits to the right of the player. Choose a tab at the top
+or open **…** to see tabs that don't fit. Drag the pane divider to make room
+for more tabs. Selecting a clip opens its default view unless Console is active.
+
+| Focused clip | Default tab | Other analysis tabs |
+| --- | --- | --- |
+| Video clip or no selection | Waveform | RGB Parade |
+| Audio clip | Spectrogram | Frequency Spectrum, Stereo Waveform, Waveform, RGB Parade |
+| Ebi clip | Elements | Waveform, RGB Parade |
+
+For Ebi clips, select an element in the tree or use the pointer button to
+pick it in the preview. The lower pane shows the selected element’s properties.
+
+**Console** shows recent log messages from the running editor. Scroll up to
+pause automatic scrolling and return to the bottom to follow new messages.
+**Copy** copies the displayed history. **Clear** clears that history.
+
+### Live audio level meter
+
+Right-click the header to the left of the time ruler to open the Timeline menu.
+Turn on **Show audio monitor** to see stereo peak levels in dB on the right
+edge of the timeline.

@@ -2,8 +2,9 @@ $ErrorActionPreference = "Stop"
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 $dist = Join-Path $root "dist"
-$stage = Join-Path $dist "shrimply-windows-x86_64"
-$archive = Join-Path $dist "shrimply-windows-x86_64.zip"
+$packagePrefix = if ($env:SHRIMPLY_RELEASE_CHANNEL -eq "dev") { "shrimply-dev" } else { "shrimply" }
+$stage = Join-Path $dist "$packagePrefix-windows-x86_64"
+$archive = Join-Path $dist "$packagePrefix-windows-x86_64.zip"
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
 $release = Join-Path $target "release"
 $installed = if ($env:VCPKG_INSTALLED_DIR) {
@@ -73,6 +74,8 @@ if ($ffmpegExitCode -ne 0) { throw "Could not record the pinned FFmpeg configura
 $licenses = Join-Path $stage "licenses"
 New-Item -ItemType Directory -Force $licenses | Out-Null
 foreach ($license in @(
+    @{ Package = "amd-amf"; Name = "amd-amf.txt" },
+    @{ Package = "libvpl"; Name = "libvpl.txt" },
     @{ Package = "ffmpeg"; Name = "ffmpeg.txt" },
     @{ Package = "ffnvcodec"; Name = "nv-codec-headers.txt" },
     @{ Package = "libogg"; Name = "libogg.txt" },
@@ -110,8 +113,6 @@ foreach ($license in @(
     [Text.UTF8Encoding]::new($false)
 )
 
-$uv = (Get-Command uv.exe -ErrorAction Stop).Source
-Copy-Item $uv (Join-Path $stage "uv.exe")
 $manimSource = Join-Path $root "editor/crates/media/visual/manim/manim-bridge/python"
 $manim = Join-Path $stage "resources/manim-worker"
 New-Item -ItemType Directory -Force $manim | Out-Null
@@ -126,7 +127,7 @@ $project = $project -replace 'manimgl = \{ path = .*', "manimgl = { url = `"http
     $project,
     [Text.UTF8Encoding]::new($false)
 )
-& $uv lock --python 3.14 --project $manim
+& uv.exe lock --python 3.14 --project $manim
 if ($LASTEXITCODE -ne 0) { throw "Could not lock bundled Manim environment" }
 
 & (Join-Path $stage "shrimply.exe") --version

@@ -1,7 +1,7 @@
 use panko_core::fit_nonnegative_fraction_pair;
 use shrimply_project_document::project::{
     AudioItem, AudioTrack, CaptionTrack, CommentTrack, ItemAddress, ItemKind, Project, ProjectItem,
-    SequenceScopeId, Time, TrackAddress, TrackMut, VideoItem, VisualTrack, scaled_time_delta,
+    SequenceScopeId, Time, TrackAddress, TrackMut, VideoItem, VisualTrack,
 };
 use uuid::Uuid;
 
@@ -58,69 +58,46 @@ pub fn create_track_at(
         TrackPlacement::Top => kind == ItemKind::Audio,
         TrackPlacement::Bottom => kind != ItemKind::Audio,
     };
-    if matches!(kind, ItemKind::Caption | ItemKind::Comment) && !scope.is_root() {
-        return Err("caption and comment tracks can only be created in the root scope".to_string());
+    if kind == ItemKind::Caption && (!scope.is_root() || project.active_sequence().is_some()) {
+        return Err("Caption tracks belong to the main sequence".to_string());
+    }
+    if kind == ItemKind::Comment && !scope.is_root() {
+        return Err("Comment tracks belong to the active sequence".to_string());
     }
     let sequence_id = project
         .sequence_id_for_scope(scope)
         .ok_or_else(|| "track scope does not resolve in the project".to_string())?;
+    macro_rules! push_track {
+        ($tracks:expr, $Track:ident) => {{
+            let track = $Track {
+                enabled,
+                ..Default::default()
+            };
+            let id = track.id;
+            insert($tracks, track, at_start);
+            Ok(id)
+        }};
+    }
     match (kind, sequence_id) {
-        (ItemKind::Comment, None) => {
-            let track = CommentTrack {
-                enabled,
-                ..Default::default()
-            };
-            let id = track.id;
-            insert(&mut project.comment_tracks, track, at_start);
-            Ok(id)
-        }
-        (ItemKind::Caption, None) => {
-            let track = CaptionTrack {
-                enabled,
-                ..Default::default()
-            };
-            let id = track.id;
-            insert(&mut project.caption_tracks, track, at_start);
-            Ok(id)
-        }
-        (ItemKind::Video, sequence_id) => {
-            let track = VisualTrack {
-                enabled,
-                ..Default::default()
-            };
-            let id = track.id;
-            let tracks = match sequence_id {
-                Some(sequence_id) => {
-                    &mut project
-                        .folded_sequence_mut(sequence_id)
-                        .expect("resolved sequence must exist")
-                        .video_tracks
-                }
-                None => &mut project.video_tracks,
-            };
-            insert(tracks, track, at_start);
-            Ok(id)
-        }
-        (ItemKind::Audio, sequence_id) => {
-            let track = AudioTrack {
-                enabled,
-                ..Default::default()
-            };
-            let id = track.id;
-            let tracks = match sequence_id {
-                Some(sequence_id) => {
-                    &mut project
-                        .folded_sequence_mut(sequence_id)
-                        .expect("resolved sequence must exist")
-                        .audio_tracks
-                }
-                None => &mut project.audio_tracks,
-            };
-            insert(tracks, track, at_start);
-            Ok(id)
-        }
-        (ItemKind::Comment, Some(_)) => unreachable!(),
-        (ItemKind::Caption, Some(_)) => unreachable!(),
+        (ItemKind::Comment, None) => push_track!(&mut project.comment_tracks, CommentTrack),
+        (ItemKind::Caption, None) => push_track!(&mut project.caption_tracks, CaptionTrack),
+        (ItemKind::Video, Some(id)) => push_track!(
+            &mut project
+                .folded_sequence_mut(id)
+                .expect("resolved sequence must exist")
+                .video_tracks,
+            VisualTrack
+        ),
+        (ItemKind::Video, None) => push_track!(&mut project.video_tracks, VisualTrack),
+        (ItemKind::Audio, Some(id)) => push_track!(
+            &mut project
+                .folded_sequence_mut(id)
+                .expect("resolved sequence must exist")
+                .audio_tracks,
+            AudioTrack
+        ),
+        (ItemKind::Audio, None) => push_track!(&mut project.audio_tracks, AudioTrack),
+        (ItemKind::Comment | ItemKind::Caption, Some(_)) => unreachable!(),
     }
 }
 
@@ -232,49 +209,8 @@ pub fn delete_track(project: &mut Project, address: &TrackAddress) -> Result<(),
     if !project.remove_track(address) {
         return Err("track was not found".to_string());
     }
-    project.prune_folded_sequences();
     project.normalize_clip_transitions();
     Ok(())
-}
-
-pub fn split_caption(
-    project: &mut Project,
-    address: &ItemAddress,
-    cut: Time,
-    text_byte: usize,
-) -> Result<(ItemAddress, ItemAddress), String> {
-    let track = address.track();
-    let mut right = project
-        .caption_item(address)
-        .cloned()
-        .ok_or_else(|| "selected caption was not found".to_string())?;
-    let cut = cut.snapped(project.frame_step());
-    if !(right.start < cut && cut < right.end) {
-        return Err("playhead must be inside the selected caption".to_string());
-    }
-    let (left_text, right_text) =
-        shrimply_project_document::caption::markup::split_at_plain_text_byte(
-            &right.text,
-            text_byte,
-        )
-        .ok_or_else(|| "caption text cannot be split at that position".to_string())?;
-    let mut left = right.clone();
-    left.end = cut;
-    left.text = left_text;
-    right.id = Uuid::new_v4();
-    right.start = cut;
-    right.text = right_text;
-
-    project
-        .take_item(address)
-        .expect("validated caption must still exist");
-    let left = project
-        .insert_item(&track, ProjectItem::Caption(left))
-        .expect("split caption must return to its source track");
-    let right = project
-        .insert_item(&track, ProjectItem::Caption(right))
-        .expect("split caption must return to its source track");
-    Ok((left, right))
 }
 
 fn insert_with_collision(
@@ -371,7 +307,8 @@ pub fn resize_video(item: &mut VideoItem, start: Time, end: Time, mode: ResizeMo
                 item.time_offset,
                 item.start,
                 start,
-                item.playback_speed,
+                item.animation_time_offset,
+                &item.playback_speed,
             );
             item.animation_time_offset.seconds += start.signed_sub(item.start).seconds;
         }
@@ -387,8 +324,17 @@ pub fn resize_video(item: &mut VideoItem, start: Time, end: Time, mode: ResizeMo
 
 pub fn resize_audio(item: &mut AudioItem, start: Time, end: Time, mode: ResizeMode) {
     if start != item.start {
-        item.time_offset =
-            shifted_media_source_offset(item.time_offset, item.start, start, item.playback_speed);
+        item.time_offset = shifted_media_source_offset(
+            item.time_offset,
+            item.start,
+            start,
+            Time::ZERO,
+            &item.playback_speed,
+        );
+        shrimply_project_document::project::shift_playback_speed_keyframes(
+            &mut item.playback_speed,
+            item.start.signed_sub(start),
+        );
         if mode == ResizeMode::Trim {
             item.transitions.intro = None;
         }
@@ -406,40 +352,45 @@ pub fn shifted_media_source_offset(
     offset: Time,
     old_start: Time,
     new_start: Time,
-    playback_speed: panko_core::Fraction,
+    keyframe_origin: Time,
+    playback_speed: &shrimply_project_document::project::PlaybackSpeed,
 ) -> Time {
-    offset.saturating_add(scaled_time_delta(
+    let k1 = shrimply_project_document::project::safe_add_time(
+        keyframe_origin,
         new_start.signed_sub(old_start),
-        playback_speed,
-    ))
+    );
+    shrimply_project_document::project::safe_add_time(
+        offset,
+        shrimply_project_document::project::integrate_playback_speed(
+            playback_speed,
+            keyframe_origin,
+            k1,
+        ),
+    )
+}
+
+macro_rules! fit_item_transitions {
+    ($item:expr) => {{
+        let (intro, outro) = fitted_transition_durations(
+            $item.end.saturating_sub($item.start),
+            $item.transitions.intro.as_ref().map(|value| value.duration),
+            $item.transitions.outro.as_ref().map(|value| value.duration),
+        );
+        if let (Some(transition), Some(duration)) = ($item.transitions.intro.as_mut(), intro) {
+            transition.duration = duration;
+        }
+        if let (Some(transition), Some(duration)) = ($item.transitions.outro.as_mut(), outro) {
+            transition.duration = duration;
+        }
+    }};
 }
 
 pub fn fit_visual_transitions(item: &mut VideoItem) {
-    let (intro, outro) = fitted_transition_durations(
-        item.end.saturating_sub(item.start),
-        item.transitions.intro.as_ref().map(|value| value.duration),
-        item.transitions.outro.as_ref().map(|value| value.duration),
-    );
-    if let (Some(transition), Some(duration)) = (item.transitions.intro.as_mut(), intro) {
-        transition.duration = duration;
-    }
-    if let (Some(transition), Some(duration)) = (item.transitions.outro.as_mut(), outro) {
-        transition.duration = duration;
-    }
+    fit_item_transitions!(item);
 }
 
 pub fn fit_audio_transitions(item: &mut AudioItem) {
-    let (intro, outro) = fitted_transition_durations(
-        item.end.saturating_sub(item.start),
-        item.transitions.intro.as_ref().map(|value| value.duration),
-        item.transitions.outro.as_ref().map(|value| value.duration),
-    );
-    if let (Some(transition), Some(duration)) = (item.transitions.intro.as_mut(), intro) {
-        transition.duration = duration;
-    }
-    if let (Some(transition), Some(duration)) = (item.transitions.outro.as_mut(), outro) {
-        transition.duration = duration;
-    }
+    fit_item_transitions!(item);
 }
 
 pub fn fitted_transition_durations(
@@ -466,13 +417,10 @@ pub fn fitted_transition_durations(
 
 pub fn split_item_address(
     project: &mut Project,
-    address: &shrimply_project_document::project::ItemAddress,
+    address: &ItemAddress,
     timeline_cut: Time,
-) -> Option<(
-    shrimply_project_document::project::ItemAddress,
-    shrimply_project_document::project::ItemAddress,
-)> {
-    use shrimply_project_document::project::{ItemRef, ProjectItem};
+) -> Option<(ItemAddress, ItemAddress)> {
+    use shrimply_project_document::project::ItemRef;
 
     let track = address.track();
     let cut = project
@@ -491,49 +439,63 @@ pub fn split_item_address(
 
     let mut left = source.clone();
     let mut right = source;
+    macro_rules! split_timed {
+        ($left:expr, $right:expr) => {{
+            $left.end = cut;
+            $right.start = cut;
+            $right.id = Uuid::new_v4();
+        }};
+    }
+    macro_rules! split_media {
+        ($left:expr, $right:expr, $kf_origin:expr, $regen:path, $fit:path) => {{
+            let source_start = $right.start;
+            let source_offset = $right.time_offset;
+            split_timed!($left, $right);
+            $left.transitions.outro = None;
+            $left.transitions.to_next = None;
+            $right.transitions.intro = None;
+            $regen($right);
+            $right.time_offset = shifted_media_source_offset(
+                source_offset,
+                source_start,
+                cut,
+                $kf_origin,
+                &$right.playback_speed,
+            );
+            $fit($left);
+            $fit($right);
+        }};
+    }
     match (&mut left, &mut right) {
-        (ProjectItem::Comment(left), ProjectItem::Comment(right)) => {
-            left.end = cut;
-            right.start = cut;
-            right.id = uuid::Uuid::new_v4();
-        }
-        (ProjectItem::Caption(left), ProjectItem::Caption(right)) => {
-            left.end = cut;
-            right.start = cut;
-            right.id = uuid::Uuid::new_v4();
-        }
-        (ProjectItem::Video(left), ProjectItem::Video(right)) => {
-            let source_start = right.start;
-            let source_offset = right.time_offset;
-            left.end = cut;
-            left.transitions.outro = None;
-            left.transitions.to_next = None;
-            right.start = cut;
-            right.transitions.intro = None;
-            right.id = uuid::Uuid::new_v4();
-            Project::regenerate_video_property_ids(right);
-            right.time_offset =
-                shifted_media_source_offset(source_offset, source_start, cut, right.playback_speed);
-            right.animation_time_offset = right
+        (ProjectItem::Comment(l), ProjectItem::Comment(r)) => split_timed!(l, r),
+        (ProjectItem::Caption(l), ProjectItem::Caption(r)) => split_timed!(l, r),
+        (ProjectItem::Video(l), ProjectItem::Video(r)) => {
+            let source_start = r.start;
+            let kf_origin = r.animation_time_offset;
+            split_media!(
+                l,
+                r,
+                kf_origin,
+                Project::regenerate_video_property_ids,
+                fit_visual_transitions
+            );
+            r.animation_time_offset = r
                 .animation_time_offset
                 .saturating_add(cut.saturating_sub(source_start));
-            fit_visual_transitions(left);
-            fit_visual_transitions(right);
         }
-        (ProjectItem::Audio(left), ProjectItem::Audio(right)) => {
-            let source_start = right.start;
-            let source_offset = right.time_offset;
-            left.end = cut;
-            left.transitions.outro = None;
-            left.transitions.to_next = None;
-            right.start = cut;
-            right.transitions.intro = None;
-            right.id = uuid::Uuid::new_v4();
-            Project::regenerate_audio_property_ids(right);
-            right.time_offset =
-                shifted_media_source_offset(source_offset, source_start, cut, right.playback_speed);
-            fit_audio_transitions(left);
-            fit_audio_transitions(right);
+        (ProjectItem::Audio(l), ProjectItem::Audio(r)) => {
+            let source_start = r.start;
+            split_media!(
+                l,
+                r,
+                Time::ZERO,
+                Project::regenerate_audio_property_ids,
+                fit_audio_transitions
+            );
+            shrimply_project_document::project::shift_playback_speed_keyframes(
+                &mut r.playback_speed,
+                source_start.signed_sub(cut),
+            );
         }
         _ => unreachable!("cloned timeline item kinds must match"),
     }

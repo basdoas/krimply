@@ -77,57 +77,33 @@ impl Gutter {
         let half = self.space * 0.35;
         let geometry = Arc::new(Geometry::Polyline {
             points: Arc::new(vec![
-                Vec2 {
-                    values: [-half, -half * 2.],
-                    unit: Unit::Length,
-                },
-                Vec2 {
-                    values: [half, 0.],
-                    unit: Unit::Length,
-                },
-                Vec2 {
-                    values: [-half, half * 2.],
-                    unit: Unit::Length,
-                },
+                Vec2::length(-half, -half * 2.),
+                Vec2::length(half, 0.),
+                Vec2::length(-half, half * 2.),
             ]),
             width: options.font_size / Fraction::from(16),
         });
         let mut output = BTreeMap::new();
+        let y = -math::to_f64(options.font_size)? / 3.;
         for (line, scope) in scopes {
-            let key: Arc<str> = format!("scope-indicator:{}", scope.id).into();
-            let position = local_position(
-                &geometry,
-                [self.scope_x, -math::to_f64(options.font_size)? / 3.],
-            )?;
-            let mut glyph = element(
+            let mut glyph = positioned_element(
                 format!("{id}/@scope/{}", scope.id),
                 geometry.clone(),
-                position,
+                [self.scope_x, y],
                 options.theme.line_number.clone(),
                 1.into(),
-            );
-            glyph.rotation = if folded.contains(&scope.id) {
-                0.into()
-            } else {
-                90.into()
-            };
+            )?;
+            glyph.rotation = if folded.contains(&scope.id) { 0 } else { 90 }.into();
             output.insert(
                 line,
-                Token {
+                solid_token(
                     revision,
-                    key,
-                    style: Arc::new(Style {
-                        fill: Some(options.theme.line_number.clone()),
-                        ..Default::default()
-                    }),
-                    element: Arc::new(glyph),
-                    position: Vec2 {
-                        values: position,
-                        unit: Unit::Length,
-                    },
+                    format!("scope-indicator:{}", scope.id).into(),
+                    options.theme.line_number.clone(),
+                    glyph,
                     line,
-                    column: 0,
-                },
+                    0,
+                ),
             );
         }
         Ok(output)

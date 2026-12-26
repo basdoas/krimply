@@ -12,16 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::process::{self, Output};
 use std::sync::{Mutex, OnceLock};
-#[cfg(any(unix, windows))]
-use std::thread;
-#[cfg(any(unix, windows))]
-use std::time::Duration;
 
 use super::{atomic_file, is_project_path};
 
 const LOCK_ACQUIRE_ATTEMPTS: usize = 8;
-const PROCESS_STOP_WAIT_ATTEMPTS: usize = 20;
-const PROCESS_STOP_WAIT_MILLIS: u64 = 25;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -127,6 +121,13 @@ pub fn acquire_project_lock(path: &Path) -> Result<(), ProjectLockError> {
     if locks.contains(&canonical_path) {
         return Err(ProjectLockError::AlreadyLockedByThisInstance);
     }
+    if let Some(file) = super::database_path(&canonical_path)
+        && locks.iter().any(|other| {
+            other == file || (file == canonical_path && super::database_path(other) == Some(file))
+        })
+    {
+        return Err(ProjectLockError::AlreadyLockedByThisInstance);
+    }
     if !cfg!(target_os = "android") {
         acquire_disk_lock(&canonical_path)?;
     }
@@ -151,6 +152,34 @@ fn acquire_disk_lock(path: &Path) -> Result<(), ProjectLockError> {
     lock_project_gate(&gate)
         .map_err(|error| ProjectLockError::CouldNotCreate(error.to_string()))?;
 
+    // The physical file lock excludes every branch during deletion. Distinct
+    // branch locks may coexist. Check both directions under the ownership gate.
+    if let Some(file) = super::database_path(path) {
+        let check = |session: &Path| -> Result<(), ProjectLockError> {
+            if let Some(owner) =
+                project_lock_owner(session).map_err(ProjectLockError::CouldNotInspect)?
+            {
+                return Err(ProjectLockError::AlreadyLockedByOtherInstance { owner });
+            }
+            Ok(())
+        };
+        if file != path {
+            check(file)?;
+        } else {
+            let inspect = |e: std::io::Error| ProjectLockError::CouldNotInspect(e.to_string());
+            for entry in
+                fs::read_dir(file.parent().expect("absolute project path")).map_err(inspect)?
+            {
+                let lock = entry.map_err(inspect)?.path();
+                if lock.extension() == Some(OsStr::new("lock")) {
+                    let session = lock.with_extension("");
+                    if session != file && super::database_path(&session) == Some(file) {
+                        check(&session)?;
+                    }
+                }
+            }
+        }
+    }
     let owner = current_project_lock_owner().map_err(ProjectLockError::CouldNotCreate)?;
     let contents = serde_json::to_vec(&owner)
         .map_err(|error| ProjectLockError::CouldNotCreate(error.to_string()))?;
@@ -217,98 +246,6 @@ pub fn clear_project_file_locks() {
             let _ = fs::remove_file(project_lock_path(&path));
         }
     }
-}
-
-pub fn terminate_project_process(owner: &ProjectLockOwner) -> bool {
-    if checked_pid(owner.pid()).is_none() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        match project_lock_owner_is_running(owner) {
-            Ok(false) => return true,
-            Ok(true) => {}
-            Err(_) => return false,
-        }
-        match owner {
-            ProjectLockOwner::System { pid } => {
-                if !send_signal_to_system_process(*pid, libc::SIGTERM) {
-                    return false;
-                }
-                if wait_for_process_to_stop(owner) {
-                    return true;
-                }
-                if !send_signal_to_system_process(*pid, libc::SIGKILL) {
-                    return false;
-                }
-                wait_for_process_to_stop(owner)
-            }
-            ProjectLockOwner::Flatpak { instance_id, .. } => {
-                flatpak_command(&["kill", instance_id]).is_ok_and(|output| output.status.success())
-                    && wait_for_process_to_stop(owner)
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        let handle = match open_process(
-            owner.pid(),
-            windows::Win32::System::Threading::PROCESS_TERMINATE,
-        ) {
-            Ok(handle) => handle,
-            Err(_) => return false,
-        };
-        if unsafe {
-            windows::Win32::System::Threading::TerminateProcess(
-                windows::Win32::Foundation::HANDLE(handle.as_raw_handle()),
-                1,
-            )
-        }
-        .is_err()
-        {
-            return false;
-        }
-        wait_for_process_to_stop(owner)
-    }
-}
-
-#[cfg(unix)]
-fn send_signal_to_system_process(pid: u32, signal: libc::c_int) -> bool {
-    #[cfg(target_os = "linux")]
-    if matches!(current_flatpak_instance_id(), Ok(Some(_))) {
-        let signal = match signal {
-            libc::SIGTERM => "-TERM",
-            libc::SIGKILL => "-KILL",
-            _ => return false,
-        };
-        return host_command("kill", &[signal, &pid.to_string()])
-            .is_ok_and(|output| output.status.success());
-    }
-
-    let Some(pid) = checked_pid(pid) else {
-        return false;
-    };
-    // SAFETY: `libc::kill` is called with a plain PID and standard signals only.
-    // This mirrors existing libc usage in the codebase and does not involve pointers.
-    let result = unsafe { libc::kill(pid, signal) };
-    if result == 0 {
-        return true;
-    }
-    let Some(code) = std::io::Error::last_os_error().raw_os_error() else {
-        return false;
-    };
-    code == libc::ESRCH
-}
-
-#[cfg(any(unix, windows))]
-fn wait_for_process_to_stop(owner: &ProjectLockOwner) -> bool {
-    for _ in 0..PROCESS_STOP_WAIT_ATTEMPTS {
-        if matches!(project_lock_owner_is_running(owner), Ok(false)) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(PROCESS_STOP_WAIT_MILLIS));
-    }
-    matches!(project_lock_owner_is_running(owner), Ok(false))
 }
 
 fn read_project_lock_owner(lock_path: &Path) -> Option<ProjectLockOwner> {

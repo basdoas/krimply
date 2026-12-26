@@ -1,9 +1,9 @@
 from typing import Annotated, Literal, get_args
 
-import msgspec
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, Field, TypeAdapter, model_validator
 
 from api.media import AudioUpload
+from api.protocol import ErrorEvent, ModelProgressEvent, ModelResultEvent, ProtocolModel, QueuedEvent
 
 type ModelId = Literal[
     "nvidia/parakeet-tdt-0.6b-v3",
@@ -19,14 +19,9 @@ MODEL_ID_VALIDATOR = TypeAdapter(ModelId)
 SAMPLE_RATE = 16_000
 
 
-class TranscriptionRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
+class TranscriptionRequest(ProtocolModel):
     model: ModelId
     audio: AudioUpload
-
-
-TRANSCRIPTION_REQUEST_VALIDATOR = TypeAdapter(TranscriptionRequest)
 
 
 class Segment(BaseModel):
@@ -45,42 +40,11 @@ class Transcription(BaseModel):
     segments: list[Segment]
 
 
-class ProgressEvent(BaseModel):
-    kind: Literal["progress"] = "progress"
-    message: str
-    model: ModelId
-    state: WorkerState
+class ProgressEvent(ModelProgressEvent[ModelId, WorkerState]): ...
+class ResultEvent(ModelResultEvent[Transcription]): ...
 
 
-class ResultEvent(BaseModel):
-    kind: Literal["result"] = "result"
-    result: Transcription
-
-
-class ErrorEvent(BaseModel):
-    kind: Literal["error"] = "error"
-    code: str
-    message: str
-
-
-class QueuedEvent(BaseModel):
-    kind: Literal["queued"] = "queued"
-    position: int = Field(ge=1)
-
-
-type WorkerEvent = Annotated[
-    ProgressEvent | ResultEvent | ErrorEvent, Field(discriminator="kind")
-]
-type StreamEvent = Annotated[
-    QueuedEvent | ProgressEvent | ResultEvent | ErrorEvent,
-    Field(discriminator="kind"),
-]
+type WorkerEvent = Annotated[ProgressEvent | ResultEvent | ErrorEvent, Field(discriminator="kind")]
+type StreamEvent = Annotated[QueuedEvent | ProgressEvent | ResultEvent | ErrorEvent, Field(discriminator="kind")]
+TRANSCRIPTION_REQUEST_VALIDATOR = TypeAdapter(TranscriptionRequest)
 WORKER_EVENT_VALIDATOR = TypeAdapter(WorkerEvent)
-
-
-def encode_event(event: WorkerEvent) -> bytes:
-    return msgspec.msgpack.encode(event.model_dump(mode="python"))
-
-
-def decode_event(payload: bytes) -> WorkerEvent:
-    return WORKER_EVENT_VALIDATOR.validate_python(msgspec.msgpack.decode(payload))
