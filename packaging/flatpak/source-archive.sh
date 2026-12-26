@@ -14,11 +14,7 @@ source_time="$(git -C "$source_root" show -s --format=%ct HEAD)"
 # flatpak-fetch prepares the patched crate while the Git metadata is available.
 source_overlays() (
     cd "$source_root"
-    for path in target/winit target/wgpu; do
-        if [[ -d "$path" ]]; then
-            find "$path" -print0
-        fi
-    done
+    find target/winit target/wgpu -print0
 )
 {
     git -C "$source_root" ls-files --recurse-submodules -z
