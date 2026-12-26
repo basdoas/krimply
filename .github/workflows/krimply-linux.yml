@@ -21,12 +21,11 @@ on:
       - "Cargo.toml"
       - "Makefile"
       - "rust-toolchain.toml"
+      - ".github/scripts/publish-release.sh"
       - "!**/*.md"
       - "!**/*.rst"
       - "!**/docs/**"
   workflow_dispatch:
-  schedule:
-    - cron: "0 4 * * 1"
 
 permissions:
   contents: read
@@ -369,7 +368,7 @@ jobs:
           retention-days: 7
 
   publish:
-    if: github.ref == 'refs/heads/main' || github.event_name == 'schedule'
+    if: github.ref == 'refs/heads/main'
     needs: [flatpak, rpm]
     runs-on: ubuntu-24.04
     permissions:
@@ -395,7 +394,37 @@ jobs:
           pattern: krimply-*
           path: artifacts
 
+      - name: Publish Krimply versioned release assets
+        id: release
+        run: |
+          mkdir -p dist
+          cp artifacts/krimply-flatpak/* dist/
+          cp artifacts/krimply-rpm-f44/*.rpm dist/
+          cp artifacts/krimply-rpm-f45/*.rpm dist/
+          (cd dist && sha256sum --check krimply-x86_64.flatpak.sha256)
+
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          tag="tumbleweed-${version}"
+          latest="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "${GITHUB_SHA}" != "${latest}" ]]; then
+            echo "::notice::Skipping superseded Krimply release build for ${GITHUB_SHA}"
+            echo "published=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          SHRIMPLY_RELEASE_CHANNEL=tumbleweed bash .github/scripts/publish-release.sh dist/*
+          latest="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "${GITHUB_SHA}" != "${latest}" ]]; then
+            echo "::notice::Skipping superseded Krimply Pages deployment for ${GITHUB_SHA}"
+            echo "published=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/commits/${tag}" --jq .sha)" = "${GITHUB_SHA}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "published=true" >> "${GITHUB_OUTPUT}"
+
       - name: Install repo tools
+        if: steps.release.outputs.published == 'true'
         run: |
           for source in /etc/apt/sources.list.d/*; do
             if grep -q 'dl.google.com/linux/chrome' "${source}"; then
@@ -405,56 +434,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends createrepo-c flatpak gnupg
 
-      - name: Publish GitHub prerelease
-        id: release
-        run: |
-          mkdir -p dist
-          cp artifacts/krimply-flatpak/* dist/
-          cp artifacts/krimply-rpm-f44/*.rpm dist/
-          cp artifacts/krimply-rpm-f45/*.rpm dist/
-          (cd dist && sha256sum --check krimply-x86_64.flatpak.sha256)
-
-          short_sha="${GITHUB_SHA:0:12}"
-          timestamp="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%dT%H%M%SZ "${GITHUB_SHA}")"
-          release_date="$(TZ=UTC git show -s --format=%cd --date='format-local:%Y-%m-%d %H:%M:%S UTC' "${GITHUB_SHA}")"
-          tag="krimply-${timestamp}-${short_sha}"
-
-          notes="${RUNNER_TEMP}/release.md"
-          cat > "${notes}" <<EOF
-          Automated Krimply (KDE/Qt) build of [\`${short_sha}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}), committed ${release_date}.
-
-          - **Flatpak (recommended):**
-          \`\`\`console
-          flatpak install --user https://basdoas.github.io/krimply/krimply.flatpakref
-          flatpak update --user io.github.basdoas.Krimply
-          \`\`\`
-
-          - **Fedora DNF (requires RPM Fusion):**
-          \`\`\`console
-          sudo dnf config-manager addrepo --from-repofile=https://basdoas.github.io/krimply/krimply.repo
-          sudo dnf install krimply
-          \`\`\`
-          EOF
-
-          if gh release view "${tag}" >/dev/null 2>&1; then
-            gh release upload "${tag}" --clobber dist/*
-          else
-            gh release create "${tag}" dist/* \
-              --target "${GITHUB_SHA}" \
-              --title "Krimply ${release_date} (${short_sha})" \
-              --notes-file "${notes}" \
-              --prerelease --latest=false
-          fi
-
-          mapfile -t old_tags < <(gh release list --limit 100 --json tagName,createdAt \
-            --jq '[.[] | select(.tagName | startswith("krimply-"))] | sort_by(.createdAt) | reverse | .[3:][].tagName')
-          for old_tag in "${old_tags[@]}"; do
-            gh release delete "${old_tag}" --cleanup-tag -y || true
-          done
-
-          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
-
       - name: Build GitHub Pages repository tree
+        if: steps.release.outputs.published == 'true'
         env:
           KRIMPLY_GPG_PRIVATE_KEY: ${{ secrets.KRIMPLY_GPG_PRIVATE_KEY }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
@@ -519,18 +500,22 @@ jobs:
           EOF
 
       - name: Configure Pages
+        if: steps.release.outputs.published == 'true'
         uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
+        if: steps.release.outputs.published == 'true'
         uses: actions/upload-pages-artifact@v4
         with:
           path: pages
 
       - name: Deploy Pages
+        if: steps.release.outputs.published == 'true'
         id: deployment
         uses: actions/deploy-pages@v4
 
       - name: Verify published endpoints
+        if: steps.release.outputs.published == 'true'
         run: |
           export FLATPAK_USER_DIR="${RUNNER_TEMP}/flatpak-user"
           descriptor="${RUNNER_TEMP}/krimply.flatpakrepo"

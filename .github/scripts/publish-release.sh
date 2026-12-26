@@ -19,27 +19,21 @@ version="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1],
 case "${channel}" in
   tumbleweed)
     branch=main
-    label="Shrimply Tumbleweed"
+    label="Krimply Tumbleweed"
     tag="${channel}-${version}"
     title="${label} ${version}"
     prefix="shrimply"
-    winget_id="Soirihiroka.Shrimply.Tumbleweed"
     macos_app="Shrimply.app"
-    flatpak_ref="shrimply-tumbleweed.flatpakref"
-    docs_url="https://shrimply.pages.dev"
     release_flags=(--latest)
     ;;
   dev)
     branch=dev
-    label="Shrimply Dev"
+    label="Krimply Dev"
     timestamp="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%dT%H%M%SZ "${GITHUB_SHA}")"
     tag="${channel}-${timestamp}-${version}-${short_sha}"
     title="${label} ${release_date} (${short_sha})"
     prefix="shrimply-dev"
-    winget_id="Soirihiroka.Shrimply.Dev"
     macos_app="Shrimply Dev.app"
-    flatpak_ref="shrimply-dev.flatpakref"
-    docs_url="https://dev.shrimply.pages.dev"
     release_flags=(--prerelease --latest=false)
     ;;
   *)
@@ -66,11 +60,15 @@ Automated ${label} build of commit [\`${short_sha}\`](${GITHUB_SERVER_URL}/${GIT
 
 Platform assets are added as their builds finish. GitHub displays the SHA-256 checksum beside each download.
 
-- **Windows x86-64:** [Install with WinGet](https://github.com/soirihiroka/shrimply-winget#install) (\`${winget_id}\`). To run this build directly, extract \`${prefix}-windows-x86_64.zip\` and run \`shrimply.exe\`.
+- **Windows x86-64:** Extract \`${prefix}-windows-x86_64.zip\` and run \`shrimply.exe\`.
 - **macOS:** Unzip \`${prefix}-macos-arm64.zip\` (Apple Silicon) or \`${prefix}-macos-x86_64.zip\` (Intel) and move \`${macos_app}\` to Applications. It is ad-hoc signed.
-- **Android ARM64:** Unzip \`${prefix}-android-arm64.zip\` and install the enclosed APK or [use Obtainium](${docs_url}/docs/editor/android).
-- **Linux Flatpak:** [Install ${label} with updates](https://soirihiroka.github.io/shrimply/${flatpak_ref}) or download the bundle and run \`flatpak install --user ./${prefix}-x86_64.flatpak\`.
+- **Android ARM64:** Unzip \`${prefix}-android-arm64.zip\` and install the enclosed APK.
 EOF
+    if [[ "${channel}" == "tumbleweed" ]]; then
+      cat <<EOF
+- **Krimply Linux (KDE/Qt):** Install/update via [Flatpak](https://basdoas.github.io/krimply/krimply.flatpakref) or follow the [Fedora RPM instructions](https://basdoas.github.io/krimply/). The Flatpak bundle and Fedora RPM packages are attached to this release.
+EOF
+    fi
   } > "${release_notes}"
   existing="$(git ls-remote "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" "refs/tags/${tag}" | cut -f1)"
   [[ -z "${existing}" || "${existing}" == "${GITHUB_SHA}" ]]

@@ -34,6 +34,7 @@ flatpak install --user https://basdoas.github.io/krimply/krimply.flatpakref
 ```
 
 Update later with `flatpak update --user io.github.basdoas.Krimply` (or via Discover).
+Direct downloads are available from the [GitHub releases](https://github.com/basdoas/krimply/releases/latest).
 
 ### Fedora DNF (Fedora 44 / 45)
 
