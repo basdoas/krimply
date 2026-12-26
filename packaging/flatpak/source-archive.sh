@@ -12,9 +12,13 @@ fi
 source_root="$(git rev-parse --show-toplevel)"
 source_time="$(git -C "$source_root" show -s --format=%ct HEAD)"
 # flatpak-fetch prepares the patched crate while the Git metadata is available.
+source_overlays() (
+    cd "$source_root"
+    find target/winit target/wgpu -print0
+)
 {
     git -C "$source_root" ls-files --recurse-submodules -z
-    find target/winit target/wgpu -print0
+    source_overlays
 } \
     | tar -C "$source_root" --group=0 --no-recursion --null \
         --numeric-owner --owner=0 --mtime="@$source_time" -cf "$1" -T -

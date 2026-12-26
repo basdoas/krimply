@@ -150,6 +150,9 @@ jobs:
             "org.gnome.Sdk//${GNOME_RUNTIME_VERSION}" \
             "org.freedesktop.Sdk.Extension.llvm22//${LLVM_EXTENSION_VERSION}"
 
+      - name: Prepare patched Winit and WGPU sources
+        run: make prepare-winit
+
       - name: Create Flatpak source archive
         id: source
         run: |
