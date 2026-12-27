@@ -30,11 +30,14 @@ rustup show
 make deps-fedora DNF="dnf -y"
 make native-deps
 
+# Build outside DESTDIR so native build scripts can use their normal target paths.
+make release
+
 STAGE="/tmp/krimply-stage"
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}"
 
-make install-krimply DESTDIR="${STAGE}" PREFIX=/usr
+make -o release install-krimply DESTDIR="${STAGE}" PREFIX=/usr
 
 # Bundle runtime libraries as in Dockerfile
 mkdir -p "${STAGE}/usr/lib/shrimply"
