@@ -443,6 +443,12 @@ endif
 	fi
 	@echo "Installed $(APP_NAME) under $(DESTDIR)$(PREFIX)"
 
+install-krimply: APP_NAME := Krimply
+install-krimply: BIN_NAME := krimply
+install-krimply: APP_ID := io.github.basdoas.Krimply
+install-krimply: install
+	sed $(DESKTOP_PATHS) assets/io.github.basdoas.Krimply.desktop | $(INSTALL) -Dm644 /dev/stdin "$(DESTDIR)$(APPLICATIONSDIR)/io.github.basdoas.Krimply.desktop"
+
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/shrimply-ffmpeg"
 	@test "$$(readlink "$(DESTDIR)$(BINDIR)/ebi" 2>/dev/null)" != "$(BIN_NAME)" || rm -f "$(DESTDIR)$(BINDIR)/ebi"
@@ -536,7 +542,7 @@ ANDROID_MEDIA_PREFIX = $(abspath $(CARGO_TARGET_DIR)/android-native/$(ANDROID_AB
 ANDROID_MEDIA_PKG_CONFIG = $(ANDROID_MEDIA_PREFIX)/../pkgconfig-$(shell cat "$(ANDROID_MEDIA_PREFIX)/../build.sha256" 2>/dev/null)
 ANDROID_MEDIA_ENV = SYSTEM_DEPS_LINK=static PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR="$(ANDROID_MEDIA_PKG_CONFIG)" PKG_CONFIG_PATH="$(ANDROID_MEDIA_PKG_CONFIG)" BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(ANDROID_TOOLCHAIN)/sysroot --target=$(ANDROID_TARGET)33"
 
-.PHONY: build release dev dev-mac install uninstall clean
+.PHONY: build release dev dev-mac install install-krimply uninstall clean
 .PHONY: native-deps linux-ffmpeg deps-fedora crash-report
 .PHONY: macos-ffmpeg macos-icon macos-release
 .PHONY: windows-native-deps windows-build windows-dev windows-check windows-package

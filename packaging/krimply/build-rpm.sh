@@ -34,12 +34,11 @@ STAGE="/tmp/krimply-stage"
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}"
 
-make release
 make install-krimply DESTDIR="${STAGE}" PREFIX=/usr
 
 # Bundle runtime libraries as in Dockerfile
 mkdir -p "${STAGE}/usr/lib/shrimply"
-ldd "${STAGE}/usr/bin/shrimply" | awk '{print $3}' | grep '^/' | sort -u \
+ldd "${STAGE}/usr/bin/krimply" | awk '{print $3}' | grep '^/' | sort -u \
   | grep -Ev '/(ld-linux[^/]*|libc|libm|libdl|libpthread|librt|libresolv)\.so' \
   | grep -Ev '/lib(GL|EGL|GLX|GLdispatch|drm|gbm|vulkan)\.so' \
   | grep -Ev '/libcuda\.so|/libnvidia-' \
@@ -66,18 +65,18 @@ if [[ -d /usr/lib64/flexiblas ]]; then
   done
 fi
 
-patchelf --set-rpath '$ORIGIN/../lib/shrimply' "${STAGE}/usr/bin/shrimply"
-mv "${STAGE}/usr/bin/shrimply" "${STAGE}/usr/bin/shrimply.bin"
-cat > "${STAGE}/usr/bin/shrimply" <<'EOF'
+patchelf --set-rpath '$ORIGIN/../lib/shrimply' "${STAGE}/usr/bin/krimply"
+mv "${STAGE}/usr/bin/krimply" "${STAGE}/usr/bin/krimply.bin"
+cat > "${STAGE}/usr/bin/krimply" <<'EOF'
 #!/bin/sh
 here="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 prefix="$(CDPATH= cd -- "$here/.." && pwd)"
 export XDG_DATA_DIRS="$prefix/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export FLEXIBLASRC="$prefix/lib/shrimply/flexiblasrc"
 export FLEXIBLAS_LIBRARY_PATH="$prefix/lib/shrimply/flexiblas"
-exec "$here/shrimply.bin" "$@"
+exec "$here/krimply.bin" "$@"
 EOF
-chmod 0755 "${STAGE}/usr/bin/shrimply"
+chmod 0755 "${STAGE}/usr/bin/krimply"
 
 version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
 commit_ts="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD)"
