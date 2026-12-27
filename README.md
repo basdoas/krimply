@@ -9,7 +9,8 @@
 brah wtf is a krimp
 
 
-Krimply is a simple yet powerful cross-platform video editor.
+Krimply is an cross platform video editor with absurd but usefully features like openUtau*, LMMS*, blender integrations with KDE like UI.
+(features with '*' are dosent exists or not done yet)
 
 **Krimply is a fork off [shrimply](https://github.com/soirihiroka/shrimply/)**
 
