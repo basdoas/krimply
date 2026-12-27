@@ -418,9 +418,9 @@ install: release
 	sh packaging/linux/install-manim-worker.sh "$(DESTDIR)$(PREFIX)"
 	$(INSTALL) -Dm644 $(APP_ICON) "$(DESTDIR)$(ICONDIR)/$(APP_ID).svg"
 	$(INSTALL) -Dm644 $(PROJECT_ICON) "$(DESTDIR)$(MIME_ICONDIR)/$(APP_ID)-project.svg"
-	sed 's|dev\.shrimply\.Shrimply-project|$(APP_ID)-project|' $(PROJECT_MIME) | $(INSTALL) -Dm644 /dev/stdin "$(DESTDIR)$(MIMEDIR)/packages/$(APP_ID)-mime.xml"
+	sed -e 's|dev\.shrimply\.Shrimply-project|$(APP_ID)-project|' -e 's|Shrimply Project|$(APP_NAME) Project|' $(PROJECT_MIME) | $(INSTALL) -Dm644 /dev/stdin "$(DESTDIR)$(MIMEDIR)/packages/$(APP_ID)-mime.xml"
 	$(INSTALL) -Dm755 $(CARGO_TARGET_DIR)/release/$(NORI_BIN) "$(DESTDIR)$(BINDIR)/$(BIN_NAME)"
-	@test "$$(readlink "$(DESTDIR)$(BINDIR)/ebi" 2>/dev/null)" = "$(BIN_NAME)" || ln -sT "$(BIN_NAME)" "$(DESTDIR)$(BINDIR)/ebi"
+	@if test "$(BIN_NAME)" != krimply; then test "$$(readlink "$(DESTDIR)$(BINDIR)/ebi" 2>/dev/null)" = "$(BIN_NAME)" || ln -sT "$(BIN_NAME)" "$(DESTDIR)$(BINDIR)/ebi"; fi
 ifneq ($(FFMPEG_PREFIX),$(abspath $(DESTDIR)$(PREFIX)))
 	$(INSTALL) -m755 "$(FFMPEG_PREFIX)/bin/ffmpeg" "$(DESTDIR)$(BINDIR)/shrimply-ffmpeg"
 	sh packaging/linux/install-ffmpeg.sh "$(FFMPEG_PREFIX)" "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(PREFIX)/lib/shrimply/ffmpeg" shrimply-ffmpeg "$(BIN_NAME)"
@@ -443,9 +443,27 @@ endif
 	fi
 	@echo "Installed $(APP_NAME) under $(DESTDIR)$(PREFIX)"
 
+install-krimply: APP_NAME := Krimply
+install-krimply: BIN_NAME := krimply
+install-krimply: APP_ID := io.github.basdoas.Krimply
+install-krimply: APP_ICON := assets/icons/io.github.basdoas.Krimply.svg
+install-krimply: install
+	sed -e 's|^Exec=.*|Exec="$(if $(filter /app,$(PREFIX)),krimply,$(BINDIR)/krimply)" %f|' \
+		-e 's|^TryExec=.*|TryExec=$(if $(filter /app,$(PREFIX)),krimply,$(BINDIR)/krimply)|' \
+		assets/io.github.basdoas.Krimply.desktop | $(INSTALL) -Dm644 /dev/stdin "$(DESTDIR)$(APPLICATIONSDIR)/io.github.basdoas.Krimply.desktop"
+	$(INSTALL) -Dm644 assets/io.github.basdoas.Krimply.metainfo.xml "$(DESTDIR)$(DATADIR)/metainfo/io.github.basdoas.Krimply.metainfo.xml"
+	mv "$(DESTDIR)$(BINDIR)/krimply" "$(DESTDIR)$(BINDIR)/krimply.bin"
+	$(INSTALL) -Dm755 packaging/krimply/launcher.sh "$(DESTDIR)$(BINDIR)/krimply"
+
+uninstall-krimply: APP_NAME := Krimply
+uninstall-krimply: BIN_NAME := krimply
+uninstall-krimply: APP_ID := io.github.basdoas.Krimply
+uninstall-krimply: uninstall
+	rm -f "$(DESTDIR)$(BINDIR)/krimply.bin" "$(DESTDIR)$(DATADIR)/metainfo/io.github.basdoas.Krimply.metainfo.xml"
+
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/shrimply-ffmpeg"
-	@test "$$(readlink "$(DESTDIR)$(BINDIR)/ebi" 2>/dev/null)" != "$(BIN_NAME)" || rm -f "$(DESTDIR)$(BINDIR)/ebi"
+	@if test "$(BIN_NAME)" != krimply; then test "$$(readlink "$(DESTDIR)$(BINDIR)/ebi" 2>/dev/null)" != "$(BIN_NAME)" || rm -f "$(DESTDIR)$(BINDIR)/ebi"; fi
 	rm -f "$(DESTDIR)$(BINDIR)/$(BIN_NAME)"
 	rm -f "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/PocketSphinx-code.txt"
 	rm -f "$(DESTDIR)$(LIP_SYNC_LICENSE_DIR)/PocketSphinx-model.txt"
@@ -536,7 +554,7 @@ ANDROID_MEDIA_PREFIX = $(abspath $(CARGO_TARGET_DIR)/android-native/$(ANDROID_AB
 ANDROID_MEDIA_PKG_CONFIG = $(ANDROID_MEDIA_PREFIX)/../pkgconfig-$(shell cat "$(ANDROID_MEDIA_PREFIX)/../build.sha256" 2>/dev/null)
 ANDROID_MEDIA_ENV = SYSTEM_DEPS_LINK=static PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR="$(ANDROID_MEDIA_PKG_CONFIG)" PKG_CONFIG_PATH="$(ANDROID_MEDIA_PKG_CONFIG)" BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(ANDROID_TOOLCHAIN)/sysroot --target=$(ANDROID_TARGET)33"
 
-.PHONY: build release dev dev-mac install uninstall clean
+.PHONY: build release dev dev-mac install install-krimply uninstall uninstall-krimply clean
 .PHONY: native-deps linux-ffmpeg deps-fedora crash-report
 .PHONY: macos-ffmpeg macos-icon macos-release
 .PHONY: windows-native-deps windows-build windows-dev windows-check windows-package
