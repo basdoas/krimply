@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="background" x1="20" y1="8" x2="108" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#55c1f2"/>
+      <stop offset="1" stop-color="#3b67c8"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#background)"/>
+  <rect x="22" y="22" width="84" height="56" rx="10" fill="#f7f9fc"/>
+  <rect x="28" y="28" width="72" height="44" rx="5" fill="#24334d"/>
+  <path d="M56 37v26l22-13z" fill="#55c1f2"/>
+  <rect x="18" y="84" width="92" height="28" rx="7" fill="#f7f9fc"/>
+  <rect x="25" y="91" width="18" height="5" rx="2.5" fill="#55c1f2"/>
+  <rect x="46" y="91" width="32" height="5" rx="2.5" fill="#8a72df"/>
+  <rect x="81" y="91" width="21" height="5" rx="2.5" fill="#49a878"/>
+  <rect x="25" y="100" width="29" height="5" rx="2.5" fill="#8a72df"/>
+  <rect x="57" y="100" width="18" height="5" rx="2.5" fill="#55c1f2"/>
+</svg>
