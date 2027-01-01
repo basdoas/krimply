@@ -83,6 +83,7 @@ shrimply-cli.workspace = true
 winit = { workspace = true, features = ["android-native-activity"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+notify = "9"
 zbus.workspace = true
 futures-util.workspace = true
 tokio.workspace = true

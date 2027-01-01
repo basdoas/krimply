@@ -121,6 +121,17 @@ impl ScaleStyle {
         let active = hover.max(press);
         let mut style = Self::from_palette(palette, active);
         match theme.style {
+            Style::Breeze => {
+                style.size = Vec2::new(18., 16.);
+                style.thickness = 4.;
+                style.fine_thickness = 8.;
+                style.track_inset = 9.;
+                style.inset = 11.;
+                style.thumb = palette.primary;
+                style.highlight = palette.primary;
+                style.shadow = Color::TRANSPARENT;
+                style.outline = palette.border.alpha_multiply(0.35);
+            }
             Style::Adwaita => {
                 // libadwaita 1.9/1.10 widgets/_scale.scss. GtkRange allocates
                 // the thumb including its negative margins inside the trough.

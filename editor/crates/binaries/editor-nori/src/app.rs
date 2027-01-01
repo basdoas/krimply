@@ -731,6 +731,7 @@ pub(crate) struct Appearance {
     dark_override: Option<bool>,
     system_dark: bool,
     system_accent: Option<Color<u8>>,
+    system_platform: Option<nori_ui::theme::PlatformPalette>,
     system_material: Option<[panko::perceptual::material::Expressive; 2]>,
     glass: nori_ui::theme::GlassSettings,
 }
@@ -767,13 +768,27 @@ impl Appearance {
     }
 
     fn theme(self) -> shrimply_components_nori::theme::Theme {
+        let platform = if self.style == Style::Breeze
+            && (self.dark_override.is_none() || self.system_dark == self.dark())
+        {
+            self.system_platform
+        } else {
+            None
+        };
+        // A platform palette already contains the system accent. Pass only an
+        // explicit override so KDE's selection foreground is not recomputed.
         let colors = ThemeColors {
-            accent: self.accent_override.or(self.system_accent),
+            accent: if platform.is_some() {
+                self.accent_override
+            } else {
+                self.accent_override.or(self.system_accent)
+            },
             material: self
                 .accent_override
                 .is_none()
                 .then_some(self.system_material)
                 .flatten(),
+            platform,
             glass: self.glass,
         };
         shrimply_components_nori::theme::activate_with(self.style, self.dark(), colors)
@@ -1178,7 +1193,13 @@ pub fn run(
                 .as_deref()
                 .and_then(Style::from_id)
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "linux") {
+                Style::Breeze
+            } else {
+                Style::default()
+            }
+        });
     let environment = ThemeColors::environment();
     let accent_override = environment.accent.or_else(|| {
         preferences::nori_appearance(&preferences, NoriAppearance::Primary)
@@ -1230,6 +1251,7 @@ pub fn run(
         },
         system_dark: false,
         system_accent: None,
+        system_platform: None,
         system_material: None,
         glass: nori_ui::theme::GlassSettings::default(),
     });
@@ -1363,6 +1385,7 @@ impl App {
         #[cfg(not(target_os = "macos"))]
         let _ = dark_override;
         let system_accent = self.window_preferences.as_ref().and_then(|p| p.accent);
+        let system_platform = self.window_preferences.as_ref().and_then(|p| p.platform);
         let system_material = self.window_preferences.as_ref().and_then(|p| p.material);
         let glass = self
             .window_preferences
@@ -1371,6 +1394,7 @@ impl App {
         self.set_appearance.update(|current| Appearance {
             system_dark,
             system_accent,
+            system_platform,
             system_material,
             glass,
             ..*current
@@ -3111,7 +3135,7 @@ impl App {
                 }
             }
             WindowEvent::ThemeChanged(theme) => {
-                #[cfg(any(windows, target_os = "android"))]
+                #[cfg(any(windows, target_os = "android", target_os = "linux"))]
                 if let Some(prefs) = self.window_preferences.as_mut() {
                     prefs.reload();
                 }

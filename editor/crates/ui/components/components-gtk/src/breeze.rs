@@ -133,6 +133,7 @@ fn sync_cross_ui_theme_colors(dark: bool, accent: Color, accent_fg: Color) {
         border: color(0xbcbebf, 0x4d5257),
         accent_bg: accent,
         accent_fg,
+        roles: None,
     }));
     shrimply_cross_ui_theme::set_accent(Some((accent, accent_fg)));
 }

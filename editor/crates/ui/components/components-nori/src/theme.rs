@@ -18,7 +18,10 @@ pub fn activate(style: Style, dark: bool) -> Theme {
 }
 
 pub fn activate_with(style: Style, dark: bool, options: ThemeColors) -> Theme {
-    let tokens = style.tokens_with_material(dark, options.accent, options.material);
+    let mut tokens = style.tokens_with_material(dark, options.accent, options.material);
+    if let Some(platform) = options.platform {
+        tokens.palette = Some(platform);
+    }
     Theme::from_tokens(style, dark, tokens).with_glass_settings(options.glass)
 }
 
@@ -26,6 +29,7 @@ pub fn activate_with(style: Style, dark: bool, options: ThemeColors) -> Theme {
 pub struct ThemeColors {
     pub accent: Option<Color<u8>>,
     pub material: Option<[panko::perceptual::material::Expressive; 2]>,
+    pub platform: Option<nori_theme::PlatformPalette>,
     pub glass: nori_theme::GlassSettings,
 }
 
@@ -34,6 +38,7 @@ impl ThemeColors {
         static ENV: LazyLock<ThemeColors> = LazyLock::new(|| ThemeColors {
             accent: environment_color("SHRIMPLY_NORI_PRIMARY"),
             material: None,
+            platform: None,
             glass: nori_theme::GlassSettings::default(),
         });
         *ENV

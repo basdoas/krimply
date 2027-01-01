@@ -730,7 +730,7 @@ impl<T: Theme + ?Sized> Theme for &T {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlatformPalette {
     pub window_bg: Color,
     pub window_fg: Color,
@@ -742,10 +742,14 @@ pub struct PlatformPalette {
     pub border: Color,
     pub accent_bg: Color,
     pub accent_fg: Color,
+    /// Complete roles supplied by a desktop palette. The base fields remain
+    /// the fallback for desktops that only expose a small color set.
+    pub roles: Option<Colors>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Style {
+    Breeze,
     #[cfg_attr(not(any(target_os = "macos", target_os = "android")), default)]
     Adwaita,
     #[cfg_attr(target_os = "android", default)]
@@ -755,10 +759,16 @@ pub enum Style {
 }
 
 impl Style {
-    pub const ALL: [Self; 3] = [Self::Adwaita, Self::MaterialExpressive, Self::LiquidGlass];
+    pub const ALL: [Self; 4] = [
+        Self::Breeze,
+        Self::Adwaita,
+        Self::MaterialExpressive,
+        Self::LiquidGlass,
+    ];
 
     pub(crate) const fn spec(self) -> &'static presets::StyleSpec {
         match self {
+            Self::Breeze => &presets::BREEZE,
             Self::Adwaita => &presets::ADWAITA,
             Self::MaterialExpressive => &presets::MATERIAL_EXPRESSIVE,
             Self::LiquidGlass => &presets::LIQUID_GLASS,

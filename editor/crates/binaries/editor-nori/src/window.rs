@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod kde;
 mod preferences;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod wallpaper;

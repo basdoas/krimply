@@ -171,7 +171,7 @@ pub(super) fn logo(ui: &Ui<'_>, bounds: Rect) {
     }
     let canvas = ui.painter.canvas();
     match ui.theme.style {
-        Style::Adwaita => ADWAITA
+        Style::Breeze | Style::Adwaita => ADWAITA
             .with(|logo| logo.draw(canvas, ika_rect(bounds), 1.0))
             .expect("draw Shrimply logo"),
         Style::LiquidGlass => {

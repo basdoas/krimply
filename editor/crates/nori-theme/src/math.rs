@@ -30,6 +30,7 @@ impl CursorBlink {
         // Each step holds its opacity until the given microsecond in the cycle.
         let steps: &[(u64, f32)] = match self.style {
             Style::Adwaita => return self.gtk_blink(elapsed, after_edit),
+            Style::Breeze => &[(500_000, 1.), (1_000_000, 0.)],
             // AOSP Editor.shouldRenderCursor, default 500 ms blink interval.
             Style::MaterialExpressive => &[(500_000, 1.), (1_000_000, 0.)],
             // macOS OpacityCaretAnimator keyframes, including the 37.5 ms steps.

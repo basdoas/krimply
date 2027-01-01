@@ -69,10 +69,125 @@ const ADWAITA_CLOSE: SheetButton = SheetButton {
     style: ButtonStyle::SURFACE,
 };
 
+const BREEZE_CLOSE: SheetButton = SheetButton {
+    size: 24.,
+    radius: Radius::Fixed(4.),
+    style: ButtonStyle::TEXT,
+};
+
 const MATERIAL_NAV: SheetButton = SheetButton {
     size: 30.,
     radius: Radius::Full,
     style: ButtonStyle::NAVIGATION,
+};
+
+pub(crate) const BREEZE: StyleSpec = StyleSpec {
+    id: "breeze",
+    label: "Breeze",
+    button: ButtonAppearance {
+        radius: 4.0,
+        timing: FAST_EFFECTS,
+        spatial_timing: FAST_SPATIAL,
+        pressed_scale: 0.97,
+        ..ButtonAppearance::DEFAULT
+    },
+    surfaces: SurfaceShapes {
+        corner_radius: 5.0,
+        window_radius: 5.0,
+        list_radius: 4.0,
+        bordered_surfaces: true,
+        tonal_buttons: false,
+    },
+    header: HeaderStyle {
+        height: 38.,
+        caption: CaptionStyle::Symbolic(Radius::Fixed(4.)),
+        glass_actions: false,
+        button_size: Vec2::new(24., 24.),
+        gap: 2.,
+        inset: 6.,
+    },
+    sheet: SheetStyle {
+        navigation: NAVIGATION,
+        header_height: 40.,
+        dismiss: DismissPlacement::Header(BREEZE_CLOSE),
+        back: SheetButton {
+            size: 28.,
+            radius: Radius::Fixed(4.),
+            style: ButtonStyle::TEXT,
+        },
+        actions_in_header: false,
+        form_max_height: None,
+        footer: SheetFooter {
+            height: 56.,
+            inset: 12.,
+            size: Vec2::new(80., 30.),
+            radius: Radius::Fixed(4.),
+        },
+        margin: 12.,
+        sidebar_search: Some(32.),
+        grouped_sidebar: false,
+        dialog_chrome: true,
+        detail_opacity: 0.,
+        row_height: 32.,
+        two_line_height: 40.,
+        control_height: 28.,
+        search_radius: Radius::Fixed(4.),
+        undershoot: false,
+        drag_backdrop: false,
+    },
+    modal: ModalStyle {
+        transition: ModalTransition::Zoom(0.98),
+        motion: Timing {
+            duration: Duration::from_millis(150),
+            easing: panko_interpolation::ease_out_cubic,
+        },
+        exit: Timing {
+            duration: Duration::from_millis(100),
+            easing: panko_interpolation::ease_out_cubic,
+        },
+        shadow: 8.,
+        scrim: Color {
+            a: 0.28,
+            ..Color::BLACK
+        },
+        outer_padding: |_| Vec2::splat(16.),
+        ..ModalStyle::DEFAULT
+    },
+    scroll_behavior: ScrollBehavior {
+        overshoot_limit: Some(40.),
+        displace_content: false,
+        ..ScrollBehavior::DEFAULT
+    },
+    stepper: StepperStyle::STANDARD,
+    scrollbar_layout: ScrollbarLayout {
+        thickness: [6., 10.],
+        edge_inset: [2., 4.],
+        end_inset: 4.,
+        min_thumb: 30.,
+        max_thumb_fraction: 1.,
+        fade: Some(ScrollbarFade {
+            delay: Duration::from_millis(500),
+            duration: Duration::from_millis(200),
+        }),
+    },
+    dropdown: DropdownStyle {
+        radius: 5.,
+        row_radius: 4.,
+        row_padding: 8.,
+        row_gap: 0.,
+        separator_height: 1.,
+        separator_inset: 4.,
+        shadows: &[(0., 2., 8., 0.18), (0., 0., 2., 0.12)],
+        padding: 4.,
+        gap: 0.,
+        row_height: 28.,
+        opening_scale: 0.98,
+        placement: DropdownPlacement::BelowStart,
+        indicator: DropdownIndicator::Leading,
+        minimum_width: 96.,
+        trigger_padding: Some(4.),
+        ..DropdownStyle::BASE
+    },
 };
 
 pub(crate) const ADWAITA: StyleSpec = StyleSpec {
@@ -430,6 +545,7 @@ pub(crate) fn palette(
     material: Option<Expressive>,
 ) -> Option<PlatformPalette> {
     match style {
+        Style::Breeze => Some(breeze_palette(dark)),
         Style::Adwaita => None,
         Style::MaterialExpressive => {
             let colors = material.unwrap_or_else(|| material_roles(dark, Expressive::DEFAULT_SEED));
@@ -444,6 +560,7 @@ pub(crate) fn palette(
                 border: colors.outline_variant,
                 accent_bg: colors.primary,
                 accent_fg: colors.on_primary,
+                roles: None,
             })
         }
         Style::LiquidGlass => {
@@ -466,13 +583,47 @@ pub(crate) fn palette(
                 border: color(0xd5d5d5, 0x3c3c3c),
                 accent_bg: color(0x007aff, 0x0a84ff),
                 accent_fg: color(0xffffff, 0xffffff),
+                roles: None,
             })
         }
     }
 }
 
+fn breeze_palette(dark: bool) -> PlatformPalette {
+    let color = |light, dim| crate::rgb(if dark { dim } else { light });
+    let foreground = color(0x232629, 0xfcfcfc);
+    let accent_bg = color(0x3daee9, 0x3daee9);
+    let accent_luma = 0.2126 * accent_bg.r + 0.7152 * accent_bg.g + 0.0722 * accent_bg.b;
+    let accent_fg = if accent_luma > 0.55 {
+        color(0x232629, 0x232629)
+    } else {
+        color(0xfcfcfc, 0xfcfcfc)
+    };
+    PlatformPalette {
+        window_bg: color(0xeff0f1, 0x2a2e32),
+        window_fg: foreground,
+        view_bg: color(0xfcfcfc, 0x1b1e20),
+        view_fg: foreground,
+        alternate_bg: color(0xf7f7f7, 0x232629),
+        button_bg: color(0xfcfcfc, 0x31363b),
+        button_fg: foreground,
+        border: color(0xbcbebf, 0x4d5257),
+        accent_bg,
+        accent_fg,
+        roles: None,
+    }
+}
+
 pub(crate) fn typography(style: Style) -> Arc<Typography> {
     match style {
+        Style::Breeze => {
+            static STYLE: LazyLock<Arc<Typography>> = LazyLock::new(|| {
+                // KDE Plasma's default 10-point interface font at 96 logical dpi.
+                let body = interface_font("Noto Sans").size(10.0 * 4.0 / 3.0);
+                Arc::new(Typography::new(body.clone()).label(body))
+            });
+            STYLE.clone()
+        }
         Style::Adwaita => {
             static STYLE: LazyLock<Arc<Typography>> = LazyLock::new(|| {
                 // GNOME's default 11-point interface font at 96 logical dpi.
