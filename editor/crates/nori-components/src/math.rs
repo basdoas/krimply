@@ -699,7 +699,7 @@ pub(crate) fn toast_motion(
     };
     match style {
         // AdwToastOverlay slides in, then shrinks and fades on dismissal.
-        Style::Adwaita => {
+        Style::Breeze | Style::Adwaita => {
             let t = progress(0, 300);
             let ease = cubic_bezier(t, 0.25, 0.1, 0.25, 1.);
             ToastMotion {

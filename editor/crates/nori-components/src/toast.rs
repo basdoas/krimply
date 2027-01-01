@@ -91,6 +91,15 @@ impl ToastOverlay {
                 Color::TRANSPARENT,
                 colors.foreground,
             ),
+            Style::Breeze => (
+                FontId::body(),
+                12.,
+                24.,
+                18.,
+                12. + close_size + 6.,
+                colors.dialog,
+                colors.on_dialog,
+            ),
             Style::Adwaita => (
                 FontId::body().weight(FontWeight::Bold),
                 12.,

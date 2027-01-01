@@ -26,9 +26,8 @@ impl ResolvedTheme {
 
     pub fn from_tokens(style: Style, dark: bool, tokens: Tokens) -> Self {
         let base = Colors::new(dark);
-        let mut colors = tokens
-            .palette
-            .map_or(base, |p| base.with_platform_palette(p));
+        let platform = tokens.palette;
+        let mut colors = platform.map_or(base, |p| base.with_platform_palette(p));
         if style != Style::MaterialExpressive
             && let Some(accent) = tokens.accent
         {
@@ -85,14 +84,14 @@ impl ResolvedTheme {
             surface: colors.card_bg,
             on_surface: colors.card_fg,
             list_surface: match style {
+                Style::Breeze | Style::Adwaita => colors.card_bg,
                 Style::MaterialExpressive => colors.view_bg,
                 Style::LiquidGlass => crate::rgb(if colors.dark { 0x2a2a2c } else { 0xf7f7f7 }),
-                Style::Adwaita => colors.card_bg,
             },
             on_list_surface: match style {
+                Style::Breeze | Style::Adwaita => colors.card_fg,
                 Style::MaterialExpressive => colors.view_fg,
                 Style::LiquidGlass => colors.window_fg,
-                Style::Adwaita => colors.card_fg,
             },
             list_radius: shell.list_radius,
             primary: colors.accent_bg,
@@ -113,9 +112,9 @@ impl ResolvedTheme {
             shade: colors.shade,
             corner_radius: shell.corner_radius,
             dialog_radius: match style {
+                Style::Breeze | Style::Adwaita => shell.corner_radius,
                 Style::LiquidGlass => shell.window_radius,
                 Style::MaterialExpressive => crate::chrome::MATERIAL_DIALOG_RADIUS,
-                Style::Adwaita => shell.corner_radius,
             },
             bordered_surfaces: shell.bordered_surfaces,
             tonal_surface: shell.tonal_buttons,
@@ -155,6 +154,16 @@ impl ResolvedTheme {
         let mut tokens = self
             .style
             .tokens_with_material(true, self.accent, self.system_material);
+        if self.style == Style::Breeze
+            && let Some(palette) = &mut tokens.palette
+        {
+            // Keep the active KDE roles and system accent instead of replacing
+            // them with Breeze's built-in palette while deriving the OSD.
+            palette.roles = Some(Colors {
+                dark: true,
+                ..self.colors
+            });
+        }
         // A Material palette has its own dark primary; other styles keep their accent.
         if let Some(palette) = &mut tokens.palette
             && self.style != Style::MaterialExpressive
@@ -283,6 +292,11 @@ impl crate::Theme for ResolvedTheme {
 
     fn toggle_group_style(&self) -> Option<crate::ToggleGroupStyle> {
         match self.style {
+            Style::Breeze => Some(crate::ToggleGroupStyle {
+                track: self.colors.window_fg.alpha_multiply(0.08),
+                active: Some(self.colors.accent_bg.alpha_multiply(0.25)),
+                separator: Some(self.colors.border),
+            }),
             Style::Adwaita => Some(crate::ToggleGroupStyle {
                 track: self.colors.window_fg.alpha_multiply(0.10),
                 active: Some(Color::<f32>::WHITE.alpha_multiply(if self.colors.dark {
@@ -376,6 +390,14 @@ impl crate::Theme for ResolvedTheme {
             });
         }
         match self.style {
+            Style::Breeze => {
+                entry.shape = Shape::Rounded(self.radius);
+                entry.background = self.colors.view_bg;
+                entry.border = self.colors.border;
+                entry.focus = self.colors.accent_bg.alpha_multiply(0.65);
+                entry.placeholder = self.colors.view_fg.alpha_multiply(0.60);
+                entry.icon = self.colors.view_fg.alpha_multiply(0.70);
+            }
             Style::Adwaita => {
                 entry.shape = Shape::Rounded(self.button_appearance.radius);
                 entry.background = self.colors.window_fg.alpha_multiply(0.10);
@@ -730,6 +752,15 @@ impl crate::Theme for ResolvedTheme {
         style.surface = self.colors.popover_bg;
         style.foreground = self.colors.popover_fg;
         match self.style {
+            Style::Breeze => {
+                style.surface = self.colors.card_bg;
+                style.foreground = self.colors.card_fg;
+                style.border = self.colors.border;
+                style.hover_fill = Some((
+                    self.colors.accent_bg.alpha_multiply(0.25),
+                    self.colors.accent_fg,
+                ));
+            }
             Style::Adwaita => {}
             Style::MaterialExpressive => {
                 style.motion = self.button_appearance.spatial_timing;
@@ -778,7 +809,7 @@ impl crate::Theme for ResolvedTheme {
                     self.spinner_style().default_diameter(),
                 )),
             ),
-            Style::Adwaita => (
+            Style::Breeze | Style::Adwaita => (
                 colors.popover,
                 colors.on_popover.with_alpha(1.),
                 RefreshGlyph::Circular,
@@ -802,7 +833,7 @@ impl crate::Theme for ResolvedTheme {
         match self.style {
             Style::LiquidGlass => crate::SpinnerStyle::Radial,
             Style::MaterialExpressive => crate::SpinnerStyle::Expressive,
-            Style::Adwaita => crate::SpinnerStyle::Circular,
+            Style::Breeze | Style::Adwaita => crate::SpinnerStyle::Circular,
         }
     }
 
@@ -812,6 +843,15 @@ impl crate::Theme for ResolvedTheme {
 
     fn scrollbar_style(&self, expansion: f32, active: bool) -> crate::ScrollbarStyle {
         match self.style {
+            Style::Breeze => crate::ScrollbarStyle {
+                track: Color::TRANSPARENT,
+                thumb: self.colors.view_fg.alpha_multiply(if active {
+                    0.65
+                } else {
+                    0.35 + 0.15 * expansion
+                }),
+                outline: self.colors.border.alpha_multiply(0.35),
+            },
             Style::Adwaita => crate::ScrollbarStyle::overlay(
                 self.colors.view_fg,
                 self.colors.scrollbar_outline,

@@ -148,6 +148,22 @@ impl AlertStyle {
             body_color: palette.on_dialog,
         };
         match style {
+            Style::Breeze => {
+                alert.width = [360., 600.];
+                alert.radius = palette.dialog_radius;
+                alert.inset = 16.;
+                alert.top = 20.;
+                alert.title_size = 16.;
+                alert.title_weight = FontWeight::Bold;
+                alert.body_size = 13.333;
+                alert.line_height = 20.;
+                alert.response_height = 32.;
+                alert.response_padding = 12.;
+                alert.response_radius = Radius::Fixed(4.);
+                alert.normal = ButtonStyle::SURFACE;
+                alert.suggested = ButtonStyle::PRIMARY;
+                alert.destructive = ButtonStyle::ERROR;
+            }
             Style::Adwaita => {}
             Style::MaterialExpressive => {
                 alert.width = [280., 560.];

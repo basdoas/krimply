@@ -173,6 +173,7 @@ enum Action {
     StepForward,
     StyleGlass,
     StyleAdwaita,
+    StyleBreeze,
     StyleMaterial,
     DarkMode,
     SimulateUnfocused,
@@ -970,6 +971,7 @@ impl DemoState {
             }
             Action::StyleGlass => self.style = Style::LiquidGlass,
             Action::StyleAdwaita => self.style = Style::Adwaita,
+            Action::StyleBreeze => self.style = Style::Breeze,
             Action::StyleMaterial => self.style = Style::MaterialExpressive,
             Action::DarkMode => self.dark = !self.dark,
             Action::SimulateUnfocused => self.simulate_unfocused = !self.simulate_unfocused,
@@ -2453,7 +2455,7 @@ fn draw_scroll_content(
                             Label::new("Activity Indicators (Spinner)").subtitle(match style {
                                 Style::MaterialExpressive => "Morphing shapes · standalone and contained",
                                 Style::LiquidGlass => "8-spoke radial · 16pt, 24pt and 32pt",
-                                Style::Adwaita => "Circular · 16pt, 24pt and 32pt",
+                                Style::Breeze | Style::Adwaita => "Circular · 16pt, 24pt and 32pt",
                             }),
                             Rect::from_min_max(inner.min, vec2(inner.right() - 106.0, inner.max.y)),
                         );
@@ -3724,6 +3726,7 @@ fn main() {
     {
         state.style = match name.as_str() {
             "adwaita" => Style::Adwaita,
+            "breeze" => Style::Breeze,
             "material" => Style::MaterialExpressive,
             _ => Style::LiquidGlass,
         };
@@ -3876,6 +3879,7 @@ fn theme_switch(ui: &mut Frame<'_, Action, ResolvedTheme>, bounds: Rect, style: 
         Style::LiquidGlass => 0,
         Style::Adwaita => 1,
         Style::MaterialExpressive => 2,
+        Style::Breeze => 3,
     };
     ui.draw(
         ToggleGroup::new(
@@ -3890,6 +3894,10 @@ fn theme_switch(ui: &mut Frame<'_, Action, ResolvedTheme>, bounds: Rect, style: 
                 ),
                 (
                     Button::new("Material", Action::StyleMaterial),
+                    Icon::new("preferences-color-symbolic"),
+                ),
+                (
+                    Button::new("Breeze", Action::StyleBreeze),
                     Icon::new("preferences-color-symbolic"),
                 ),
             ]

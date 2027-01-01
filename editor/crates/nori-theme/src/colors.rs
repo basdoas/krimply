@@ -119,7 +119,7 @@ impl Colors {
     }
 
     pub fn with_platform_palette(self, palette: PlatformPalette) -> Self {
-        Self {
+        let colors = Self {
             border: palette.border,
             window_bg: palette.window_bg,
             window_fg: palette.window_fg,
@@ -145,6 +145,7 @@ impl Colors {
             accent_bg: palette.accent_bg,
             accent_fg: palette.accent_fg,
             ..self
-        }
+        };
+        palette.roles.unwrap_or(colors)
     }
 }

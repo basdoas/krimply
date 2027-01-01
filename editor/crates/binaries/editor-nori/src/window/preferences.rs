@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use super::kde;
 use crate::app::Event;
 #[cfg(target_os = "linux")]
 use ika::fonts::typography::SubpixelOrder;
@@ -71,6 +73,7 @@ pub struct Preferences {
     pub titlebar: nori_winit::Titlebar,
     pub dark: Option<bool>,
     pub accent: Option<Color<u8>>,
+    pub platform: Option<nori_ui::theme::PlatformPalette>,
     pub material: Option<[Expressive; 2]>,
     pub glass: nori_ui::theme::GlassSettings,
     pub text: TextOptions,
@@ -78,6 +81,8 @@ pub struct Preferences {
     _monitor: Option<AbortOnDrop>,
     #[cfg(target_os = "linux")]
     portal: PortalSettings,
+    #[cfg(target_os = "linux")]
+    kde_watcher: Option<kde::Watcher>,
     #[cfg(target_os = "macos")]
     _observer: MacObservers,
     #[cfg(windows)]
@@ -118,6 +123,8 @@ impl Preferences {
         let observer = watch_macos_preferences(proxy.clone());
         #[cfg(windows)]
         let windows = watch_windows_colors(proxy.clone());
+        #[cfg(target_os = "linux")]
+        let kde_watcher = kde::Watcher::new(proxy.clone());
         #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         let _ = proxy;
         #[cfg_attr(not(any(windows, target_os = "android")), allow(unused_mut))]
@@ -130,6 +137,7 @@ impl Preferences {
             titlebar: Default::default(),
             dark: None,
             accent: None,
+            platform: None,
             material: None,
             #[cfg(target_os = "macos")]
             glass: macos_glass_settings(),
@@ -140,12 +148,14 @@ impl Preferences {
             _monitor: monitor,
             #[cfg(target_os = "linux")]
             portal,
+            #[cfg(target_os = "linux")]
+            kde_watcher,
             #[cfg(target_os = "macos")]
             _observer: observer,
             #[cfg(windows)]
             windows,
         };
-        #[cfg(any(windows, target_os = "android"))]
+        #[cfg(any(windows, target_os = "android", target_os = "linux"))]
         prefs.reload();
         prefs
     }
@@ -267,6 +277,22 @@ impl Preferences {
         } else {
             None
         };
+        if let Some(theme) = kde::load(self.dark, self.accent) {
+            let kde::KdeTheme {
+                palette,
+                dark,
+                accent,
+                watch_paths,
+            } = theme;
+            self.platform = dark.map(|_| palette);
+            self.dark = dark;
+            self.accent = Some(accent);
+            if let Some(watcher) = self.kde_watcher.as_mut() {
+                watcher.update(&watch_paths);
+            }
+        } else {
+            self.platform = None;
+        }
     }
 }
 
